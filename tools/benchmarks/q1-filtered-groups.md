@@ -6,7 +6,7 @@
 
 The 0.88 profile showed 591,856 of 600,572 lineitem rows passing Q1. Filtering allocated about 44 MB on the driving thread and decimal argument projection another 19 MB. The goal was to beat baseline variation in both orders while preserving exact results and the state budget.
 
-The [reducer](../../src/QEngine/Operators/Aggregates/FilteredStringGroups.cs) keeps source positions on dense noncontiguous selections and reads the original Arrow buffers. The first prototype saved allocations but its 207.8 ms warm median failed the speed criterion. The retained version also [binds string buffers once per batch](../../src/QEngine/Operators/Aggregates/CompactStringGroupCache.cs) and lets SUM and AVG of one column share state. Computed decimal arguments still use temporary arrays. See the [dispatch and fallback rules](../../docs/architecture.md#filtered-scans).
+The [reducer](../../src/RePark/Operators/Aggregates/FilteredStringGroups.cs) keeps source positions on dense noncontiguous selections and reads the original Arrow buffers. The first prototype saved allocations but its 207.8 ms warm median failed the speed criterion. The retained version also [binds string buffers once per batch](../../src/RePark/Operators/Aggregates/CompactStringGroupCache.cs) and lets SUM and AVG of one column share state. Computed decimal arguments still use temporary arrays. See the [dispatch and fallback rules](../../docs/architecture.md#filtered-scans).
 
 | Q1 measure | 0.88 | Candidate |
 | --- | ---: | ---: |
@@ -103,4 +103,4 @@ for i in 1 2 3 4; do
 done
 ```
 
-For a separate control on B, add `--queries 1 --no-fuse-filtered-aggregate` to the same benchmark command and use new output paths. This retains the new string key reader. The [focused tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) compare schemas and values with fusion disabled on null-bearing, sparse, dense, fully selected and empty batches. They check rejected and selected overflow, tight memory and group-limit cleanup.
+For a separate control on B, add `--queries 1 --no-fuse-filtered-aggregate` to the same benchmark command and use new output paths. This retains the new string key reader. The [focused tests](../../tests/RePark.Tests/CompactStringGroupingTests.cs) compare schemas and values with fusion disabled on null-bearing, sparse, dense, fully selected and empty batches. They check rejected and selected overflow, tight memory and group-limit cleanup.

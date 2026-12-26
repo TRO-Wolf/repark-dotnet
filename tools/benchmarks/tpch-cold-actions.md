@@ -3,7 +3,7 @@
 Run this opt-in Linux diagnostic from the repository root with an installed Release wheel and the [TPC-H dependencies](tpch.md#setup). It reuses the driver's deterministic generator, query text, DuckDB oracle, ordered value checks and Arrow schema checks. It generates disposable synthetic files. No runtime defaults change.
 
 ```bash
-scripts/iceberg/offline.sh env -u QENGINE_CLI taskset -c "$CPUS" "$PYTHON" \
+scripts/iceberg/offline.sh env -u REPARK_CLI -u QENGINE_CLI taskset -c "$CPUS" "$PYTHON" \
   -m tools.benchmarks.tpch_cold_actions --query 21 --scale-factor 0.25 \
   --runs 3 --warm-repeats 3 --execution-parallelism 4 --parquet-parallelism 4 \
   --timeout-seconds 60 --output /tmp/q21-cold.json

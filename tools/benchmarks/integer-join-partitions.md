@@ -11,7 +11,7 @@ On Q9, [85.5% of the 230,000 build rows](decimal-pair-spill.md#next-target) had 
 | Read the spilled probes first and seed the dictionary with their keys | 357.32 → 379.01 | +6.1% | +4.8% | +6.5% | Rejected. Avoided 196,681 index entries, but required a second pass over probe pages. |
 | Populate a 128 KiB bitmap while staging the probes | 353.14 → 349.85 | -0.9% | -0.8% | -0.9% | Rejected. Skipped 196,302 entries. Peak tracked state grew from 10.64 to 10.77 MiB. The fully matched pair case slowed by 5.4%. |
 
-The candidate keeps every index entry. Before writing each partition, the old path boxed a value for a single integer key and allocated two boxes and an array for a pair of present values. The [C# reader](../../src/QEngine/Operators/Joins/JoinPartitionKeys.cs) now obtains hashes, null flags and replay estimates directly from Arrow. The partitioner and runtime filter share a hash. It also computes the row estimate once per batch for non-null fixed-width payloads and records profile counts once per batch. The measurements cover these changes together.
+The candidate keeps every index entry. Before writing each partition, the old path boxed a value for a single integer key and allocated two boxes and an array for a pair of present values. The [C# reader](../../src/RePark/Operators/Joins/JoinPartitionKeys.cs) now obtains hashes, null flags and replay estimates directly from Arrow. The partitioner and runtime filter share a hash. It also computes the row estimate once per batch for non-null fixed-width payloads and records profile counts once per batch. The measurements cover these changes together.
 
 A negative Int32 and its widened Int64 can have different hashes. The new reader preserves both widths and uses the same composite hash as the scalar buffer, including when a spill begins in the middle of a batch. Equality, null preservation, duplicate replay order and memory admission use the existing rules. See [integer spill keys](../../docs/join-planning.md#integer-spill-keys) for fallback and counter definitions.
 
@@ -156,7 +156,7 @@ For costs, sum per-query median worker allocation, GC pause and spill writes. Th
 
 All benchmarks used generated Parquet files. DuckDB checks passed on each report. Comparisons checked both execution orders, repeated wheels, identical inputs and released state. Tests and timing runs used loopback-only isolation with floors of 16 GiB available RAM and 20 GiB free disk.
 
-- 2,941 .NET tests passed, including 916 Iceberg tests. The join filter selected 206 tests. The [native spill tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) cover Arrow slice offsets, fixed charges, cancellation, output lifetime and disk refusal.
+- 2,941 .NET tests passed, including 916 Iceberg tests. The join filter selected 206 tests. The [native spill tests](../../tests/RePark.Tests/ArrowJoinSpillTests.cs) cover Arrow slice offsets, fixed charges, cancellation, output lifetime and disk refusal.
 - The installed wheel passed 2,028 Python cases, including scalar comparisons for [signed keys, nulls, collisions and fallback](../../tests/joins/test_join_partition_keys.py). Ruff and mypy passed.
 - Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. CPython 3.10.20 with PyArrow 18.0.0 passed A → B → A, then correctly rejected B's host identity after rollback.
 

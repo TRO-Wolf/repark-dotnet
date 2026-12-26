@@ -31,12 +31,30 @@ public sealed partial class IcebergLocalCatalog
         var priorMeta = prior.Metadata;
         if (expectedTableUuid is not null && !string.Equals(priorMeta.TableUuid, expectedTableUuid, StringComparison.OrdinalIgnoreCase))
             throw new IcebergConflictException("Iceberg target UUID does not match expectedTableUuid.");
-        if (expectedSnapshotId.HasValue && priorMeta.CurrentSnapshotId != expectedSnapshotId.Value)
+
+        string root = Files.Resolve(priorMeta.Location);
+        if (root == Files.Warehouse)
+            throw new UnauthorizedAccessException("A writable table needs a dedicated directory.");
+
+        IcebergWriteReceipt? existingReceipt;
+        using (var db = Open())
+            existingReceipt = Receipt(db, null, ns, name, operationId, null);
+        if (existingReceipt is null && expectedSnapshotId.HasValue && priorMeta.CurrentSnapshotId != expectedSnapshotId.Value)
             throw new IcebergConflictException("Iceberg target snapshot does not match expectedSnapshotId.");
 
         var plan = IcebergTableReplacement.Prepare(priorMeta, newSchemaJson, newPartition, formatVersion, tableProperties);
+        if (stage is null && existingReceipt is not null)
+        {
+            string emptySha = Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(newSchemaJson)));
+            string emptyFp = ComputeFingerprint(emptySha);
+            using var db = Open();
+            var replay = Receipt(db, null, ns, name, operationId, emptyFp)
+                ?? throw new IcebergCommitUnknownException(operationId,
+                    new InvalidDataException("The completed Iceberg receipt is no longer available."));
+            return await VerifyReceiptAsync(id, replay, cancellationToken).ConfigureAwait(false);
+        }
+
         var dataId = Guid.NewGuid();
-        string root = Files.Resolve(priorMeta.Location);
         string dataRoot = Files.Resolve(Path.Combine(root, "data", dataId.ToString("N")));
         string metadataRoot = Files.Resolve(Path.Combine(root, "metadata"));
         var artifacts = new List<string>();
@@ -54,10 +72,30 @@ public sealed partial class IcebergLocalCatalog
                 added = staged.Files.ToArray();
                 inputSha = staged.InputSha256;
             }
-            string fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+            if (inputSha is not { Length: 64 } || !inputSha.All(char.IsAsciiHexDigit))
+                throw new InvalidDataException("Iceberg writer requires a SHA-256 input fingerprint.");
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var file in added)
             {
-                op = "replaceTable", ns, name, newSchemaJson, newPartition, formatVersion, tableProperties, inputSha
-            })));
+                cancellationToken.ThrowIfCancellationRequested();
+                string path = Files.Resolve(file.FilePath);
+                if (Path.GetDirectoryName(path) != dataRoot || !seen.Add(path) || file.Content != IcebergFileContent.Data ||
+                    file.FileFormat != "PARQUET" || file.Partition.Count != plan.NewSpec.Fields.Count ||
+                    plan.NewSpec.Fields.Any(field => !file.Partition.ContainsKey(field.FieldId)) || file.RecordCount <= 0 ||
+                    file.FileSizeInBytes <= 0 || new FileInfo(path).Length != file.FileSizeInBytes)
+                    throw new InvalidDataException("Invalid or unowned staged Iceberg data file.");
+                using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+                RandomAccess.FlushToDisk(handle);
+            }
+
+            string fingerprint = ComputeFingerprint(inputSha);
+            using (var db = Open())
+                if (Receipt(db, null, ns, name, operationId, fingerprint) is { } replay)
+                    return await VerifyReceiptAsync(id, replay, cancellationToken).ConfigureAwait(false);
+            if (expectedSnapshotId.HasValue && priorMeta.CurrentSnapshotId != expectedSnapshotId.Value)
+                throw new IcebergConflictException("Iceberg target snapshot does not match expectedSnapshotId.");
+
             long receiptRows = added.Sum(f => f.RecordCount);
             var commit = new IcebergSnapshotCommit(Files, prior, plan.NextBaseMetadata, metadataRoot, artifacts);
             var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Overwrite, operationId, added, cancellationToken).ConfigureAwait(false);
@@ -69,5 +107,10 @@ public sealed partial class IcebergLocalCatalog
         {
             if (!retain) CleanupStagedOutput(attempt, artifacts, dataRoot, creationRoot: null);
         }
+
+        string ComputeFingerprint(string sha) => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            op = "replaceTable", ns, name, newSchemaJson, newPartition, formatVersion, tableProperties, inputSha = sha
+        })));
     }
 }

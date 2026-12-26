@@ -37,6 +37,7 @@ _KINDS = {
     "icebergWriteChecked": "data",
     "icebergRowMutation": "data",
     "icebergCreateEmpty": "data",
+    "icebergReplaceTable": "data",
     "icebergEvolve": "schema",
     "icebergPartition": "partition",
     "icebergProperties": "properties",

@@ -4,7 +4,7 @@
 
 The [Q15 scan study](filtered-parquet-reads.md) left the cost of the two supplier aggregations open. With four workers at SF 0.1, both aggregations together processed 45,660 rows. The original reducer routed 43,982 of them through parallel loops. Each aggregation received 74 batches with an average of 309 surviving rows.
 
-For fewer than 512 rows the [new reducer](../../src/QEngine/Operators/Aggregates/ParallelAggregate.cs) reads each integer key once and visits its existing shard directly. This removes the per-shard row lists and task scheduling for that window. Each shard still receives its keys in source order. Misses have the same positions in the ordered spill stream. A small window can follow a parallel one or precede it. Admission, maximum state rows and the reserved scratch buffer are unchanged.
+For fewer than 512 rows the [new reducer](../../src/RePark/Operators/Aggregates/ParallelAggregate.cs) reads each integer key once and visits its existing shard directly. This removes the per-shard row lists and task scheduling for that window. Each shard still receives its keys in source order. Misses have the same positions in the ordered spill stream. A small window can follow a parallel one or precede it. Admission, maximum state rows and the reserved scratch buffer are unchanged.
 
 ## Isolating the supplier sum
 
@@ -93,7 +93,7 @@ On the second set, the median exclusive time for the distinct aggregation rose f
 
 ## Avoiding repeated keys in Q16
 
-The sorted distinct reducer originally constructed a managed group key for every input row and copied the completed output even when there was only one metric. Build C compares adjacent keys inside an Arrow page and constructs a managed key at a page or group boundary. A single count can pass its finished batch to the consumer. Multiple aliases still need output projection. The [spill tests](../../tests/QEngine.Tests/CountDistinctAggregateTests.cs) compare against hash aggregation, including nulls, Unicode, multiple aliases and the lifetime of output retained after the iterator is closed.
+The sorted distinct reducer originally constructed a managed group key for every input row and copied the completed output even when there was only one metric. Build C compares adjacent keys inside an Arrow page and constructs a managed key at a page or group boundary. A single count can pass its finished batch to the consumer. Multiple aliases still need output projection. The [spill tests](../../tests/RePark.Tests/CountDistinctAggregateTests.cs) compare against hash aggregation, including nulls, Unicode, multiple aliases and the lifetime of output retained after the iterator is closed.
 
 | Builds | SF | Query | Warm ms | Change | Pair 1 | Pair 2 | Cold ms |
 | --- | --- | --- | --- | --- | --- | --- | --- |

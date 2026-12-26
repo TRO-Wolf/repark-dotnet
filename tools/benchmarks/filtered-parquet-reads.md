@@ -184,7 +184,7 @@ We checked 74 benchmark invocations with 1,920 timed actions per engine, includi
 
 The Release build passed 3,006 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,182 Python tests. The local Spark compatibility suites passed 42 tests with Spark 3.5.8 and Java 17 (nine deprecation warnings) and 46 with Spark 4.3.0 and Java 21. Ruff and mypy passed. A minimal Python 3.10.20 environment with PyArrow 18.0.0 passed installation, upgrade and rollback. The host check rejected a deliberately mismatched archive.
 
-The [native tests](../../tests/QEngine.Tests/FilteredParquetQueueTests.cs) cover byte boundaries, validity and UTF-8 offsets, cancellation, early disposal, rereading and pruning. The [Python tests](../../tests/engine/test_parquet_readers.py) mix narrow and oversized batches in a single row group and check order after abandoning a stream.
+The [native tests](../../tests/RePark.Tests/FilteredParquetQueueTests.cs) cover byte boundaries, validity and UTF-8 offsets, cancellation, early disposal, rereading and pruning. The [Python tests](../../tests/engine/test_parquet_readers.py) mix narrow and oversized batches in a single row group and check order after abandoning a stream.
 
 We also checked 25 generated cases on each wheel against the same PyArrow filter. A 147,769-row file contained nullable strings, decimals and flags, with dates and integer IDs. Each case closed two streams after one batch and then read all 79,445 matching rows. Reader and memory settings were (1, 32), (2, 256), (4, 64), (4, 256) and (8, 256) in readers and MiB. Batch sizes were 4,095, 4,096, 8,192, 16,384 and 16,385. Every result matched in order, including nulls and types, with zero final tracked memory and spill bytes.
 
@@ -226,7 +226,7 @@ The harness regenerates Parquet inputs for each invocation. Each sample is a col
 
 ```bash
 set -eu
-unset QENGINE_CLI
+unset REPARK_CLI QENGINE_CLI
 out=$(mktemp -d)
 export DOTNET_PROCESSOR_COUNT=4
 

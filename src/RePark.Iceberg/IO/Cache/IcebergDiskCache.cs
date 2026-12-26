@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace RePark.Iceberg;
 
@@ -10,23 +11,30 @@ namespace RePark.Iceberg;
 /// </summary>
 internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
 {
+    internal const long DefaultLruTouchIntervalMs = 60_000;
+    private const int MaxPendingTouches = 4_096;
+
     private readonly Lock gate = new();
     private readonly string rootDir;
     private readonly string blobsDir;
     private readonly long maxDiskBytes;
+    private readonly long lruTouchIntervalMs;
     private readonly SqliteConnection connection;
+    private readonly Dictionary<string, long> pendingTouches = new(StringComparer.Ordinal);
     private bool statsValid;
     private long statsDataVersion;
     private int statsEntries;
     private long statsBytes;
     private bool disposed;
 
-    public IcebergDiskCache(string directory, long maxDiskBytes)
+    public IcebergDiskCache(string directory, long maxDiskBytes, long lruTouchIntervalMs = DefaultLruTouchIntervalMs)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         if (maxDiskBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxDiskBytes));
+        if (lruTouchIntervalMs < 0) throw new ArgumentOutOfRangeException(nameof(lruTouchIntervalMs));
         rootDir = Path.GetFullPath(directory);
         this.maxDiskBytes = maxDiskBytes;
+        this.lruTouchIntervalMs = lruTouchIntervalMs;
 
         EnsurePrivateDirectory(rootDir);
         blobsDir = Path.Combine(rootDir, "blobs");
@@ -43,51 +51,95 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             Pooling = false
         };
         connection = new SqliteConnection(csb.ToString());
-        connection.Open();
-        using (var cmd = connection.CreateCommand())
+        try
         {
-            cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;";
-            cmd.ExecuteNonQuery();
+            connection.Open();
+            using (var cmd = connection.CreateCommand())
+            {
+                cmd.CommandText = "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=15000; PRAGMA synchronous=NORMAL;";
+                cmd.ExecuteNonQuery();
+            }
+            EnsureSchema();
+            if (!OperatingSystem.IsWindows())
+            {
+                TryRestrictFileMode(dbPath, linksVerified: true);
+                TryRestrictFileMode(dbPath + "-wal", linksVerified: true);
+                TryRestrictFileMode(dbPath + "-shm", linksVerified: true);
+            }
+            ReconcileFiles();
         }
-        EnsureSchema();
-        if (!OperatingSystem.IsWindows())
-            TryRestrictFileMode(dbPath, linksVerified: true);
-        ReconcileFiles();
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
     }
 
-    private void EnsureSchema()
+    private bool IsSchemaReady()
     {
-        bool ready = false;
         try
         {
             using var modeCmd = connection.CreateCommand();
             modeCmd.CommandText = "PRAGMA journal_mode;";
-            if (string.Equals(Convert.ToString(modeCmd.ExecuteScalar()), "wal", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Convert.ToString(modeCmd.ExecuteScalar()), "wal", StringComparison.OrdinalIgnoreCase))
+                return false;
+            using var schemaCmd = connection.CreateCommand();
+            schemaCmd.CommandText = """
+                SELECT COUNT(*) FROM sqlite_master
+                WHERE (type = 'table' AND name IN ('cache_entries', 'cache_meta'))
+                   OR (type = 'index' AND name = 'idx_cache_lru');
+                """;
+            if (Convert.ToInt64(schemaCmd.ExecuteScalar()) != 3)
+                return false;
+            using var metaCmd = connection.CreateCommand();
+            metaCmd.CommandText = "SELECT 1 FROM cache_meta WHERE id = 1;";
+            return metaCmd.ExecuteScalar() is not null;
+        }
+        catch (SqliteException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBusyOrLocked(SqliteException ex) =>
+        ex.SqliteErrorCode is raw.SQLITE_BUSY or raw.SQLITE_LOCKED;
+
+    private void EnsureSchema()
+    {
+        if (IsSchemaReady()) return;
+
+        const int maxAttempts = 12;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
             {
-                using var schemaCmd = connection.CreateCommand();
-                schemaCmd.CommandText = """
-                    SELECT COUNT(*) FROM sqlite_master
-                    WHERE (type = 'table' AND name = 'cache_entries')
-                       OR (type = 'index' AND name = 'idx_cache_lru');
+                using var cmd = connection.CreateCommand();
+                cmd.CommandText = """
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE IF NOT EXISTS cache_entries (
+                        key_hash TEXT PRIMARY KEY NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        last_access_ms INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_access_ms);
+                    CREATE TABLE IF NOT EXISTS cache_meta (
+                        id INTEGER PRIMARY KEY CHECK(id = 1),
+                        entry_count INTEGER NOT NULL,
+                        total_bytes INTEGER NOT NULL
+                    );
+                    INSERT OR IGNORE INTO cache_meta(id, entry_count, total_bytes) VALUES (1, 0, 0);
                     """;
-                ready = Convert.ToInt64(schemaCmd.ExecuteScalar()) == 2;
+                cmd.ExecuteNonQuery();
+                return;
+            }
+            catch (SqliteException ex) when (IsBusyOrLocked(ex) && attempt < maxAttempts - 1)
+            {
+                if (IsSchemaReady()) return;
+                int maxDelayMs = Math.Min(250, 20 * (attempt + 1));
+                Thread.Sleep(Random.Shared.Next(10, maxDelayMs + 1));
             }
         }
-        catch (SqliteException) { }
-        if (ready) return;
-
-        using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS cache_entries (
-                key_hash TEXT PRIMARY KEY,
-                size_bytes INTEGER NOT NULL,
-                sha256 TEXT NOT NULL,
-                last_access_ms INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_access_ms);
-            """;
-        cmd.ExecuteNonQuery();
     }
 
     public bool TryRead(string key, out byte[] data)
@@ -95,6 +147,7 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         string keyHash = HashKey(key);
         long expectedSize;
         string expectedSha;
+        long lastAccessMs;
 
         lock (gate)
         {
@@ -105,7 +158,7 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             }
             try
             {
-                if (!TryGetEntry(keyHash, transaction: null, out expectedSize, out expectedSha))
+                if (!TryGetEntry(keyHash, transaction: null, out expectedSize, out expectedSha, out lastAccessMs))
                 {
                     data = default!;
                     return false;
@@ -125,24 +178,33 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             return false;
         }
 
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         lock (gate)
         {
             if (!disposed)
             {
-                try
+                if (nowMs - lastAccessMs > lruTouchIntervalMs)
                 {
-                    using var touch = connection.CreateCommand();
-                    touch.CommandText = """
-                        UPDATE cache_entries SET last_access_ms = $ts
-                        WHERE key_hash = $h AND size_bytes = $sz AND sha256 = $sha;
-                        """;
-                    touch.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                    touch.Parameters.AddWithValue("$h", keyHash);
-                    touch.Parameters.AddWithValue("$sz", expectedSize);
-                    touch.Parameters.AddWithValue("$sha", expectedSha);
-                    touch.ExecuteNonQuery();
+                    pendingTouches.Remove(keyHash);
+                    try
+                    {
+                        using var touch = connection.CreateCommand();
+                        touch.CommandText = """
+                            UPDATE cache_entries SET last_access_ms = $ts
+                            WHERE key_hash = $h AND size_bytes = $sz AND sha256 = $sha;
+                            """;
+                        touch.Parameters.AddWithValue("$ts", nowMs);
+                        touch.Parameters.AddWithValue("$h", keyHash);
+                        touch.Parameters.AddWithValue("$sz", expectedSize);
+                        touch.Parameters.AddWithValue("$sha", expectedSha);
+                        touch.ExecuteNonQuery();
+                    }
+                    catch (SqliteException) { /* Best-effort LRU touch */ }
                 }
-                catch (SqliteException) { /* Best-effort LRU touch */ }
+                else if (pendingTouches.ContainsKey(keyHash) || pendingTouches.Count < MaxPendingTouches)
+                {
+                    pendingTouches[keyHash] = nowMs;
+                }
             }
         }
 
@@ -180,6 +242,20 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
                     File.Move(tmpPath, destPath, overwrite: true);
                     published = true;
 
+                    bool existed = false;
+                    long oldSize = 0;
+                    using (var lookup = connection.CreateCommand())
+                    {
+                        lookup.Transaction = tx;
+                        lookup.CommandText = "SELECT size_bytes FROM cache_entries WHERE key_hash = $h;";
+                        lookup.Parameters.AddWithValue("$h", keyHash);
+                        if (lookup.ExecuteScalar() is long prevSize)
+                        {
+                            existed = true;
+                            oldSize = prevSize;
+                        }
+                    }
+
                     using (var upsert = connection.CreateCommand())
                     {
                         upsert.Transaction = tx;
@@ -197,8 +273,22 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
                         upsert.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                         upsert.ExecuteNonQuery();
                     }
+                    pendingTouches.Remove(keyHash);
 
-                    EvictToBudgetLocked(tx, protectedHash: keyHash);
+                    int entries;
+                    long totalBytes;
+                    if (TryReadMetaLocked(tx, out int prevEntries, out long prevTotal))
+                    {
+                        entries = existed ? prevEntries : checked(prevEntries + 1);
+                        totalBytes = Math.Max(0L, prevTotal - oldSize + copy.LongLength);
+                    }
+                    else
+                    {
+                        (entries, totalBytes) = RecomputeTotalsLocked(tx);
+                    }
+
+                    EvictToBudgetLocked(tx, protectedHash: keyHash, ref entries, ref totalBytes);
+                    SetMetaLocked(tx, entries, totalBytes);
                     statsValid = false;
                     tx.Commit();
                 }
@@ -234,6 +324,8 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
                 cmd.Transaction = tx;
                 cmd.CommandText = "DELETE FROM cache_entries;";
                 cmd.ExecuteNonQuery();
+                SetMetaLocked(tx, 0, 0L);
+                pendingTouches.Clear();
                 long version = ReadDataVersionLocked(tx);
                 statsValid = false;
                 tx.Commit();
@@ -277,6 +369,47 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         }
     }
 
+    private bool TryReadMetaLocked(SqliteTransaction tx, out int entryCount, out long totalBytes)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT entry_count, total_bytes FROM cache_meta WHERE id = 1;";
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read() &&
+            reader.GetValue(0) is long rawEntries && rawEntries >= 0 && rawEntries <= int.MaxValue &&
+            reader.GetValue(1) is long rawBytes && rawBytes >= 0)
+        {
+            entryCount = (int)rawEntries;
+            totalBytes = rawBytes;
+            return true;
+        }
+        entryCount = 0;
+        totalBytes = 0;
+        return false;
+    }
+
+    private void SetMetaLocked(SqliteTransaction tx, int entryCount, long totalBytes)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO cache_meta(id, entry_count, total_bytes) VALUES (1, $c, $b)
+            ON CONFLICT(id) DO UPDATE SET entry_count = excluded.entry_count, total_bytes = excluded.total_bytes;
+            """;
+        cmd.Parameters.AddWithValue("$c", Math.Max(0, entryCount));
+        cmd.Parameters.AddWithValue("$b", Math.Max(0L, totalBytes));
+        cmd.ExecuteNonQuery();
+    }
+
+    private (int Entries, long Bytes) RecomputeTotalsLocked(SqliteTransaction tx)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM cache_entries;";
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? (reader.GetInt32(0), reader.GetInt64(1)) : (0, 0L);
+    }
+
     private long ReadDataVersionLocked(SqliteTransaction? transaction = null)
     {
         using var cmd = connection.CreateCommand();
@@ -301,8 +434,12 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             try
             {
                 using var tx = connection.BeginTransaction(deferred: false);
+                bool existed = TryGetEntry(keyHash, tx, out long oldSize, out _, out _);
                 TryDeleteFile(BlobPath(keyHash));
-                DeleteEntry(keyHash, tx);
+                int deleted = DeleteEntry(keyHash, tx);
+                pendingTouches.Remove(keyHash);
+                if (deleted > 0 && existed && TryReadMetaLocked(tx, out int entries, out long totalBytes))
+                    SetMetaLocked(tx, Math.Max(0, entries - deleted), Math.Max(0L, totalBytes - oldSize));
                 statsValid = false;
                 tx.Commit();
             }
@@ -310,22 +447,32 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         }
     }
 
-    private void EvictToBudgetLocked(SqliteTransaction tx, string? protectedHash, long? reconciledBytes = null)
+    private void FlushPendingTouchesLocked(SqliteTransaction tx)
     {
-        long total;
-        if (reconciledBytes.HasValue)
-            total = reconciledBytes.Value;
-        else
+        if (pendingTouches.Count == 0) return;
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE cache_entries SET last_access_ms = $ts WHERE key_hash = $h AND last_access_ms < $ts;";
+        var pHash = cmd.Parameters.Add("$h", SqliteType.Text);
+        var pTs = cmd.Parameters.Add("$ts", SqliteType.Integer);
+        cmd.Prepare();
+        foreach (var (h, ts) in pendingTouches)
         {
-            using var sumCmd = connection.CreateCommand();
-            sumCmd.Transaction = tx;
-            sumCmd.CommandText = "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries;";
-            total = Convert.ToInt64(sumCmd.ExecuteScalar());
+            pHash.Value = h;
+            pTs.Value = ts;
+            cmd.ExecuteNonQuery();
         }
-        if (total <= maxDiskBytes) return;
+        pendingTouches.Clear();
+    }
+
+    private void EvictToBudgetLocked(SqliteTransaction tx, string? protectedHash, ref int entryCount, ref long totalBytes)
+    {
+        if (totalBytes <= maxDiskBytes) return;
+
+        FlushPendingTouchesLocked(tx);
 
         var victims = new List<(string Hash, long Size)>();
-        long remaining = total;
+        long remaining = totalBytes;
         using (var sel = connection.CreateCommand())
         {
             sel.Transaction = tx;
@@ -343,20 +490,42 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
                 remaining -= sz;
             }
         }
+        using var delCmd = connection.CreateCommand();
+        delCmd.Transaction = tx;
+        delCmd.CommandText = "DELETE FROM cache_entries WHERE key_hash = $h;";
+        var delHashParam = delCmd.Parameters.Add("$h", SqliteType.Text);
+        delCmd.Prepare();
+
         foreach (var (h, size) in victims)
         {
-            if (total <= maxDiskBytes) break;
+            if (totalBytes <= maxDiskBytes) break;
             if (!IsLowerHex(h, 64) || TryDeleteFile(BlobPath(h)))
             {
-                DeleteEntry(h, tx);
-                total -= size;
+                delHashParam.Value = h;
+                int deleted = delCmd.ExecuteNonQuery();
+                if (deleted > 0)
+                {
+                    entryCount = Math.Max(0, entryCount - deleted);
+                    totalBytes = Math.Max(0L, totalBytes - size);
+                }
+                pendingTouches.Remove(h);
             }
         }
         // A busy or unwritable victim must not make a newly admitted item exceed the quota.
         // Falling back to the new entry keeps the ordinary path to one short indexed scan.
-        if (total > maxDiskBytes && protectedHash is not null &&
-            TryGetEntry(protectedHash, tx, out _, out _) && TryDeleteFile(BlobPath(protectedHash)))
-            DeleteEntry(protectedHash, tx);
+        if (totalBytes > maxDiskBytes && protectedHash is not null &&
+            TryGetEntry(protectedHash, tx, out long protectedSize, out _, out _) &&
+            TryDeleteFile(BlobPath(protectedHash)))
+        {
+            delHashParam.Value = protectedHash;
+            int deleted = delCmd.ExecuteNonQuery();
+            if (deleted > 0)
+            {
+                entryCount = Math.Max(0, entryCount - deleted);
+                totalBytes = Math.Max(0L, totalBytes - protectedSize);
+            }
+            pendingTouches.Remove(protectedHash);
+        }
     }
 
     private string BlobPath(string keyHash) => Path.Combine(blobsDir, keyHash[..2], keyHash + ".bin");
@@ -370,7 +539,15 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         bool exists = Directory.Exists(path);
         if (!exists)
         {
-            Directory.CreateDirectory(path);
+            if (OperatingSystem.IsWindows())
+            {
+                Directory.CreateDirectory(path);
+            }
+            else
+            {
+                const UnixFileMode desired = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                Directory.CreateDirectory(path, desired);
+            }
             IcebergLocalFileIO.RejectLinks(path);
         }
         if (!OperatingSystem.IsWindows())
@@ -378,7 +555,7 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             const UnixFileMode desired = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
             try
             {
-                if (!exists || File.GetUnixFileMode(path) != desired)
+                if (File.GetUnixFileMode(path) != desired)
                     File.SetUnixFileMode(path, desired);
             }
             catch (IOException) { }
@@ -419,6 +596,7 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         {
             if (disposed) return;
             disposed = true;
+            pendingTouches.Clear();
             connection.Dispose();
         }
     }

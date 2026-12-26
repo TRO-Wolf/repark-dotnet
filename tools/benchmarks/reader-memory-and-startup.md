@@ -49,7 +49,7 @@ Q18's sampled peak was lower with buffering in each of the four pairs. The large
 
 All 80 overlapping windows had samples. The two full runs peaked at 1,893.4 and 1,886.3 MiB including data generation. Maximum gaps were 466 and 835 ms. All profiles reported the requested buffer size or zero as expected, with unchanged physical batches, decoded rows, tracked state and spill. For Q18, each profile recorded 1,447 decoder calls and 930 column chunks. Mean time summed across decoder calls moved from 397.4 to 428.3 ms and from 403.5 to 385.4 ms. Reader wait moved from 93.8 to 74.5 ms and from 72.6 to 87.6 ms. Concurrent reader times overlap. Neither counter consistently explains the CPU cost.
 
-**Keep buffering off by default.** The [small-page test](../../tests/QEngine.Tests/ParquetInputBufferTests.cs) verifies smaller reads on uncompressed 4 KiB pages and identical Arrow results. Large native pages can exceed 64 KiB. Use the option to investigate memory pressure when extra CPU is acceptable. Repeat with native allocation tracing, higher-frequency RSS sampling and dedicated cores before reconsidering the default.
+**Keep buffering off by default.** The [small-page test](../../tests/RePark.Tests/ParquetInputBufferTests.cs) verifies smaller reads on uncompressed 4 KiB pages and identical Arrow results. Large native pages can exceed 64 KiB. Use the option to investigate memory pressure when extra CPU is acceptable. Repeat with native allocation tracing, higher-frequency RSS sampling and dedicated cores before reconsidering the default.
 
 ## Q21 startup and counters
 
@@ -79,7 +79,7 @@ The fresh comparison changed direction from the [previous run](tpch-cold-actions
 
 ### Isolating the ordered reducer
 
-The [typed reducer](../../src/QEngine/Operators/Distinct/DistinctCount.Integer.cs) at `0456c81` collects tested and rejected counts locally. It publishes them once on enumeration cleanup, including cancellation and early disposal. The existing reservation stays at 128 bytes. The reducer stores the smaller of the batch and row limits and derives pool slot and staging bytes from the exact array length.
+The [typed reducer](../../src/RePark/Operators/Distinct/DistinctCount.Integer.cs) at `0456c81` collects tested and rejected counts locally. It publishes them once on enumeration cleanup, including cancellation and early disposal. The existing reservation stays at 128 bytes. The reducer stores the smaller of the batch and row limits and derives pool slot and staging bytes from the exact array length.
 
 For a separate control, write two Int32 columns with PyArrow to Snappy Parquet using 32,768-row groups. Emit `(id, 0)` for IDs 0 through 1,048,575, followed by two copies of the sequence `(id, 1)` for every 1,024th ID starting at zero. The file SHA-256 was `498245af134183f994f0cb904e7e7fc6092a946476906d31485f74834ee008ff`. Use one reader and one execution lane on the same four CPUs, 2,097,152 state rows and otherwise the same limits. Register as `events`, build the following frame once per session and consume ten `toArrow()` calls followed by four independent `profile()` calls.
 

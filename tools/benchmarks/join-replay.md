@@ -183,7 +183,7 @@ Q8 was slower in both orders on the second set of cores as well. The pooled incr
 
 ## Verification
 
-The Release build passed 2,902 native tests. The installed wheel passed 1,976 Python tests. The [native cases](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) check nanosecond timestamps, exact floating-point bit patterns, build order, cancellation, early disposal and a disk quota failure while draining a combined probe batch. [Python coverage](../../tests/joins/test_join_replay.py) includes nullable integer and composite keys, duplicate matches across frames, Decimal128 payloads and fallback for multiple payloads, tight budgets, variable widths, outer joins and a skewed key. Ruff and both mypy checks passed.
+The Release build passed 2,902 native tests. The installed wheel passed 1,976 Python tests. The [native cases](../../tests/RePark.Tests/ArrowJoinSpillTests.cs) check nanosecond timestamps, exact floating-point bit patterns, build order, cancellation, early disposal and a disk quota failure while draining a combined probe batch. [Python coverage](../../tests/joins/test_join_replay.py) includes nullable integer and composite keys, duplicate matches across frames, Decimal128 payloads and fallback for multiple payloads, tight budgets, variable widths, outer joins and a skewed key. Ruff and both mypy checks passed.
 
 Classic Spark checks passed on 3.5.8 with Java 17 (42) and 4.3.0 with Java 21 (46). The [installation rehearsal](../../docs/query-api-audit.md#upgrade-and-rollback-rehearsal) covered 0.94 → 0.95 → 0.94 on CPython 3.10.20 with PyArrow 18.0.0. Checking the rolled-back worker against the newer wheel failed as expected. All data tests used generated inputs and disposable local storage in loopback-only network namespaces.
 

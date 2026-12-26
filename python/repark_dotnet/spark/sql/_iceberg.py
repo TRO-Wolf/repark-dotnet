@@ -612,6 +612,16 @@ def build_session_host_env(
             journal_dir.mkdir(parents=True, exist_ok=True)
         else:
             journal_dir = (Path.home() / ".cache" / "repark-dotnet" / "journal").resolve()
+            new_db = journal_dir / "iceberg-publications.db"
+            legacy_dir = (Path.home() / ".cache" / "qengine" / "journal").resolve()
+            legacy_db = legacy_dir / "iceberg-publications.db"
+            if legacy_db.exists() and not new_db.exists():
+                raise ValueError(
+                    f"Legacy QEngine REST publication journal detected at {legacy_db} while {new_db} does not exist. "
+                    "Refusing to start a fresh journal silently to protect in-flight retry identity. "
+                    f"Set REPARK_ICEBERG_REST_JOURNAL={legacy_dir} (or catalog journal-directory) to reuse the "
+                    f"existing journal, or move {legacy_dir} to {journal_dir} after reconciling pending operations."
+                )
             journal_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         env["REPARK_ICEBERG_REST_JOURNAL"] = str(journal_dir)
 

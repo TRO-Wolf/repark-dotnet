@@ -461,6 +461,31 @@ public sealed partial class IcebergLocalCatalog
         if (IsUncertain(db, tx, change.OperationId))
             throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
         if (!NamespaceExists(db, tx, change.Namespace)) throw new KeyNotFoundException("No such Iceberg namespace.");
+        if (change.ExpiredSnapshotIds is { Count: > 0 } expiredSnapshots && HasCatalogTable(db, tx, "repark_iceberg_readers"))
+        {
+            var expiredSet = expiredSnapshots as HashSet<long> ?? new HashSet<long>(expiredSnapshots);
+            string canonicalUuid = Guid.Parse(change.TableUuid).ToString("D");
+            using var pinCheck = db.CreateCommand();
+            pinCheck.Transaction = tx;
+            pinCheck.CommandText = """
+                SELECT snapshot_id, table_uuid FROM repark_iceberg_readers
+                WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$table AND released=0
+                """;
+            pinCheck.Parameters.AddWithValue("$catalog", Name);
+            pinCheck.Parameters.AddWithValue("$ns", change.Namespace);
+            pinCheck.Parameters.AddWithValue("$table", change.Name);
+            using var pinRows = pinCheck.ExecuteReader();
+            while (pinRows.Read())
+            {
+                if (pinRows.GetValue(1) is not string owner || (owner != canonicalUuid && !CanonicalRegistrationId(owner, out _)))
+                    throw new InvalidDataException("Invalid Iceberg reader registration.");
+                if (owner != canonicalUuid) continue;
+                if (pinRows.GetValue(0) is not long pinnedSnapshot || pinnedSnapshot <= 0)
+                    throw new InvalidDataException("Invalid Iceberg reader registration.");
+                if (expiredSet.Contains(pinnedSnapshot))
+                    throw new IcebergConflictException($"Cannot expire snapshot {pinnedSnapshot} while an active reader pin exists.");
+            }
+        }
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.Parameters.AddWithValue("$catalog", Name);

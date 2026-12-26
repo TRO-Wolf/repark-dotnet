@@ -1,6 +1,6 @@
 # TPC-H-derived Parquet correctness and timing
 
-[`tpch.py`](tpch.py) measures all 22 TPC-H-derived queries and checks their results against DuckDB. Use the report for engineering comparisons of QEngine releases and configurations. It uses fixed parameters and custom SQL rewrites. It omits refresh streams, concurrent throughput and audited TPC-H scoring.
+[`tpch.py`](tpch.py) measures all 22 TPC-H-derived queries and checks their results against DuckDB. Use the report for engineering comparisons of RePark .NET releases and configurations. It uses fixed parameters and custom SQL rewrites. It omits refresh streams, concurrent throughput and audited TPC-H scoring.
 
 Use the [report comparison guide](compare-tpch.md) to compare two runs and set an optional regression threshold.
 
@@ -8,13 +8,13 @@ For JIT diagnostics, set `DOTNET_TieredCompilation=0` or `DOTNET_TieredPGO=0` in
 
 ## Setup
 
-Run from the repository root with a published or locally built QEngine wheel. The local comparison environment used DuckDB and its packaged TPC-H extension 2.0.0 and PyArrow 26.0.1. The extension package allows offline data generation after installation.
+Run from the repository root with a published or locally built RePark .NET wheel. The local comparison environment used DuckDB and its packaged TPC-H extension 2.0.0 and PyArrow 26.0.1. The extension package allows offline data generation after installation.
 
 ```bash
 uv venv --python 3.12 .tools/tpch-env
 uv pip install --python .tools/tpch-env/bin/python \
   duckdb==2.0.0 duckdb-extension-tpch==2.0.0 pyarrow==26.0.1 \
-  dist/qengine-0.88.0-py3-none-linux_x86_64.whl
+  dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
 ```
 
 Start with a small correctness check, then increase the scale factor or the Parquet reader limit.
@@ -28,9 +28,9 @@ Start with a small correctness check, then increase the scale factor or the Parq
   --output /tmp/tpch-sf01.json
 ```
 
-Use `--queries 3,5,10,12` to select the original multi-table joins, `--queries 4,7,19` for the existence, repeated-table and disjunctive-filter joins, `--queries 11,15,18` for nested aggregation, maximum revenue and large-order qualification, or `--queries 2,21` for regional minimum-cost suppliers and distinct-supplier existence conditions. Both engines default to one reader or execution thread. Set `--duckdb-threads` independently to compare other DuckDB configurations. For scale factor 1, allow spill with the default mode and adjust `--max-memory-bytes`, `--max-state-rows` and `--max-spill-bytes` for the machine's resource envelope. The generator and reference DuckDB connections have a 512 MB memory limit. QEngine defaults to 256 MiB of accounted state memory, one million state rows and a 1 GiB spill allowance. Large-scale runs are manual verification work and are not part of CI.
+Use `--queries 3,5,10,12` to select the original multi-table joins, `--queries 4,7,19` for the existence, repeated-table and disjunctive-filter joins, `--queries 11,15,18` for nested aggregation, maximum revenue and large-order qualification, or `--queries 2,21` for regional minimum-cost suppliers and distinct-supplier existence conditions. Both engines default to one reader or execution thread. Set `--duckdb-threads` independently to compare other DuckDB configurations. For scale factor 1, allow spill with the default mode and adjust `--max-memory-bytes`, `--max-state-rows` and `--max-spill-bytes` for the machine's resource envelope. The generator and reference DuckDB connections have a 512 MB memory limit. RePark .NET defaults to 256 MiB of accounted state memory, one million state rows and a 1 GiB spill allowance. Large-scale runs are manual verification work and are not part of CI.
 
-Both [the driver](tpch.py) and [the paired runner](run_tpch_matrix.py) accept `--batch-size`. This sets QEngine's logical Arrow batch size in rows, recorded as `batch_size` in the JSON. It defaults to 8,192. It leaves the 32,768-row Parquet groups, worker limits and DuckDB configuration unchanged. To compare sizes, run the same installed wheel at each size and allow only [the batch size control](compare-tpch.md). A larger batch makes some parallel probes eligible. Check `parallelJoinProbeRows` in the separate profile to see whether the query actually used them.
+Both [the driver](tpch.py) and [the paired runner](run_tpch_matrix.py) accept `--batch-size`. This sets RePark .NET's logical Arrow batch size in rows, recorded as `batch_size` in the JSON. It defaults to 8,192. It leaves the 32,768-row Parquet groups, worker limits and DuckDB configuration unchanged. To compare sizes, run the same installed wheel at each size and allow only [the batch size control](compare-tpch.md). A larger batch makes some parallel probes eligible. Check `parallelJoinProbeRows` in the separate profile to see whether the query actually used them.
 
 The [paired runner](run_tpch_matrix.py) also accepts `--scale-factor` and an ordered `--queries` list. It defaults to SF 0.1 and all 22 queries. Install each wheel in its own environment with the packages above. Set `A` and `B` to their Python executables. Select quiet cores from the current affinity and use a new output directory. For example, on a machine with cores 4 through 7 available, run this under the [resource supervisor](../../scripts/ci/watch_resources.py).
 
@@ -54,7 +54,7 @@ To compare the in-memory join planner with its fixed-right baseline on QEngine 0
   --join-strategy build_right --output /tmp/tpch-right.json
 ```
 
-`--no-spill` omits the QEngine spill directory, which selects the in-memory execution path. The harness confirms zero spill bytes in the resulting profile. The default spill-enabled mode uses a disposable scratch directory for QEngine spill files.
+`--no-spill` omits the RePark .NET spill directory, which selects the in-memory execution path. The harness confirms zero spill bytes in the resulting profile. The default spill-enabled mode uses a disposable scratch directory for RePark .NET spill files.
 
 On QEngine 0.15 or later, use `--preserve-join-order` to disable join reordering and `--no-runtime-join-filters` to disable runtime join filters. Each flag passes its session option as `False` only when requested (`reorder_joins=False` or `runtime_join_filters=False`). Ordinary runs omit these options and remain compatible with earlier wheels. The JSON records the requested `preserve_join_order` and `no_runtime_join_filters` booleans. These controls are independent of `--join-strategy`, which controls eligible inner join build sides. Since 0.16 this also applies with spill enabled.
 
@@ -135,7 +135,7 @@ Keep both reports and the adjacent `resources.samples.jsonl` timeline. The [summ
 
 The [0.91 paired study](decimal-scans.md) applies this method to the string filter in Q12 and decimal groups in Q18 and Q20. It includes the other nineteen queries as regression checks.
 
-Use `--phase-timings` on both installations. This mode measures each action through the Arrow iterator, consumes the entire stream including the terminal response, and validates the resulting Python rows. Each query also runs a separate worker probe after its timed sessions. The raw arrays in `qengine.phase_seconds` use seconds and follow sample order.
+Use `--phase-timings` on both installations. This mode measures each action through the Arrow iterator, consumes the entire stream including the terminal response, and validates the resulting Python rows. Each query also runs a separate worker probe after its timed sessions. The raw arrays in `repark_dotnet.phase_seconds` use seconds and follow sample order.
 
 | Measurement | Boundary |
 | --- | --- |
@@ -145,7 +145,7 @@ Use `--phase-timings` on both installations. This mode measures each action thro
 | `cold_arrow` and `warm_arrow` | Same start through exhaustion of the stream and Arrow table construction. This interval includes the first pull. |
 | `cold_python` and `warm_python` | Conversion of the complete Arrow table with `to_pylist()`. Arrow time plus conversion time equals the end-to-end sample. |
 
-To separate startup and planning from the wait for the first batch, use `--phase-timings --schema-timings` on both wheels. The [framed worker](../../src/QEngine.Cli/RequestDispatch.cs) flushes the schema before enumerating the output. The [Python stream](../../python/qengine/_transport.py) opens the schema before returning the iterator. This times what the caller observes. Read-ahead and scheduling can overlap these intervals with execution.
+To separate startup and planning from the wait for the first batch, use `--phase-timings --schema-timings` on both wheels. The [framed worker](../../src/RePark.Cli/RequestDispatch.cs) flushes the schema before enumerating the output. The [Python stream](../../python/repark_dotnet/_transport.py) opens the schema before returning the iterator. This times what the caller observes. Read-ahead and scheduling can overlap these intervals with execution.
 
 The [comparator](compare-tpch.md) subtracts each schema time from the same action's first pull, then reports `cold_schema_to_first_pull` and `warm_schema_to_first_pull` under `phase_median_seconds`. A blocking join or sort can dominate this interval. For an empty result it ends at EOF. The schema and first-pull measurements overlap, so adding them overcounts elapsed time.
 
@@ -179,7 +179,7 @@ Reverse the second pair's execution order to help expose machine drift. For each
 
 ## Profile a reused worker
 
-Use `--profile-repeats N` to execute the native profile action 1–128 times in the final session, after all its timed query actions. The default remains one. The first execution supplies `qengine.profile`. Subsequent observations appear in order in `qengine.additional_profiles`. These diagnostic actions can warm caches and incur profiling overhead. They do not contribute samples to cold or warm latency.
+Use `--profile-repeats N` to execute the native profile action 1–128 times in the final session, after all its timed query actions. The default remains one. The first execution supplies `repark_dotnet.profile`. Subsequent observations appear in order in `repark_dotnet.additional_profiles`. These diagnostic actions can warm caches and incur profiling overhead. They do not contribute samples to cold or warm latency.
 
 For a long-session investigation, run one query at a time under the [supervised loopback setup](indexed-left-replay.md#reproduce). Use the following arguments with an installed Release wheel.
 
@@ -191,7 +191,7 @@ For a long-session investigation, run one query at a time under the [supervised 
   --output "$out/q9-profiles.json"
 ```
 
-Read the observations with `[engine["profile"], *engine.get("additional_profiles", [])]`, where `engine` is `report["queries"]["9"]["qengine"]`. The [comparator](compare-tpch.md) checks the profile count and validates resource limits, output counts, cleanup and optional [worker JIT counters](../../docs/operations.md#inspect-worker-compilation) for every execution. Its resource summary still describes the first profile. For an example of why the distinction matters, see the [Q9 session investigation](q9-runtime.md).
+Read the observations with `[engine["profile"], *engine.get("additional_profiles", [])]`, where `engine` is `report["queries"]["9"]["repark_dotnet"]`. The [comparator](compare-tpch.md) checks the profile count and validates resource limits, output counts, cleanup and optional [worker JIT counters](../../docs/operations.md#inspect-worker-compilation) for every execution. Its resource summary still describes the first profile. For an example of why the distinction matters, see the [Q9 session investigation](q9-runtime.md).
 
 ## 0.88 baseline for optimization planning
 
@@ -228,9 +228,9 @@ python3 tools/benchmarks/compare_tpch.py "$out/baseline-1.json" "$out/baseline-2
 
 ## Queries and correctness
 
-Each query records `qengine.output_schema` after timing the action. Every cold and warm result in the report must agree on field order, names, nullability and scalar Arrow types, including integer width and decimal precision and scale. The check ignores schema and field metadata. It also runs for empty results. The [report comparator](compare-tpch.md) checks this contract between QEngine builds independently of the normalized value comparison against DuckDB.
+Each query records `repark_dotnet.output_schema` after timing the action. Every cold and warm result in the report must agree on field order, names, nullability and scalar Arrow types, including integer width and decimal precision and scale. The check ignores schema and field metadata. It also runs for empty results. The [report comparator](compare-tpch.md) checks this contract between RePark .NET builds independently of the normalized value comparison against DuckDB.
 
-The DuckDB reference executes the SQL returned by `tpch_queries()` in the installed TPC-H extension against views of the exact same Parquet files used by QEngine. QEngine uses equivalent projected and renamed columns for `JOIN ... USING` and explicit date literals, filters and decimal literals supported by its dialect. All input tables are generated by the extension's deterministic dbgen seeds. The report records the scale factor, generator and native engine identities, per-table row and row-group counts, sizes and SHA-256 digests.
+The DuckDB reference executes the SQL returned by `tpch_queries()` in the installed TPC-H extension against views of the exact same Parquet files used by RePark .NET. RePark .NET uses equivalent projected and renamed columns for `JOIN ... USING` and explicit date literals, filters and decimal literals supported by its dialect. All input tables are generated by the extension's deterministic dbgen seeds. The report records the scale factor, generator and native engine identities, per-table row and row-group counts, sizes and SHA-256 digests.
 
 | Query | Workload | Adaptation |
 | --- | --- | --- |
@@ -257,7 +257,7 @@ The DuckDB reference executes the SQL returned by `tpch_queries()` in the instal
 | 21 | Suppliers who kept orders waiting | Distinct supplier/order pairs and grouped supplier counts replace correlated existence conditions while preserving every qualifying late line item |
 | 22 | Potential customers | Select phone prefixes, exclude existing customers with an anti join and compare balances to the positive-balance average |
 
-For Q8, Q14 and Q17 the QEngine projection casts the final quotient to DECIMAL(30,6). DuckDB returns a double for these ratios, so the checker rounds the reference to six places with ties away from zero before exact comparison. A null quotient stays null. This is the only normalization for the new queries. The pre-existing Q1 decimal AVG check uses the same scale. These checks do not establish equivalence beyond six decimal places.
+For Q8, Q14 and Q17 the RePark .NET projection casts the final quotient to DECIMAL(30,6). DuckDB returns a double for these ratios, so the checker rounds the reference to six places with ties away from zero before exact comparison. A null quotient stays null. This is the only normalization for the new queries. The pre-existing Q1 decimal AVG check uses the same scale. These checks do not establish equivalence beyond six decimal places.
 
 Q4's right side deliberately retains duplicate order keys: semi-join existence semantics prevent them from multiplying the order count. Q7 reads the same nation Parquet file through both aliases and retains the canonical supplier-nation/customer-nation/year output ordering. Q19 retains all three brand/container/quantity/size branches and the canonical exact revenue sum. Its quantity upper bounds are the constant results of the canonical additions (`1 + 10`, `10 + 10`, `20 + 10`). No query parameters or matching rows are sampled or reduced.
 
@@ -275,17 +275,17 @@ In a costed join chain, a small Parquet input containing only a filtered join ke
 
 Use both a tiny run and SF0.1 when checking the additional queries, with and without `--no-spill`. At SF0.001 with the packaged extension's default data, Q2, Q7, Q11, Q18 and Q21 have no output groups and Q19 correctly returns a null sum. SF0.1 exercises nonempty results for all 22 queries, including both shipping directions in both Q7 years, a non-null Q19 revenue, the Q11 global threshold, Q18 large-order matches, Q2 regional minima and Q21 supplier multiplicity conditions.
 
-Each report retains both its canonical and executed reference SQL, and the QEngine SQL. The ranking tie-breakers for Q3, Q5, Q10, Q11 and Q18 are applied to both engines so that tied results have deterministic output order. Every timed result is compared in column and row order. The report records exact decimal and date values with explicit type markers, and exact integers, strings and nulls. Column names and ordering must match. DuckDB produces binary floating-point `AVG` for Q1 decimal columns, so the oracle rounds the averages to the six decimal places of QEngine's decimal average type, with half-away-from-zero rounding. The QEngine averages are checked at that exact value. Sums and revenue comparisons preserve full decimal values. The driver reports each selected query's status and returns a nonzero exit code if any query fails.
+Each report retains both its canonical and executed reference SQL, and the RePark .NET SQL. The ranking tie-breakers for Q3, Q5, Q10, Q11 and Q18 are applied to both engines so that tied results have deterministic output order. Every timed result is compared in column and row order. The report records exact decimal and date values with explicit type markers, and exact integers, strings and nulls. Column names and ordering must match. DuckDB produces binary floating-point `AVG` for Q1 decimal columns, so the oracle rounds the averages to the six decimal places of RePark .NET's decimal average type, with half-away-from-zero rounding. The RePark .NET averages are checked at that exact value. Sums and revenue comparisons preserve full decimal values. The driver reports each selected query's status and returns a nonzero exit code if any query fails.
 
 ## Timing and evidence
 
-Use `--runs N` for N independent sessions per engine and query. Each session opens a fresh QEngine worker or DuckDB connection and registers the Parquet views once. The first timed action includes any lazy worker start. By default the driver runs one more complete action on those views. Set `--warm-repeats K` on the driver or matrix runner to measure K warm actions in each session. Every action includes materialization of Python results. Connection and view setup are recorded separately, and file generation is outside the query timings. Linux's filesystem caches are left in their natural state. DuckDB runs first for each query to establish the oracle.
+Use `--runs N` for N independent sessions per engine and query. Each session opens a fresh RePark .NET worker or DuckDB connection and registers the Parquet views once. The first timed action includes any lazy worker start. By default the driver runs one more complete action on those views. Set `--warm-repeats K` on the driver or matrix runner to measure K warm actions in each session. Every action includes materialization of Python results. Connection and view setup are recorded separately, and file generation is outside the query timings. Linux's filesystem caches are left in their natural state. DuckDB runs first for each query to establish the oracle.
 
 For a 31-action session study, pass `--runs 2 --warm-repeats 30 --phase-timings` to both installations. Each engine returns two cold timings and 60 warm timings in session order. Warm samples 1–30 belong to the first session and 31–60 to the second. The warm median pools all 60 actions. Use the first sample of each block to check first-repeat latency separately. Worker parse probes and setup still have two samples each.
 
-The [comparison script](compare_tpch.py) reports `session_action_seconds` for each engine and build. Each entry adds one cold action and that session's warm actions. Setup, parse probes and profiling are excluded. The median of these totals is `session_action_median_seconds`. Use `session_action_ratio` to compare the candidate median with the baseline median. A ratio above one means a slower session. When the repeat counts differ under an explicit override, the ratio is `null`. The optional regression gate still uses QEngine's pooled warm median. A run can pass that gate while its total time grows.
+The [comparison script](compare_tpch.py) reports `session_action_seconds` for each engine and build. Each entry adds one cold action and that session's warm actions. Setup, parse probes and profiling are excluded. The median of these totals is `session_action_median_seconds`. Use `session_action_ratio` to compare the candidate median with the baseline median. A ratio above one means a slower session. When the repeat counts differ under an explicit override, the ratio is `null`. The optional regression gate still uses RePark .NET's pooled warm median. A run can pass that gate while its total time grows.
 
-The JSON contains all individual times, cold/warm medians, normalized verified output, configuration and resource limits, and an untimed separate execution profile from each engine. QEngine's profile contains native scan, memory and spill counters and, in supported releases, join decisions. DuckDB's profile contains native execution metrics and operator details. The setup intervals and profile execution are separate from the timed query samples. Capture independent reports for candidate and baseline builds and confirm identical input SHA-256 values, query SQL, scales, limits and reader settings before comparing timings.
+The JSON contains all individual times, cold/warm medians, normalized verified output, configuration and resource limits, and an untimed separate execution profile from each engine. RePark .NET's profile contains native scan, memory and spill counters and, in supported releases, join decisions. DuckDB's profile contains native execution metrics and operator details. The setup intervals and profile execution are separate from the timed query samples. Capture independent reports for candidate and baseline builds and confirm identical input SHA-256 values, query SQL, scales, limits and reader settings before comparing timings.
 
 ## Profiling the 0.17 execution paths
 
@@ -294,7 +294,7 @@ Use Q1 for repeated string keys and decimal expressions, Q11 for dependent dimen
 ```bash
 .tools/tpch-env/bin/python tools/benchmarks/tpch.py \
   --queries 1,11,15,21 --scale-factor 1 --parquet-parallelism 2 --runs 3 \
-  --output /tmp/qengine-017.json
+  --output /tmp/repark-017.json
 ```
 
 Add one control at a time to isolate a path. Each control defaults to the installed engine's behavior when omitted.
@@ -318,9 +318,9 @@ bench() {
   .tools/tpch-env/bin/python tools/benchmarks/tpch.py --scale-factor 1 \
     --runs 3 --queries 6,15,19,21 --parquet-parallelism 2 "$@"
 }
-bench --no-batch-predicates --output /tmp/qengine-control.json
-bench --output /tmp/qengine-masks.json
-bench --execution-parallelism 4 --output /tmp/qengine-parallel.json
+bench --no-batch-predicates --output /tmp/repark-control.json
+bench --output /tmp/repark-masks.json
+bench --execution-parallelism 4 --output /tmp/repark-parallel.json
 ```
 
 Check the input fingerprints, verified rows, warm medians and spill bytes. For a release comparison, run the same harness in separate installed environments. Omit the two new switches with older wheels. A comparison changing both version and worker count measures their combined effect.
@@ -338,9 +338,9 @@ bench() {
   .tools/tpch-env/bin/python tools/benchmarks/tpch.py --scale-factor 1 --runs 3 \
     --queries 1,4,6,12,15,19,21 --parquet-parallelism 2 --execution-parallelism 4 "$@"
 }
-bench --output /tmp/qengine-enabled.json
-bench --no-join-predicate-pushdown --output /tmp/qengine-no-pushdown.json
-bench --no-batch-join-probe --output /tmp/qengine-no-batch-probe.json
+bench --output /tmp/repark-enabled.json
+bench --no-join-predicate-pushdown --output /tmp/repark-no-pushdown.json
+bench --no-batch-join-probe --output /tmp/repark-no-batch-probe.json
 ```
 
 The two opt-outs require 0.19. Inspect Q19's `preJoinFilterRejectedRows` and `spillBytesWritten` together. For Q21, compare `parallelMergeRows` with `parallelSortRows`. The former counts work across spill merge passes and can count the same input more than once. Set `--execution-parallelism 1` to disable parallel grouping, sorting and merging together.
@@ -364,10 +364,10 @@ bench() {
   .tools/tpch-env/bin/python tools/benchmarks/tpch.py --scale-factor 1 --runs 3 \
     --queries 6,12,15,19,21 --parquet-parallelism 2 --execution-parallelism 4 "$@"
 }
-bench --output /tmp/qengine-default.json
-bench --no-fuse-filtered-aggregate --output /tmp/qengine-unfused.json
-bench --no-narrow-filter-output --output /tmp/qengine-wide.json
-bench --no-vectorized-join-probe --output /tmp/qengine-scalar-probe.json
+bench --output /tmp/repark-default.json
+bench --no-fuse-filtered-aggregate --output /tmp/repark-unfused.json
+bench --no-narrow-filter-output --output /tmp/repark-wide.json
+bench --no-vectorized-join-probe --output /tmp/repark-scalar-probe.json
 ```
 
 Check Q6's `fusedAggregateSelectedRows` against the number of rows that satisfy its date, discount and quantity predicates. Q12 and Q21 exercise comparisons of two Date32 columns. Compare `batchPredicateRows` and `filterValuesSkipped` against the controls. An input that never enters the SIMD join path can report zero `vectorJoinProbeRows`. Use [the dedicated probe benchmark](join_probe.py) to exercise out-of-range keys.
@@ -381,9 +381,9 @@ bench21() {
   python tools/benchmarks/tpch.py --scale-factor 1 --queries 21 --runs 3 \
     --parquet-parallelism 2 --execution-parallelism 4 "$@"
 }
-bench21 --output /tmp/qengine-021.json
+bench21 --output /tmp/repark-021.json
 bench21 --no-typed-distinct-count --no-clustered-pair-sort \
-  --no-narrow-pair-spill --no-compact-key-join --output /tmp/qengine-021-control.json
+  --no-narrow-pair-spill --no-compact-key-join --output /tmp/repark-021-control.json
 ```
 
 Compare `rows` and `distinctCountUniqueRows` first, then `warm_median_seconds`, `peakMemoryBytes` and `spillBytesWritten`. Check the [distinct-pair counters](../../docs/architecture.md#distinct-integer-pairs) and [compact join counters](../../docs/join-planning.md#unique-integer-keys) to see which paths ran. Ordered inputs can have zero `parallelSortRows` even with four execution workers.
@@ -397,9 +397,9 @@ bench22() {
   python tools/benchmarks/tpch.py --scale-factor 1 --queries 21 --runs 3 \
     --parquet-parallelism 2 --execution-parallelism 4 "$@"
 }
-bench22 --output /tmp/qengine-022.json
+bench22 --output /tmp/repark-022.json
 bench22 --no-range-distinct-count --no-direct-pair-reduction --no-unique-join-bounds \
-  --output /tmp/qengine-022-control.json
+  --output /tmp/repark-022-control.json
 ```
 
 Verify the full result and the same `distinctCountUniqueRows` first. Compare `rangeDistinctSegments`, `rangeDistinctRows` and `directPairReductionRows` with `peakSpillBytes` and `spillBytesWritten`. The latter includes join partitions and every temporary run written. A low peak can coexist with substantial cumulative disk traffic. Use the [range eligibility rules](../../docs/architecture.md#parquet-ranges-and-direct-reduction) to interpret a zero count.
@@ -413,9 +413,9 @@ bench23() {
   python tools/benchmarks/tpch.py --scale-factor 1 --queries 21 --runs 3 \
     --parquet-parallelism 2 --execution-parallelism 4 "$@"
 }
-bench23 --output /tmp/qengine-023.json
+bench23 --output /tmp/repark-023.json
 bench23 --no-reuse-parquet-filters --no-sparse-join-probe --no-compact-join-replay \
-  --output /tmp/qengine-023-control.json
+  --output /tmp/repark-023-control.json
 ```
 
 Check the input hashes, verified result and warm median. Compare `parquetFilterReuseRows` and `parquetColumnChunksRead` for scan work, `sparseJoinProbeRows` and `sparseJoinProbeMisses` for the supplier lookup, and `compactReplayBuildRows` for spill replay. Use one disable switch at a time to measure an individual change. The control retains range splitting and direct distinct reduction.
@@ -429,9 +429,9 @@ compare25() {
   python tools/benchmarks/tpch.py --queries 1,15,21 --scale-factor 1 --runs 3 \
     --parquet-parallelism 2 --execution-parallelism 4 "$@"
 }
-compare25 --output /tmp/qengine-025.json
-compare25 --no-adaptive-parquet-pages --output /tmp/qengine-025-fixed.json
-compare25 --no-clustered-distinct-count --output /tmp/qengine-025-sort.json
+compare25 --output /tmp/repark-025.json
+compare25 --no-adaptive-parquet-pages --output /tmp/repark-025-fixed.json
+compare25 --no-clustered-distinct-count --output /tmp/repark-025-sort.json
 ```
 
 Compare input hashes and verified rows before looking at warm medians. Q15 can retain its entire selected projection. For Q21, inspect `parquetPageCacheBypasses`, `parquetFilterReuseRows`, `peakMemoryBytes`, `clusteredDistinctCountRows` and `peakSpillBytes`. The two controls isolate prefix admission and count reduction respectively.

@@ -166,7 +166,7 @@ All data tests used generated inputs, disposable storage and loopback-only netwo
 
 ## Verification
 
-The Release build passed 2,897 native tests and the installed wheel passed 1,960 Python tests. [Generated Python cases](../../tests/aggregates/test_group_capacity.py) check nullable keys at signed extremes, intermediate decimal widening, overflow and recovery, sparse keys, input distribution changes, early disposal and resource ceilings. The [native cancellation tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) verify cleanup after a spill and continued access to a previously returned Arrow batch. Ruff and mypy passed.
+The Release build passed 2,897 native tests and the installed wheel passed 1,960 Python tests. [Generated Python cases](../../tests/aggregates/test_group_capacity.py) check nullable keys at signed extremes, intermediate decimal widening, overflow and recovery, sparse keys, input distribution changes, early disposal and resource ceilings. The [native cancellation tests](../../tests/RePark.Tests/PartialAggregationTests.cs) verify cleanup after a spill and continued access to a previously returned Arrow batch. Ruff and mypy passed.
 
 The installed wheel passed 42 checks with Classic Spark 3.5.8 on Java 17 and 46 with 4.3.0 on Java 21. The [upgrade and rollback check](../../docs/query-api-audit.md#upgrade-and-rollback-rehearsal) used 0.93 → 0.94 → 0.93 on CPython 3.10.20 with PyArrow 18.0.0. The negative check rejected the rolled-back binary when asked to verify it against the 0.94 artifact.
 

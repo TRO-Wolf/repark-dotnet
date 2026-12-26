@@ -13,7 +13,7 @@ Version changes require `--allow-version-change`. Allow a deliberate control cha
 with a repeatable flag, for example `--allow-control no_parallel_join_probe`.
 `--allow-control runs` permits different session counts. SQL, inputs and result identity cannot be waived.
 
-`--allow-control batch_size` permits different QEngine logical batch sizes.
+`--allow-control batch_size` permits different RePark .NET logical batch sizes.
 The original driver used the session default of 8,192 rows, so v1 reports
 without `batch_size` compare as 8,192. An explicit value must be a positive
 signed 32-bit integer, even when the control may differ.
@@ -35,7 +35,7 @@ comparison with a legacy report after checking its launch command. The
 comparator reports both settings in `differences`. It rejects other names
 and values outside the strings `"0"` and `"1"` even with the allowance.
 
-The comparator also checks `qengine.output_schema` for each query, including
+The comparator also checks `repark_dotnet.output_schema` for each query, including
 Arrow field order, names, nullability, integer width and decimal precision
 and scale. It reports the matched schema alongside the result digest.
 Two legacy reports without schemas can still compare normalized values.
@@ -50,7 +50,7 @@ In that mode the comparator checks every phase sample, including the ordering
 of first pull and Arrow completion and the sum of Arrow and conversion time.
 It reports medians under `phase_median_seconds`.
 
-Ratios below one are faster. `--max-regression-percent` gates each query's QEngine
+Ratios below one are faster. `--max-regression-percent` gates each query's RePark .NET
 warm median. Cold and DuckDB timings remain visible. Equality at the threshold passes.
 The command exits with **0** for comparable, passing results, **1** when a threshold
 is exceeded, and **2** for invalid or incomparable evidence. Invalid evidence produces

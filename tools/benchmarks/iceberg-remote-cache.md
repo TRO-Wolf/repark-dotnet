@@ -75,7 +75,7 @@ Both runs used a Release wheel built from `2806c7800c04` with .NET SDK 11.0.100 
 uv run --no-project --python 3.12 --with build==1.6.1 python scripts/build_wheel.py --out "$WHEEL_DIR"
 uv venv --python 3.12 "$VENV"
 uv pip install --python "$VENV/bin/python" --require-hashes -r scripts/runtime-linux-py312.lock
-uv pip install --python "$VENV/bin/python" --no-deps "$WHEEL_DIR"/qengine-*.whl
+uv pip install --python "$VENV/bin/python" --no-deps "$WHEEL_DIR"/repark_dotnet-*.whl
 taskset -c 16-31 scripts/iceberg/offline.sh "$VENV/bin/python" scripts/ci/watch_resources.py \
   --report "$OUT/resources.json" --disk-path /tmp -- \
   "$VENV/bin/python" scripts/iceberg/qualify_aws_scale_and_cache.py \
@@ -169,12 +169,12 @@ The [trace](../../scripts/iceberg/qualify_aws_glue_s3tables.py) compares each ac
 
 The reference touched the four-byte header, 52,438 footer bytes and 255,321 bytes between them. All extra unique bytes came from that middle region, which includes indexes and padding. Ten prior requests totaling 10,485,760 bytes had no overlap with the reference. All new requests overlapped it. The emulator sees HTTP ranges after alignment and splitting. A request spanning multiple regions cannot identify which application read caused it. The new cold path still fetches 4.07 times the reference bytes.
 
-The [native scan](../../src/QEngine/Storage/Iceberg/NativeIcebergScan.cs) includes equality-delete keys and required row-lineage IDs before considering a different layout. The [cached stream](../../src/QEngine.Iceberg/IO/Cache/IcebergCachedS3Stream.cs) uses 64 KiB blocks only when all these conditions hold.
+The [native scan](../../src/RePark/Storage/Iceberg/NativeIcebergScan.cs) includes equality-delete keys and required row-lineage IDs before considering a different layout. The [cached stream](../../src/RePark.Iceberg/IO/Cache/IcebergCachedS3Stream.cs) uses 64 KiB blocks only when all these conditions hold.
 
 - The selected set is nonempty and smaller than the manifest column-size map. Each selected size is present and positive and the total fits the file.
 - The configured size is at least 512 KiB. The pinned file spans at least four configured blocks and the projected total is at most one eighth of one configured block.
 
-Other reads retain the configured size. The manifest estimate never supplies offsets or determines which bytes the reader can access. On a miss the stream can borrow an existing same-scope, same-version configured block from RAM or disk, including the partial final block. The [native tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheProjection.cs) cover that transition, cancellation, malformed responses and principal and version changes. The measured cases reset caches between projection widths. The reverse transition can retain overlapping bytes in two layouts within the existing quotas.
+Other reads retain the configured size. The manifest estimate never supplies offsets or determines which bytes the reader can access. On a miss the stream can borrow an existing same-scope, same-version configured block from RAM or disk, including the partial final block. The [native tests](../../tests/RePark.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheProjection.cs) cover that transition, cancellation, malformed responses and principal and version changes. The measured cases reset caches between projection widths. The reverse transition can retain overlapping bytes in two layouts within the existing quotas.
 
 The smaller [installed-wheel regression case](../../tests/iceberg/test_iceberg_cache_projection.py) also uses a configured 512 KiB block. On the same 3,317,480-byte file, the narrow read changed from two GETs and 696,040 bytes to three GETs and 171,752 bytes. Wide traffic stayed at eight GETs and 3,489,232 bytes. The extra narrow request matters on high-latency links.
 
@@ -203,7 +203,7 @@ Narrow cold occupancy dropped from 8,135,003 to at most 1,276,797 RAM bytes and 
 
 ### Concurrent cache misses
 
-At `3035855` the [read coordinator](../../src/QEngine.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares an outstanding transfer within a read session for a pinned object. A narrow read can join a covering wide request. When the narrow read starts first, a wide reader still needs bytes outside its range. [Controlled tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) exercise both orders, cancellation by the first or last reader, blocked cache lookups, request saturation, failed transfers and retry. The focused suite of 70 S3 tests passed three consecutive runs under loopback isolation.
+At `3035855` the [read coordinator](../../src/RePark.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares an outstanding transfer within a read session for a pinned object. A narrow read can join a covering wide request. When the narrow read starts first, a wide reader still needs bytes outside its range. [Controlled tests](../../tests/RePark.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) exercise both orders, cancellation by the first or last reader, blocked cache lookups, request saturation, failed transfers and retry. The focused suite of 70 S3 tests passed three consecutive runs under loopback isolation.
 
 A separate installed-wheel check at `f81a1ad` used SHA-256 `dcd6fbd5df0499b1d179b01296203c2e9ef302e1224d1b37e1ae60cab5fc3903`. Run the [projection command](#projection-and-pressure-follow-up) once with `--rows 65536 --runs 1 --payload-columns 8 --block-size-kib 2048 --memory-mib 8 --disk-mib 16 --trace-parquet-ranges`. The counts below cover Parquet payload traffic against the loopback emulator.
 
@@ -216,7 +216,7 @@ This checks traffic under pressure in a single client. Provider latency, multi-f
 
 ### Multiple files and historical versions
 
-The [read-session tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheSessions.cs) use the production stream factories, a controlled HTTP handler and a disk backend that always misses. The session opens factories on one thread before independent streams read concurrently. The test gates completion of the first GET until all four readers have reached the cache. A 512 KiB block takes eight 64 KiB requests, and only one request can be active at a time.
+The [read-session tests](../../tests/RePark.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheSessions.cs) use the production stream factories, a controlled HTTP handler and a disk backend that always misses. The session opens factories on one thread before independent streams read concurrently. The test gates completion of the first GET until all four readers have reached the cache. A 512 KiB block takes eight 64 KiB requests, and only one request can be active at a time.
 
 | Two-file test | Cold GETs | Cold payload | GETs after pressure and revisit |
 | --- | ---: | ---: | ---: |
@@ -231,9 +231,9 @@ These checks verify byte identity, transfers and cleanup at the pinned object la
 
 ### Persistent cache and worker restarts
 
-[Native disk session tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheDiskSessions.cs) repeat both start orders on two objects with a 512 KiB wide block, 64 KiB requests, one request slot and a two-block RAM budget. Wide-first costs 16 GETs and narrow-first costs 18. Reading two more blocks costs 16 GETs and evicts the original RAM entries. Revisiting from disk adds zero GETs. Four simultaneous reads after cache disposal and reopen also add zero GETs. In the separate corruption test, one damaged old-version block requires eight GETs while the healthy old object hits disk. Equal lengths and ETags do not let other versions or principals share those bytes.
+[Native disk session tests](../../tests/RePark.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheDiskSessions.cs) repeat both start orders on two objects with a 512 KiB wide block, 64 KiB requests, one request slot and a two-block RAM budget. Wide-first costs 16 GETs and narrow-first costs 18. Reading two more blocks costs 16 GETs and evicts the original RAM entries. Revisiting from disk adds zero GETs. Four simultaneous reads after cache disposal and reopen also add zero GETs. In the separate corruption test, one damaged old-version block requires eight GETs while the healthy old object hits disk. Equal lengths and ETags do not let other versions or principals share those bytes.
 
-[Native snapshot scans](../../tests/QEngine.Tests/CachedS3StreamAndDiskTests.cs) check typed values, duplicates, nulls and delete visibility at snapshots 1001 and 1002 after reopening the cache and evicting RAM. Both reads reuse persisted Parquet bytes. The [Spark SQL test](../../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) adds a loopback Glue catalog, an append and six separate reader processes. It checks all ordered Arrow values for 4,096 original and 8,192 current rows. After appending, the historical read incurs zero Parquet GETs. Flipping a byte in one cached 64 KiB range without changing its length causes exactly one 65,536-byte Parquet GET on the next historical read. The repaired bytes match the original. For the final check two new processes first confirm empty RAM caches. They then start historical and current queries together against the same disk directory. Both report disk hits, both return the expected Arrow table and the pair incurs zero Parquet GETs. Metadata requests and writes are outside those counts.
+[Native snapshot scans](../../tests/RePark.Tests/CachedS3StreamAndDiskTests.cs) check typed values, duplicates, nulls and delete visibility at snapshots 1001 and 1002 after reopening the cache and evicting RAM. Both reads reuse persisted Parquet bytes. The [Spark SQL test](../../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) adds a loopback Glue catalog, an append and six separate reader processes. It checks all ordered Arrow values for 4,096 original and 8,192 current rows. After appending, the historical read incurs zero Parquet GETs. Flipping a byte in one cached 64 KiB range without changing its length causes exactly one 65,536-byte Parquet GET on the next historical read. The repaired bytes match the original. For the final check two new processes first confirm empty RAM caches. They then start historical and current queries together against the same disk directory. Both report disk hits, both return the expected Arrow table and the pair incurs zero Parquet GETs. Metadata requests and writes are outside those counts.
 
 Run the native tests above under loopback isolation, then use the installed wheel for the process test.
 
@@ -255,12 +255,12 @@ A bounded test-only SQLite trigger delays the first full-range index insertion. 
 
 The pressure test holds the first response for a shared Parquet object until a second request reaches the loopback server. Two workers start with empty caches and read historical and current snapshots under a 192 KiB disk cap. The two-worker test passed on both builds. B preserved all 4,096 historical and 8,192 current rows and their Arrow types. A final fresh worker read the current table again. After shutdown, physical blob names, lengths and checksums matched the SQLite index, the total payload stayed within the cap and no owned temporary files remained.
 
-[Native tests](../../tests/QEngine.Iceberg.Tests/IcebergDiskCacheTests.Recovery.cs) also cover a failed SQL publication, a stale reader detecting a subsequent repair, smaller quotas on reopen, oversized writes under tiny quotas, missing files, length changes and preservation of unrelated files and links. The [recovery implementation](../../src/QEngine.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) checks names and lengths on open and verifies content on reads. A same-length replacement with different bytes becomes a cache miss at read time.
+[Native tests](../../tests/RePark.Iceberg.Tests/IcebergDiskCacheTests.Recovery.cs) also cover a failed SQL publication, a stale reader detecting a subsequent repair, smaller quotas on reopen, oversized writes under tiny quotas, missing files, length changes and preservation of unrelated files and links. The [recovery implementation](../../src/RePark.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) checks names and lengths on open and verifies content on reads. A same-length replacement with different bytes becomes a cache miss at read time.
 
 ```bash
 scripts/iceberg/offline.sh "$PYTHON" -m pytest -q \
   tests/iceberg/test_spark_iceberg_sql_and_df_parity.py -k cache_
-scripts/iceberg/offline.sh dotnet test tests/QEngine.Iceberg.Tests -c Release --no-restore \
+scripts/iceberg/offline.sh dotnet test tests/RePark.Iceberg.Tests -c Release --no-restore \
   --filter 'FullyQualifiedName~IcebergDiskCacheTests|FullyQualifiedName~IcebergS3FileIOTests'
 ```
 
@@ -294,25 +294,25 @@ from contextlib import closing
 from pathlib import Path
 from time import perf_counter
 
-from qengine.spark.sql import SparkSession
+from repark_dotnet.spark.sql import SparkSession
 
 count = int(sys.argv[1])
 root = Path(__file__).parent / f"cache-{count}"
 root.mkdir(exist_ok=True)
 limit = str(256 << 20)
 os.environ.update(
-    QENGINE_ICEBERG_CACHE_ROOT=str(root),
-    QENGINE_ICEBERG_CACHE_ENABLED="0",
-    QENGINE_ICEBERG_CACHE_MAX_BYTES=limit,
+    REPARK_ICEBERG_CACHE_ROOT=str(root),
+    REPARK_ICEBERG_CACHE_ENABLED="0",
+    REPARK_ICEBERG_CACHE_MAX_BYTES=limit,
 )
 
 
 def measure(entries: int) -> tuple[float, float]:
     start = perf_counter()
     with (
-        SparkSession.builder.config("qengine.cache.enabled", "true")
-        .config("qengine.cache.directory", str(root))
-        .config("qengine.cache.maxDiskBytes", limit)
+        SparkSession.builder.config("repark.cache.enabled", "true")
+        .config("repark.cache.directory", str(root))
+        .config("repark.cache.maxDiskBytes", limit)
         .create() as reader
     ):
         first = reader.cache_stats()
@@ -355,7 +355,7 @@ done
 
 On December 24 we compared build B from the [crash test](#interrupted-publication-and-concurrent-eviction) with build C at `032f4a3`. Both include recovery. C is a Linux x64 `0.90.0` Release wheel with SHA-256 `f696fcf1fd24ccf75c506132fb8a67f1742228fb904a44f2fe3020bea7e6ce27`.
 
-The [C# traversal](../../src/QEngine.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) reads names and lengths from directory entries. For a healthy file it uses a span of the existing name to look up the indexed hash. It avoids creating a `FileInfo` and copying the hash into a second string. Eviction reuses the total length of the confirmed matches after removing stale rows, saving a second index scan. Clearing the cache uses the same file ownership and link checks. Opening still scans every shard under the writer reservation. Reads still check the content digest.
+The [C# traversal](../../src/RePark.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) reads names and lengths from directory entries. For a healthy file it uses a span of the existing name to look up the indexed hash. It avoids creating a `FileInfo` and copying the hash into a second string. Eviction reuses the total length of the confirmed matches after removing stale rows, saving a second index scan. Clearing the cache uses the same file ownership and link checks. Opening still scans every shard under the writer reservation. Reads still check the content digest.
 
 **With 4,096 entries the median managed allocation fell 52% and the median time to first statistics fell 14.25 ms.** At 16,384 entries the reductions were 65% and 24.35 ms. Each of the four paired legs favored C for both populated sizes. The individual startup times overlapped. With an empty directory the direction depended on run order. These are session startup measurements on one shared Linux host with warm filesystem caches.
 

@@ -67,7 +67,7 @@ For the Q9 PGO repeat, warm first-pull medians went from 317.56 to 248.59 ms and
 
 ## Local method experiments
 
-We built three isolated versions of `75238e6` using the same locked Release build. Each applied `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` to one or both of [RetainedSize.Value](../../src/QEngine/Arrow/RetainedSize.cs) and [JoinProbeOutput.AppendCore](../../src/QEngine/Operators/Joins/JoinProbe.cs). These methods appeared during the slowdown and run for individual matches or columns. No calculation, quota or join decision changed. Both profile runs for each build used the default runtime and 48 profiles. Here are the final 12 actions' median join self times.
+We built three isolated versions of `75238e6` using the same locked Release build. Each applied `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` to one or both of [RetainedSize.Value](../../src/RePark/Arrow/RetainedSize.cs) and [JoinProbeOutput.AppendCore](../../src/RePark/Operators/Joins/JoinProbe.cs). These methods appeared during the slowdown and run for individual matches or columns. No calculation, quota or join decision changed. Both profile runs for each build used the default runtime and 48 profiles. Here are the final 12 actions' median join self times.
 
 | Method | First run ms | Second run ms | Experimental wheel SHA-256 |
 | --- | ---: | ---: | --- |
@@ -99,7 +99,7 @@ Use the [48-profile invocation](tpch.md#profile-a-reused-worker) with the enviro
 ```bash
 runtime=(
   DOTNET_JitDisasm='*JoinProbeOutput:* *RetainedSize:* *JoinIndex:* *:ProbeSpilledJoin *:ProbeResidentJoin *:Reserve'
-  DOTNET_JitDisasmAssemblies=QEngine
+  DOTNET_JitDisasmAssemblies=RePark
   DOTNET_JitStdOutFile="$out/$label.asm"
 )
 # For the PGO-off runs also set the following.
@@ -155,7 +155,7 @@ The runtime's `CastHelpers.IsInstanceOfClass` accounted for about 10% of late sa
 
 ### Exact array types
 
-An isolated build tested the [per-value size calculation](../../src/QEngine/Arrow/RetainedSize.cs). Immediately after the existing null check, it compared the concrete array type to `Int64Array`, `Int32Array`, `DoubleArray` and `Date32Array` for the existing 24-byte charge, and `Decimal128Array` for the existing 32-byte charge. All other values used the original logic. The experimental wheel SHA-256 was `a69f3c4662cf5d059a90c4a7c9a95a54eec34093dc693caf222cba348997594c`.
+An isolated build tested the [per-value size calculation](../../src/RePark/Arrow/RetainedSize.cs). Immediately after the existing null check, it compared the concrete array type to `Int64Array`, `Int32Array`, `DoubleArray` and `Date32Array` for the existing 24-byte charge, and `Decimal128Array` for the existing 32-byte charge. All other values used the original logic. The experimental wheel SHA-256 was `a69f3c4662cf5d059a90c4a7c9a95a54eec34093dc693caf222cba348997594c`.
 
 A second sampled sequence used baseline, candidate, candidate, baseline. The two candidate runs recorded 49 and 22 late samples in the class check helper versus 101 and 231 in the baseline runs. All four exceeded the sibling activity limit at 21.7–48.4%. They cannot establish a performance gain.
 
@@ -238,7 +238,7 @@ For `RetainedSize.Value`, both overloads of `RetainedSize.Row` and `JoinProbeOut
 
 All four workers passed the strict result comparison. All 11,501 samples in these ranges had an unambiguous caller mapping. Of those, 4,340 returned to the three engine methods checked against the listing. Every sampled return to `Row` was in the record batch overload.
 
-In the two default workers, [retained size accounting](../../src/QEngine/Arrow/RetainedSize.cs) accounted for 2,195 of 2,712 class profiling samples in the short range (80.9%). It accounted for another 819 samples in the count range. Combined, these calls represent 14.1% of all 21,368 warm samples. The runtime's `IsInstanceOfClass` contributed 2,120 of 5,855 count samples (36.2%). We cannot attribute those to a specific engine operation from the immediate caller alone.
+In the two default workers, [retained size accounting](../../src/RePark/Arrow/RetainedSize.cs) accounted for 2,195 of 2,712 class profiling samples in the short range (80.9%). It accounted for another 819 samples in the count range. Combined, these calls represent 14.1% of all 21,368 warm samples. The runtime's `IsInstanceOfClass` contributed 2,120 of 5,855 count samples (36.2%). We cannot attribute those to a specific engine operation from the immediate caller alone.
 
 These observations identify work to reduce. Sampling and the JIT listing change the workload. No elapsed-time gain follows from the sample percentages.
 
@@ -267,9 +267,9 @@ The earlier 91.90% reduction counted direct calls from the probe buffer. It does
 
 ### Sizing rows during partition spill and probe output
 
-**Q9 also sizes wide rows while writing spill partitions.** A diagnostic build recorded the calling member and line number of each [Arrow row estimate](../../src/QEngine/Arrow/RetainedSize.cs). We counted columns that pass the existing fixed-size test, including the check for zero nulls. The counts cover one cold run, one warm run and a separate profile of each generated SF 0.1 input. We used [one worker and one reader](#reproduce), 64 MiB and 32,768 state rows for Q9 and Q13 and default limits for Q5 and Q1.
+**Q9 also sizes wide rows while writing spill partitions.** A diagnostic build recorded the calling member and line number of each [Arrow row estimate](../../src/RePark/Arrow/RetainedSize.cs). We counted columns that pass the existing fixed-size test, including the check for zero nulls. The counts cover one cold run, one warm run and a separate profile of each generated SF 0.1 input. We used [one worker and one reader](#reproduce), 64 MiB and 32,768 state rows for Q9 and Q13 and default limits for Q5 and Q1.
 
-- Q9 selected 482,400 rows in `JoinProbeOutput.AppendCore`. Of 3,666,240 column charges, 3,376,800 were constant. [Partition staging](../../src/QEngine/Operators/Joins/JoinPartitions.cs) accounted for another 192,960 rows in `StageArrow`. Each contained one variable text column. The other 1,447,200 charges were constant. Outside these two sites, the sort made 525 row estimates and the fixed-size check made 87.
+- Q9 selected 482,400 rows in `JoinProbeOutput.AppendCore`. Of 3,666,240 column charges, 3,376,800 were constant. [Partition staging](../../src/RePark/Operators/Joins/JoinPartitions.cs) accounted for another 192,960 rows in `StageArrow`. Each contained one variable text column. The other 1,447,200 charges were constant. Outside these two sites, the sort made 525 row estimates and the fixed-size check made 87.
 - Q13 used fixed-width columns throughout the observed join calls. It made 444,954 estimates in `Capture` and 98,307 in `Stage`. Q5 made only 3,018 estimates in `Stage`. We left both methods unchanged. Q1 made 12 estimates in the sort and used neither modified site.
 
 We extended the [mixed probe experiment](join-memory-limits.md#mixed-probe-rows-on-december-14-2026) to `StageArrow`. The original shortcut for an entirely fixed batch still runs first. When that fails, the first accepted row initializes a mask for that batch. Each accepted row still pays its full charge before selection growth. Batches wider than 64 columns retain the general calculation when the fixed shortcut fails. The mask holds no references to input arrays.
@@ -415,7 +415,7 @@ All 16 invocations returned the same 47 typed rows. Peak tracked state was 29.27
 
 ### Selection arrays during partition staging
 
-[Arrow spill staging](../../src/QEngine/Operators/Joins/JoinPartitions.cs) gathers one selection per partition. Each list starts at four entries and can grow several times during a single batch. At SF 0.25, Q9 sent 734,264 rows through this path in each action. The join chain allocated 86.22 MiB of the worker’s 96.76 MiB during a baseline profile.
+[Arrow spill staging](../../src/RePark/Operators/Joins/JoinPartitions.cs) gathers one selection per partition. Each list starts at four entries and can grow several times during a single batch. At SF 0.25, Q9 sent 734,264 rows through this path in each action. The join chain allocated 86.22 MiB of the worker’s 96.76 MiB during a baseline profile.
 
 We measured the managed allocation delta on the driving thread immediately around each list capacity change. A local diagnostic build accumulated growth counts and bytes in memory and wrote only totals at worker exit. The eligibility check counted new capacities from 16 through 16,384 integers that were powers of two. Each eligible array contains at most 64 KiB of indices. There was no change to partition assignment, page boundaries, row estimates or quotas.
 
@@ -486,11 +486,11 @@ Warm time increased 2.9%, 1.4%, 1.1% and 0.2% in the four pairs. The unchanged c
 
 **An 8 KiB buffer cut Linux join spill write calls by 50.7% at SF 0.1 and 66.9% at SF 0.25.** Tracing changes execution time. These counts establish how much work the prototype removed at the file boundary. The [untraced follow-up](#untraced-join-spill-comparisons) checks the cost of copying data and retaining buffers.
 
-The [spill writer](../../src/QEngine/Execution/SpillWorkspace.cs) uses an unbuffered file. On the first Q9 trace, 2,190 of its 9,150 writes were at most eight bytes each. We targeted at least 40% fewer join writes on both Q9 inputs, at most 256 KiB additional peak tracked state, the same run counts and no increase in bytes written.
+The [spill writer](../../src/RePark/Execution/SpillWorkspace.cs) uses an unbuffered file. On the first Q9 trace, 2,190 of its 9,150 writes were at most eight bytes each. We targeted at least 40% fewer join writes on both Q9 inputs, at most 256 KiB additional peak tracked state, the same run counts and no increase in bytes written.
 
 Both installed Linux x86-64 wheels used `aad60f9` with .NET 11.0.100. A used the [unmodified engine](isolated-left-replay.md#typed-sorting-for-uncombined-counts) with SHA-256 `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302`. B was a local experiment with SHA-256 `a7cd60d1b16a7d0353bb9338e292637dcad6983384a7563284c768657052d0d2`.
 
-To reconstruct B, give each open join run an optional 8,192-byte array when at least 8 MiB of query memory remains. Reserve 8,224 bytes before allocation and release the reservation when the writer closes. Inside [QuotaWriteStream](../../src/QEngine/Execution/QuotaWriteStream.cs), charge each incoming write against the spill quota before accepting it. If the next write would exceed the buffer, drain the existing bytes first. Send requests of at least 8,192 bytes directly to the file. Include pending bytes in the reported position and length. Flush through the quota stream before recording a completed run. Discard pending bytes when abandoning the run. Leave sort and shuffle writes unbuffered.
+To reconstruct B, give each open join run an optional 8,192-byte array when at least 8 MiB of query memory remains. Reserve 8,224 bytes before allocation and release the reservation when the writer closes. Inside [QuotaWriteStream](../../src/RePark/Execution/QuotaWriteStream.cs), charge each incoming write against the spill quota before accepting it. If the next write would exceed the buffer, drain the existing bytes first. Send requests of at least 8,192 bytes directly to the file. Include pending bytes in the reported position and length. Flush through the quota stream before recording a completed run. Discard pending bytes when abandoning the run. Leave sort and shuffle writes unbuffered.
 
 Use the [supervised command](#reproduce) with CPU 1, one cold action, `--warm-repeats 1 --memory-phases` and one profile. Set the supervisor interval to 0.1 seconds. Use the driver from `60e6582` for the first baseline and `a5739e1` for the remaining five invocations. Create a fresh local trace directory for each process. Place the following prefix directly before the installed Python command inside the offline namespace, after CPU affinity is set.
 
@@ -571,7 +571,7 @@ At both scales Q9 was faster in ABBA and slower in BAAB. Q21 had higher warm med
 
 We tried to keep the lower write count while cutting at least half of the previous prototype’s 389 KiB allocation increase on Q21. We also wanted lower median worker allocation on both Q9 inputs. Against the original writer the targets were at least 60% fewer join writes, at most 256 KiB of additional tracked peak memory, the same runs and no material increase in bytes written.
 
-This experiment used a local prototype based on `aad60f9` with wheel SHA-256 `b311d510815c3fbbe90e949e699dfc800742e1fed0bb8ff6e11a82bb5ceca9d4`. The [partition writer](../../src/QEngine/Operators/Joins/JoinPartitions.cs) requested one 16,416-byte reservation when opening its first run, provided at least 8 MiB remained. Every synchronous Arrow batch write could borrow the same 16 KiB array. The [stream](../../src/QEngine/Execution/QuotaWriteStream.cs) charged each request before accepting it, drained the array before returning from a successful batch write and detached it on success or failure. Schema and end markers went directly to the file. The partition set released its reservation before completing its runs or on disposal. There was no cross-query pool.
+This experiment used a local prototype based on `aad60f9` with wheel SHA-256 `b311d510815c3fbbe90e949e699dfc800742e1fed0bb8ff6e11a82bb5ceca9d4`. The [partition writer](../../src/RePark/Operators/Joins/JoinPartitions.cs) requested one 16,416-byte reservation when opening its first run, provided at least 8 MiB remained. Every synchronous Arrow batch write could borrow the same 16 KiB array. The [stream](../../src/RePark/Execution/QuotaWriteStream.cs) charged each request before accepting it, drained the array before returning from a successful batch write and detached it on success or failure. Schema and end markers went directly to the file. The partition set released its reservation before completing its runs or on disposal. There was no cross-query pool.
 
 Use the [trace command](#combining-arrow-ipc-writes-during-join-spill) with driver `1930a44` for the new wheel. Compare with the original traces above. The 98 focused native tests included alternating writes to two streams, cancellation before draining, quota refusal and invalid file writes.
 

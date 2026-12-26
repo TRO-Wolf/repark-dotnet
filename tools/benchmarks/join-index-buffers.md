@@ -8,7 +8,7 @@ The [previous Q9 study](adaptive-join-partitions.md) enabled indexed replay for 
 
 A separate diagnostic build timed 1,440 calls to the Arrow writer and 1,488 reader calls including end-of-stream checks at SF 0.25. Median cumulative time per query was 43 ms writing and 20 ms reading with one worker, then 51 and 26 ms with four. Staging, including the writes, took 154 and 224 ms. Loading and indexing the build partitions, including the build reads, took 49 and 81 ms and allocated 26.6 MB on the execution thread. These timers overlap. Each median uses three warm runs and one profile. The diagnostic build is excluded from every comparison below.
 
-The [new reader](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs) reuses the storage for one partition at a time. It still rereads each partition's own Arrow frames and rebuilds the dictionary and duplicate chains. This avoids a fresh dictionary, link array, value array and validity bitmap for similar-sized partitions. The [replay rules](../../docs/join-planning.md#indexed-payload-replay) retain the earlier limits, check each actual partition and drop storage before fallback. Tests keep previous output alive, change null positions and partition sizes, and cancel the reader after reuse starts.
+The [new reader](../../src/RePark/Operators/Joins/IndexedJoinReplay.cs) reuses the storage for one partition at a time. It still rereads each partition's own Arrow frames and rebuilds the dictionary and duplicate chains. This avoids a fresh dictionary, link array, value array and validity bitmap for similar-sized partitions. The [replay rules](../../docs/join-planning.md#indexed-payload-replay) retain the earlier limits, check each actual partition and drop storage before fallback. Tests keep previous output alive, change null positions and partition sizes, and cancel the reader after reuse starts.
 
 ## Paired Q9 and Q21 measurements
 
@@ -128,7 +128,7 @@ Q2 slowed in both orders in both tight comparisons. Q17 and Q19 slowed 19.0% and
 
 ## Single-worker policy
 
-C limits reuse to joins where execution and Parquet parallelism are both one. With either set above one the join still builds the full payload index when eligible. It allocates storage separately for each partition. The [tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) cover both settings together and separately, and compare the exact output with ordinary replay.
+C limits reuse to joins where execution and Parquet parallelism are both one. With either set above one the join still builds the full payload index when eligible. It allocates storage separately for each partition. The [tests](../../tests/RePark.Tests/ArrowJoinSpillTests.cs) cover both settings together and separately, and compare the exact output with ordinary replay.
 
 The following measurements compare the adaptive build A directly with C on the same generated data. Each comparison uses four invocations. Q9 uses tight limits at SF 0.25. Worker costs use the same definitions as the [earlier profiles](#worker-costs).
 

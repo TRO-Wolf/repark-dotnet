@@ -60,6 +60,7 @@ _FORBIDDEN_ENV_SUBSTRINGS = (
     "ENCRYPTION_KEY",
 )
 _ALLOWED_CREDENTIAL_KEYS = frozenset({"vended_credentials", "rest_vended_credentials"})
+_ALLOWED_CREDENTIAL_KEY_RE = re.compile(r"^spark_sql_catalog_[a-z0-9][a-z0-9_]*_rest_vended_credentials$")
 
 
 def check_nonsecret_env_var(name: str, *, context: str = "configuration") -> None:
@@ -71,7 +72,7 @@ def check_nonsecret_env_var(name: str, *, context: str = "configuration") -> Non
 def check_nonsecret_key(key: str) -> None:
     snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
     normalized = snake.lower().replace("-", "_").replace(".", "_")
-    if normalized in _ALLOWED_CREDENTIAL_KEYS:
+    if normalized in _ALLOWED_CREDENTIAL_KEYS or _ALLOWED_CREDENTIAL_KEY_RE.fullmatch(normalized):
         return
     parts = [p for p in normalized.split("_") if p]
     if normalized in _FORBIDDEN_KEY_TOKENS or any(

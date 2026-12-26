@@ -18,13 +18,19 @@ public sealed partial class IcebergLocalCatalog
         Files = new(Path.Combine(Root, "warehouse"), logicalPrefix);
     }
 
+    /// <summary>
+    /// Checks whether the catalog warehouse directory and catalog.db exist on disk.
+    /// Does not open SQLite or inspect schema guards; call catalog read/open APIs to validate schema compatibility.
+    /// </summary>
     public static bool IsInitialized(string root)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         string fullRoot = Path.GetFullPath(root);
         string warehouse = Path.Combine(fullRoot, "warehouse");
+        string dbPath = Path.Combine(fullRoot, "catalog.db");
         IcebergLocalFileIO.RejectLinks(warehouse);
-        return Directory.Exists(warehouse) && File.Exists(Path.Combine(fullRoot, "catalog.db"));
+        IcebergLocalFileIO.RejectLinks(dbPath);
+        return Directory.Exists(warehouse) && File.Exists(dbPath);
     }
 
     // GetString can decode BLOBs as text even though SQLite treats them as
@@ -55,10 +61,10 @@ public sealed partial class IcebergLocalCatalog
             policy.ExecuteNonQuery();
             using var legacyCheck = connection.CreateCommand();
             legacyCheck.CommandText =
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name LIKE 'qengine_iceberg_%' LIMIT 1;";
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','trigger','index','view') AND name GLOB 'qengine_iceberg_*' LIMIT 1;";
             if (legacyCheck.ExecuteScalar() is not null)
                 throw new InvalidDataException(
-                    "Legacy QEngine SQLite Iceberg catalog tables (qengine_iceberg_*) detected; mixed-version access is disabled. Migrate or recreate the catalog under RePark.");
+                    "Legacy QEngine SQLite Iceberg catalog objects (qengine_iceberg_*) detected; mixed-version access is disabled. Migrate offline with scripts/iceberg/migrate_legacy_catalog.py or recreate the catalog under RePark.");
             return connection;
         }
         catch

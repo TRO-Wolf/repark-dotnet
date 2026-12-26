@@ -6,7 +6,7 @@
 
 In the [comparison with 0.98](analytical-stack.md#q17-and-q21-in-isolation), Q17 had the largest warm time increase with four workers and spill disabled. The query computes a sum and a count per part from 600,572 line items at SF 0.1. It joins the grouped results to a filtered set of parts and their line items. Q18 groups the same input by order. Lines for an order tend to be adjacent, while lines for a part are scattered.
 
-In the [resident decimal reducer](../../src/QEngine/Operators/Aggregates/DecimalGroups.cs), workers collapse adjacent equal keys in each slice. The driver then looks up each partial sum and merges it into the group table. With scattered keys, workers write nearly as many partials as there are input rows. The driver still has to look up almost every key.
+In the [resident decimal reducer](../../src/RePark/Operators/Aggregates/DecimalGroups.cs), workers collapse adjacent equal keys in each slice. The driver then looks up each partial sum and merges it into the group table. With scattered keys, workers write nearly as many partials as there are input rows. The driver still has to look up almost every key.
 
 Build A is the final engine from that comparison, which we used as the baseline here. Build B counts adjacent equal keys before reserving the partial buffer. If an otherwise eligible batch reaches one match per eight rows, rounded down, B stops checking and runs the original parallel reducer. Otherwise it reduces directly on the driver. A match at a worker boundary can overstate the savings by one partial. The threshold only controls scheduling. Both reducers compare actual keys. We tested scattered and clustered keys and left tuning for intermediate distributions open.
 
@@ -152,7 +152,7 @@ The 80 benchmark invocations included 3,008 timed actions per engine. All answer
 
 The Release build passed all 3,000 .NET tests, including 916 Iceberg tests. The installed candidate passed 2,179 Python tests and the local Spark compatibility suites on Spark 3.5.8 with Java 17 (42 passed with nine warnings) and Spark 4.3.0 with Java 21 (46 passed). Ruff and mypy passed. The minimal Python 3.10.20 and PyArrow 18.0.0 install passed the upgrade and rollback checks and rejected a mismatched host.
 
-The [native tests](../../tests/QEngine.Tests/DecimalGroupRunTests.cs) cover nonzero Arrow offsets, 511 and 512 adjacent matches in a 4,096-row batch, cancellation and a refused group. The [Python tests](../../tests/aggregates/test_decimal_groups.py) switch reducers between batches in one query, widen sums beyond Int128, cancel them to zero and check nulls, counts and group order.
+The [native tests](../../tests/RePark.Tests/DecimalGroupRunTests.cs) cover nonzero Arrow offsets, 511 and 512 adjacent matches in a 4,096-row batch, cancellation and a refused group. The [Python tests](../../tests/aggregates/test_decimal_groups.py) switch reducers between batches in one query, widen sums beyond Int128, cancel them to zero and check nulls, counts and group order.
 
 We also compared each installed wheel to DuckDB on 48 generated `SUM(v), COUNT(v)` cases. Each used one batch at 4,095, 4,096, 4,097, 8,192, 65,536 or 65,537 rows and an Int32 or Int64 key. For zero-based row i, the Decimal128(18, 0) value was `i % 301 - 150`. Keys cycled through the type minimum, type maximum, 0, −2, 1, 6 and 100. For a batch of n rows we stopped cycling and repeated the last key for the final `0`, `n // 8 - 1`, `n // 8` or `n // 4` rows. The last variant set the key at index 119 and the amount at index 290 to null. Both builds matched the reference totals, preserved first occurrence order, returned the expected Arrow types and released all reservations.
 
@@ -196,11 +196,11 @@ We used the [generated TPC-H-derived workload](tpch.md#timing-and-evidence) at s
 
 The first two comparisons ran Q17 and Q18 together, with six samples per phase and query in each invocation. The matrix and its no-spill repeat used two. Single-query checks used ten. The matrix and first comparison ran A1, B1, B2, A2. The second comparison and no-spill matrix repeat ran B1, A1, A2, B2. The first single-query checks ran A1, B1, B2, A2, then repeated that sequence with A in both positions. The larger input ran Q17 and Q18 together with four samples per phase in order A1, B1, B2, A2. We repeated both single-query checks on fresh cores using B1, A1, A2, B2, with the unchanged wheel control first. We ran Q2 and Q10 together with six samples per phase, A1, B1, B2, A2, then repeated with A in both positions. Q10 alone used ten samples per phase, B1, A1, A2, B2, with the unchanged control first.
 
-Set `A` and `B` to the absolute Python executables in the two environments and set `DOTNET_ROOT` to the runtime directory. Leave `QENGINE_CLI` unset. Adapt the CPU lists to the host. We used one logical CPU per physical core, selected by [sampling sibling activity](bounded-sort-comparisons.md#reproduce-the-comparisons). The first eight CPU sets were disjoint. For Q10 alone we resampled the cores outside the Q2 and Q10 follow-up set. Run from the B checkout and keep raw reports private.
+Set `A` and `B` to the absolute Python executables in the two environments and set `DOTNET_ROOT` to the runtime directory. Leave `REPARK_CLI` and `QENGINE_CLI` unset. Adapt the CPU lists to the host. We used one logical CPU per physical core, selected by [sampling sibling activity](bounded-sort-comparisons.md#reproduce-the-comparisons). The first eight CPU sets were disjoint. For Q10 alone we resampled the cores outside the Q2 and Q10 follow-up set. Run from the B checkout and keep raw reports private.
 
 ```bash
 set -eu
-unset QENGINE_CLI
+unset REPARK_CLI QENGINE_CLI
 out=$(mktemp -d)
 export DOTNET_PROCESSOR_COUNT=4
 

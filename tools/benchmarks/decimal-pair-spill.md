@@ -6,7 +6,7 @@
 
 The [0.97 study](clustered-pair-replay.md#next-target) identified Q20 as the largest remaining bounded query. It sums shipped quantities by part and supplier, then joins the result to other tables. The previous ordered sort copied three values into an object array for each overflow row. It repeated that work during merges.
 
-The new [C# reducer](../../src/QEngine/Operators/Aggregates/DecimalPairRuns.cs) sorts integer keys and signed 192-bit decimal totals in a typed array. It combines equal keys in each buffer. Compact spill runs store a single signed 64-bit coefficient per group if all sums fit. [Wider runs](../../src/QEngine/Operators/Aggregates/DecimalPairPages.cs) use three limbs so even a subtotal larger than the final decimal type can cancel later. A merge combines all matching subtotals before the output precision check. The [aggregation guide](../../docs/adaptive-aggregation.md#spilling-a-decimal-sum-by-two-integer-keys) describes admission, fallback and profile counters.
+The new [C# reducer](../../src/RePark/Operators/Aggregates/DecimalPairRuns.cs) sorts integer keys and signed 192-bit decimal totals in a typed array. It combines equal keys in each buffer. Compact spill runs store a single signed 64-bit coefficient per group if all sums fit. [Wider runs](../../src/RePark/Operators/Aggregates/DecimalPairPages.cs) use three limbs so even a subtotal larger than the final decimal type can cancel later. A merge combines all matching subtotals before the output precision check. The [aggregation guide](../../docs/adaptive-aggregation.md#spilling-a-decimal-sum-by-two-integer-keys) describes admission, fallback and profile counters.
 
 The SQL and Python interfaces are unchanged. The controls include Q21, which exercises the distinct-count and join spill paths, and a four-core suite with spill disabled.
 
@@ -169,7 +169,7 @@ SELECT
      ON ps_partkey = l_partkey AND ps_suppkey = l_suppkey) AS matching_pairs
 ```
 
-Measure whether filtering the build rows by observed probe keys can reduce the cost of [indexed payload replay](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs). Compare against the current path with both selective and dense probes. Account for the extra key set and any replay under the same memory and spill limits. Check duplicate match order, null keys, timestamps, skew and fallback before enabling an optimization.
+Measure whether filtering the build rows by observed probe keys can reduce the cost of [indexed payload replay](../../src/RePark/Operators/Joins/IndexedJoinReplay.cs). Compare against the current path with both selective and dense probes. Account for the extra key set and any replay under the same memory and spill limits. Check duplicate match order, null keys, timestamps, skew and fallback before enabling an optimization.
 
 ## Per-query timings
 
@@ -254,7 +254,7 @@ The [supervisor](../../scripts/ci/watch_resources.py) checked for at least 16 Gi
 
 ## Verification
 
-The .NET 11 Release build finished with zero warnings and passed 2,932 tests, including 916 Iceberg tests. The [native cases](../../tests/QEngine.Tests/DecimalPairSpillTests.cs) check nullable keys at both widths against the general sort, cancellation of positive and negative subtotals beyond Int128 over two levels of merges, final overflow, cancellation of a running query and ownership of a retained batch.
+The .NET 11 Release build finished with zero warnings and passed 2,932 tests, including 916 Iceberg tests. The [native cases](../../tests/RePark.Tests/DecimalPairSpillTests.cs) check nullable keys at both widths against the general sort, cancellation of positive and negative subtotals beyond Int128 over two levels of merges, final overflow, cancellation of a running query and ownership of a retained batch.
 
 The installed 0.98 wheel passed 2,015 Python tests. The [SQL and DataFrame cases](../../tests/aggregates/test_decimal_pair_spill.py) cover sliced batches, nulls, mixed widths, limits, fallback, early close, disk quota errors and worker recovery. The [benchmark test](../../tests/benchmarks/test_decimal_pair_benchmark.py) rejects repeated or missing groups, unexpected keys, floating-point results and a one-cent error in a large sum. Ruff, formatting, mypy and both Spark profile type checks passed.
 

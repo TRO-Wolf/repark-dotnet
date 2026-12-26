@@ -6,7 +6,7 @@
 
 In [Q21](tpch.py), two subqueries group orders and count suppliers. Each produces at most one row per order. The [compact set](../../docs/join-planning.md#unique-integer-keys) already handles these unique keys. The orders scan also returns only the key after filtering on status, but the planner has no proof that each key occurs once. Replacing this input with a set could silently lose matches.
 
-An [inner join](../../src/QEngine/Operators/Joins/SpillInnerJoin.cs) that builds on the right can now retain these Int32 or Int64 keys in the [same buffer](buffered-inner-joins.md) used for narrow date and decimal payloads. The typed hash table stores all matches. Each duplicate repeats the full probe row. A null build key or a prefix too large for the allowance hands the retained batches and the live reader to ordinary staging. The build never restarts. This path requires spill, Arrow staging and the compact key option. A proven unique key still takes the set path.
+An [inner join](../../src/RePark/Operators/Joins/SpillInnerJoin.cs) that builds on the right can now retain these Int32 or Int64 keys in the [same buffer](buffered-inner-joins.md) used for narrow date and decimal payloads. The typed hash table stores all matches. Each duplicate repeats the full probe row. A null build key or a prefix too large for the allowance hands the retained batches and the live reader to ordinary staging. The build never restarts. This path requires spill, Arrow staging and the compact key option. A proven unique key still takes the set path.
 
 ## Focused comparisons
 
@@ -403,7 +403,7 @@ The full four-worker control without spill took 1,734.11 → 1,732.96 ms warm (�
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) cover a single build pass, duplicate keys across pages, handoff, cancellation and probe output limits. [Python integration tests](../../tests/joins/test_buffered_inner_join.py) exercise both integer widths, nulls on each side, signed extrema, disabled options, resource cleanup and every copy of the probe row.
+The [native tests](../../tests/RePark.Tests/BufferedInnerJoinTests.cs) cover a single build pass, duplicate keys across pages, handoff, cancellation and probe output limits. [Python integration tests](../../tests/joins/test_buffered_inner_join.py) exercise both integer widths, nulls on each side, signed extrema, disabled options, resource cleanup and every copy of the probe row.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,978 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,107 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 

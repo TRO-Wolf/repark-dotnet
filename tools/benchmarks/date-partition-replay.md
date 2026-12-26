@@ -6,9 +6,9 @@
 
 The [resident payload study](resident-payload-index.md) found that Q9 at SF 0.5 still spilled both the 750,000-row order build and the 400,000-row supply build. It wrote 32 runs and indexed only 400,000 build rows during replay. The other 750,000 rows carried a date payload and used a single integer order key.
 
-The [partitioner](../../src/QEngine/Operators/Joins/JoinPartitions.cs) uses eight partitions. At 65,536 rows per partition the old replay index could cover at most 524,288 rows of a single build. The [new limit](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs) is 131,072 rows for one Int32 or Int64 key and a Date32 payload. Other supported payloads and pairs of keys keep the previous limit. The minimum remains 512 rows.
+The [partitioner](../../src/RePark/Operators/Joins/JoinPartitions.cs) uses eight partitions. At 65,536 rows per partition the old replay index could cover at most 524,288 rows of a single build. The [new limit](../../src/RePark/Operators/Joins/IndexedJoinReplay.cs) is 131,072 rows for one Int32 or Int64 key and a Date32 payload. Other supported payloads and pairs of keys keep the previous limit. The minimum remains 512 rows.
 
-This change affects the readback of spilled partitions. The [replay planner](../../src/QEngine/Operators/Joins/JoinSpill.cs) still checks the configured row limit and the estimated partition bytes after allowing room for both input frames. The index must then reserve 2,048 bytes plus 128 per row, up to 16,779,264 bytes. A refused index can fall back before emitting output. Partitions that exceed the ordinary hash budget continue through block replay.
+This change affects the readback of spilled partitions. The [replay planner](../../src/RePark/Operators/Joins/JoinSpill.cs) still checks the configured row limit and the estimated partition bytes after allowing room for both input frames. The index must then reserve 2,048 bytes plus 128 per row, up to 16,779,264 bytes. A refused index can fall back before emitting output. Partitions that exceed the ordinary hash budget continue through block replay.
 
 ## Focused comparisons
 
@@ -258,7 +258,7 @@ All three pooled warm medians remained slower on the third set of cores. The dif
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) stop a 65,537-row partition during replay and verify cancellation, disposal and the lifetime of the returned date buffer. The [Python tests](../../tests/joins/test_join_replay.py) cover both old and new upper bounds and the first row above each. They check duplicate order, null dates, the integer payload control, disabled batch probing, a tight budget and released spill files.
+The [native tests](../../tests/RePark.Tests/ArrowJoinSpillTests.cs) stop a 65,537-row partition during replay and verify cancellation, disposal and the lifetime of the returned date buffer. The [Python tests](../../tests/joins/test_join_replay.py) cover both old and new upper bounds and the first row above each. They check duplicate order, null dates, the integer payload control, disabled batch probing, a tight budget and released spill files.
 
 A separate generated comparison ran 24 cases per installed wheel against DuckDB. Each case joined seven probe rows to a build with one large partition and a single row in a second partition. For a signed key of either width we used the minimum value plus eight times the row number modulo 4,093, with the final key one above the signed minimum. Each thirteenth date was null. The row limit equaled the size of the larger partition, so the extra row forced a spill. The checks compared all result tuples with multiplicity, verified key and date types, and required clean spill directories and zero outstanding reservations.
 

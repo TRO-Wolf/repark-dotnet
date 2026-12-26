@@ -323,9 +323,9 @@ For expiration, orphan removal and rewrites, ship read-only candidate inventorie
 
 ### 4. Extend formats, streaming and Connect
 
-Prioritize outstanding v2 Parquet and delete gaps. Scope Avro and ORC data files and v3 features independently with golden fixtures, malformed input tests and explicit refusal until semantics are complete. Bind every Spark profile to a tested connector. Keep Spark 4.3 Iceberg unqualified until an actual compatible connector passes.
+Prioritize outstanding v2/v3 Parquet and delete gaps. Scope Avro and ORC data files and remaining v3 features independently with golden fixtures, malformed input tests and explicit refusal until semantics are complete. Bind every Spark profile to a tested connector: active qualification uses Spark 4.3 Classic/Connect and the independent Spark 4.1.4 / Iceberg 1.12.0 JDBC lane. Keep Spark 4.3 Iceberg connector interop unqualified until an actual compatible connector passes.
 
-Build streaming on pinned append intervals, durable source offsets, checkpoint ownership, epoch identity and idempotent sink receipts. Stop on unsupported history changes. Test restart at each publication boundary, changed query identity and expired history. Route Connect through the same native plans, permissions, cancellation and errors. Test stock clients, conflicting catalog names, interrupted streams and session isolation.
+Checkpointed micro-batch Structured Streaming (pinned append intervals, tumbling/sliding time windows, WAL-durable watermarks, stateful `update`/`append` eviction, and native Iceberg `MERGE` upsert sinks) and expanded Spark Connect 4.3 (relations, `spark.catalog.*` RPCs, parameterized SQL, and local Iceberg v3 reads/DDL/DML) are implemented and tested locally and in hosted CI. Continue qualifying restart boundaries, changed query identity, expired history, disconnected Connect stream reattachment, and multi-host failover separately before unattended promotion.
 
 ### 5. Decide rollout per workload
 

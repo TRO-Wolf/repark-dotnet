@@ -5,7 +5,7 @@
 ## What changed
 
 - **Q15.** Each branch reads the same filtered Parquet file and computes the same exact sum per supplier. The new [query-local reuse path](../../docs/architecture.md#repeated-grouped-decimal-sums) copies completed groups into bounded Arrow pages. Every consumer must agree on the input, projection, keys and metrics. The ordinary reduction handles incomplete scans, mismatches and quota refusal. At SF 0.1 the engine processed 22,830 qualifying rows once instead of twice. It replayed 1,000 supplier totals. At SF 0.25 those counts were 57,077 and 2,500.
-- **Q16.** The spill-capable reducer and final sort both compare boxed values. [The comparator](../../src/QEngine/Operators/Sort/StatefulSort.cs) now checks matching Int64, string and Int32 pairs directly. Other types use the general comparator. The existing null placement, UTF-8 scalar ordering, sort direction and tie-breaking rules still apply.
+- **Q16.** The spill-capable reducer and final sort both compare boxed values. [The comparator](../../src/RePark/Operators/Sort/StatefulSort.cs) now checks matching Int64, string and Int32 pairs directly. Other types use the general comparator. The existing null placement, UTF-8 scalar ordering, sort direction and tie-breaking rules still apply.
 
 ## Paired measurements
 
@@ -104,7 +104,7 @@ The second spill-enabled check reversed the Q12 slowdown. The Q19 changes were s
 
 ## Correctness and reproducibility
 
-Local verification passed 3,015 .NET tests and 2,201 installed Python tests, Ruff, formatting, mypy, the revenue example and ordered merge recovery. The [native tests](../../tests/QEngine.Tests/ParquetAggregateReuseTests.cs) cover cancellation while producing and replaying results, concurrent executions with input replacement, quota refusal, reclamation and decimal overflow. The [SQL tests](../../tests/aggregates/test_parquet_aggregate_reuse.py) compare schemas, nulls, expressions, predicates, input replacement across actions, pruned scans and early limits. The [ordering tests](../../tests/aggregates/test_presorted_runs.py) cover mixed keys, Unicode scalar values, integer extremes, nulls, ties, spill and top-k.
+Local verification passed 3,015 .NET tests and 2,201 installed Python tests, Ruff, formatting, mypy, the revenue example and ordered merge recovery. The [native tests](../../tests/RePark.Tests/ParquetAggregateReuseTests.cs) cover cancellation while producing and replaying results, concurrent executions with input replacement, quota refusal, reclamation and decimal overflow. The [SQL tests](../../tests/aggregates/test_parquet_aggregate_reuse.py) compare schemas, nulls, expressions, predicates, input replacement across actions, pruned scans and early limits. The [ordering tests](../../tests/aggregates/test_presorted_runs.py) cover mixed keys, Unicode scalar values, integer extremes, nulls, ties, spill and top-k.
 
 Use the [installed-wheel procedure](filtered-parquet-reads.md#reproduce). An independent rebuild of C gave the same wheel and CycloneDX inventory byte for byte. All four are QEngine 0.88.0 Release wheels for Linux x86-64. The measurements used .NET 11, Python 3.12, PyArrow 26.0.1, DuckDB and duckdb-extension-tpch 2.0.0 on a shared Threadripper 3970X. Each query had a 256 MiB memory limit, 1,000,000 state rows and a 1 GiB spill limit. The guard monitored available RAM and free disk. Tests used generated files in loopback-only network namespaces.
 

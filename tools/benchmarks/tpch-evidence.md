@@ -41,10 +41,10 @@ The comparator validates every profile. Only the timed actions contribute to
 latency ratios. Native working set may cover the worker's lifetime.
 
 QEngine resources include `elapsed_milliseconds` and `cpu_milliseconds`. When
-present, [worker_gc](../../src/QEngine/Execution/WorkerGcMetrics.cs) reports allocated
+present, [worker_gc](../../src/RePark/Execution/WorkerGcMetrics.cs) reports allocated
 bytes, collection counts, pause time and the signed change in large object heap
 size between collection snapshots. A null change means no usable pair of
-snapshots. [worker_jit](../../src/QEngine/Execution/WorkerJitMetrics.cs) reports
+snapshots. [worker_jit](../../src/RePark/Execution/WorkerJitMetrics.cs) reports
 compiled methods, IL bytes and compilation time. Both groups measure the whole
 .NET process during profiling, including concurrent work. Compilation time can
 overlap query execution. Older reports that omit either group leave it absent

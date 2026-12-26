@@ -11,9 +11,9 @@ For a notebook or short script, just import `repark_dotnet` and run queries dire
 ```python
 import repark_dotnet as rp
 
-assert qe.sql("SELECT 5 / 2 AS q").collect()[0].q == 2.5
-qe.sql("SELECT 7 AS amount").create_or_replace_temp_view("orders")
-qe.sql("SELECT SUM(amount) AS total FROM orders").show()
+assert rp.sql("SELECT 5 / 2 AS q").collect()[0].q == 2.5
+rp.sql("SELECT 7 AS amount").create_or_replace_temp_view("orders")
+rp.sql("SELECT SUM(amount) AS total FROM orders").show()
 ```
 
 For a job with its own limits or catalogs, keep the session handle (`with` block or `session.stop()`). Open sessions also clean up automatically at interpreter exit. The following block also works inside a function that has no access to the default session.
@@ -57,11 +57,11 @@ A read builds a lazy plan. The first local action starts the bundled worker. A r
 
 Aliases preserve the original argument names. Use `frame["profile"]` for a column whose name collides with a method. Both APIs collect Spark-style `Row` objects. The lower-level `repark_dotnet.Session` has separate ownership and returns dictionaries. Its views are outside module-level session lookup.
 
-A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. See the [numeric literal rules](types.md#numeric-literals-in-select) for decimal inference. SQL parameters and complete Spark error mapping remain compatibility gaps. The [session tests](../tests/spark/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
+A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. See the [numeric literal rules](types.md#numeric-literals-in-select) for decimal inference. The Spark façade (`repark_dotnet.spark.sql`) supports named/positional SQL parameters and maps blank SQL/filter errors to `ParseException` and missing tables to `AnalysisException`, while preserving the base `repark_dotnet.Session` error contract. The [session tests](../tests/spark/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
 
 ### Explicit session profiles
 
-In the 0.92 candidate, save the following as `repark.toml`. Use an absolute path to a disposable local warehouse if you want to try the optional catalog block. The example query needs no catalog.
+Both YAML (`reparkdn.yaml`) and TOML (`repark.toml`) profiles are supported via `config_file` / `configFile`. As a minimal TOML example, save the following as `repark.toml`. Use an absolute path to a disposable local warehouse if you want to try the optional catalog block. The example query needs no catalog.
 
 ```toml
 [default.session]

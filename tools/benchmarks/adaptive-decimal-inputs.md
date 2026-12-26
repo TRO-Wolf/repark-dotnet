@@ -10,7 +10,7 @@ The [adaptive reducer](../../docs/adaptive-aggregation.md#reading-decimal-inputs
 
 ## Focused comparisons
 
-A is the [buffered inner join build](buffered-inner-joins.md). B adds the [input binding loop](../../src/QEngine/Operators/Aggregates/CompactStringGroupCache.cs). The earlier comparison substitutes the [0.99 build](bounded-sort-comparisons.md) for A, so it includes all changes since that point.
+A is the [buffered inner join build](buffered-inner-joins.md). B adds the [input binding loop](../../src/RePark/Operators/Aggregates/CompactStringGroupCache.cs). The earlier comparison substitutes the [0.99 build](bounded-sort-comparisons.md) for A, so it includes all changes since that point.
 
 All measurements used generated Parquet data, installed Release wheels and both comparison orders. The bounded comparison on CPU 9 used A1, B1, B2, A2. The earlier comparison on the same core reversed those orders. Both ran at SF 0.1 with four cold and four warm samples per query in each invocation. The larger run used SF 0.25 with three of each on CPU 15 in B1, A1, A2, B2 order. The [mode guide](README.md#inner-joins-and-analytical-queries) describes the default and bounded limits. All three comparisons enabled spill.
 
@@ -287,7 +287,7 @@ Without spill Q9, Q17 and Q19 improved in both pairs. Q10 had mixed directions. 
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) cover sliced Arrow buffers, wide sums that return to the output range, final overflow, mixed metrics and tight budgets. The [installed Python tests](../../tests/aggregates/test_adaptive_aggregate.py) exercise cache collisions, long keys, nullable arguments, null keys, forced spill and opt-outs.
+The [native tests](../../tests/RePark.Tests/CompactStringGroupingTests.cs) cover sliced Arrow buffers, wide sums that return to the output range, final overflow, mixed metrics and tight budgets. The [installed Python tests](../../tests/aggregates/test_adaptive_aggregate.py) exercise cache collisions, long keys, nullable arguments, null keys, forced spill and opt-outs.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,970 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,091 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 
