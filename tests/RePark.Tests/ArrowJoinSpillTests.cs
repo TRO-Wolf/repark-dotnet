@@ -545,11 +545,11 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     [Theory]
     [InlineData(1, 900)]
     [InlineData(4, 900)]
-    [InlineData(4, 21_252)]
-    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns(int lanes, int rowsPerPart)
+    [InlineData(4, 24_000)]
+    public void FixedPartitionBuffersAndLazyValiditySurviveAlternatingNullPatterns(int lanes, int rowsPerPart)
     {
-        // Cover full reuse, fresh storage and array-only reuse across
-        // non-null, mixed-null, all-null and non-null payloads.
+        // Cover reused and fresh storage across non-null, mixed-null,
+        // all-null and non-null payloads, including larger parallel builds.
         var buildKeys = new Int32Array.Builder();
         var buildVals = new Int64Array.Builder();
         for (int pass = 0; pass < 3; pass++)

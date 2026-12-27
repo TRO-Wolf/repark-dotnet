@@ -50,32 +50,30 @@ internal static partial class RelationalOps
     // its gathered values. No partition can retain a view into these arrays.
     // Two dictionary slots (72 bytes), link (4), payload (<=16) and validity
     // (<=1) fit the existing 128-byte charge even with 25% spare capacity.
-    private sealed class JoinReplayBuffers(int capacity, int width, bool reuseIndex)
+    private sealed class PayloadReplayBuffers(int capacity, int width)
     {
-        // Width zero is a key-only count table. It has no links or payload.
-        internal readonly int[] Next = width == 0 ? [] : new int[capacity];
-        internal readonly byte[] Data = width == 0 ? [] : new byte[capacity * width];
-        internal readonly byte[] Valid = width == 0 ? [] : new byte[(capacity + 7) / 8];
+        internal readonly int[] Next = new int[capacity];
+        internal readonly byte[] Data = new byte[capacity * width];
+        internal readonly byte[] Valid = new byte[(capacity + 7) / 8];
         private object? tails;
 
         private static int MaxCapacity(int count) => count + count / 4;
-        internal bool Fits(int count) => count <= capacity && capacity <= MaxCapacity(count);
+        internal bool Fits(int count) => count <= Next.Length && Next.Length <= MaxCapacity(count);
 
-        internal static JoinReplayBuffers Create(int count, long[] partitions, int width, int rowLimit, bool reuseIndex)
+        internal static PayloadReplayBuffers Create(int count, long[] partitions, int width, int rowLimit)
         {
             int size = count;
             foreach (long rows in partitions)
                 if (rows > size && rows <= rowLimit && rows <= MaxCapacity(count)) size = (int)rows;
-            return new JoinReplayBuffers(size, width, reuseIndex);
+            return new PayloadReplayBuffers(size, width);
         }
 
-        internal Dictionary<TKey, int> Reset<TKey>(int count, out bool reused) where TKey : struct, IEquatable<TKey>
+        internal Dictionary<TKey, int> Reset<TKey>(out bool reused) where TKey : struct, IEquatable<TKey>
         {
             reused = tails is not null;
-            if (!reuseIndex) return new Dictionary<TKey, int>(count);
             if (tails is null)
             {
-                var created = new Dictionary<TKey, int>(capacity);
+                var created = new Dictionary<TKey, int>(Next.Length);
                 tails = created;
                 return created;
             }
@@ -87,7 +85,7 @@ internal static partial class RelationalOps
 
     private static IEnumerable<RecordBatch> ProbeIndexedPayload(SortRun probe, SortRun build, int[] leftKeys,
         int[] rightKeys, int[] columns, Schema right, Schema output, int count, int width,
-        EngineOptions options, CancellationToken ct, JoinReplayBuffers? buffers) =>
+        EngineOptions options, CancellationToken ct, PayloadReplayBuffers? buffers) =>
         ProbePayloadBatches(JoinRunBatches(build, ct), () => JoinRunBatches(probe, ct), leftKeys,
             rightKeys, columns, right, output, count, width, options, ct, buffers: buffers);
 
@@ -97,7 +95,7 @@ internal static partial class RelationalOps
         Func<IEnumerable<RecordBatch>> openProbe, int[] leftKeys, int[] rightKeys, int[] columns,
         Schema right, Schema output, int count, int width, EngineOptions options, CancellationToken ct,
         JoinBuildObserver? onBufferedBuild = null, JoinChainFilter? chainFilter = null,
-        JoinReplayBuffers? buffers = null)
+        PayloadReplayBuffers? buffers = null)
     {
         if (rightKeys.Length == 2)
             return Replay<IntegerJoinPair>(lookup => CreatePairJoinBatchProbe(lookup, leftKeys, ct));
@@ -109,7 +107,7 @@ internal static partial class RelationalOps
             where TKey : struct, IEquatable<TKey>
         {
             bool reused = false;
-            var tails = buffers?.Reset<TKey>(count, out reused) ?? new Dictionary<TKey, int>(count);
+            var tails = buffers?.Reset<TKey>(out reused) ?? new Dictionary<TKey, int>(count);
             var next = buffers?.Next ?? new int[count];
             using var payload = ReadPayload(tails, next);
             if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused);
