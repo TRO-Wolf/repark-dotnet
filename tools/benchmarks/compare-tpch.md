@@ -13,6 +13,13 @@ Version changes require `--allow-version-change`. Allow a deliberate control cha
 with a repeatable flag, for example `--allow-control no_parallel_join_probe`.
 `--allow-control runs` permits different session counts. SQL, inputs and result identity cannot be waived.
 
+If the candidate advertises one additional worker capability, pass
+`--expect-added-capability streamingStateStep` to the comparator or
+`run_tpch_matrix`, substituting the name you expect. The comparison fails
+unless that entry is new and removing it gives the original ordered list.
+The pair report records both lists. The matrix still checks baseline repeats
+without this exception. The worker protocol must match throughout.
+
 `--allow-control batch_size` permits different RePark .NET logical batch sizes.
 The original driver used the session default of 8,192 rows, so v1 reports
 without `batch_size` compare as 8,192. An explicit value must be a positive

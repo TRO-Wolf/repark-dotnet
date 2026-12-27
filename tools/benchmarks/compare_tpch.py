@@ -248,6 +248,7 @@ class MemoryTrace:
 class Artifact:
     config: Object
     queries: dict[str, Query]
+    capabilities: tuple[str, ...]
     memory: MemoryTrace | None = None
 
 
@@ -470,7 +471,7 @@ def validate_artifact(value: object) -> Artifact:
     for key in ("engineVersion", "framework", "runtimeVersion", "runtimeBuild", "architecture"):
         _text(native.get(key), f"repark_dotnet.native_identity.{key}")
     _int(native.get("protocol"), "repark_dotnet.native_identity.protocol", 1)
-    _strings(native.get("capabilities"), "repark_dotnet.native_identity.capabilities")
+    capabilities = _strings(native.get("capabilities"), "repark_dotnet.native_identity.capabilities")
     generator = _object(data.get("generator"), "generator")
     for key in ("duckdb", "extension_package", "seed", "compression"):
         _text(generator.get(key), f"generator.{key}")
@@ -574,7 +575,7 @@ def validate_artifact(value: object) -> Artifact:
         memory = _memory_trace(config["memory_phases"], queries)
         # Require matching instrumentation and query order, never identical times, peaks or process IDs.
         config["memory_phases"] = [window.name for window in memory.windows]
-    return Artifact(config, queries, memory)
+    return Artifact(config, queries, tuple(capabilities), memory)
 
 
 def _compare_config(left: object, right: object, allowed: set[str], differences: Object, path: str = "") -> None:
@@ -595,6 +596,7 @@ def compare_artifacts(
     *,
     allow_controls: Iterable[str] = (),
     allow_version_change: bool = False,
+    expect_added_capability: str | None = None,
     max_regression_percent: float | None = None,
 ) -> Object:
     """Validate identity and compute candidate/baseline ratios; warm RePark .NET time drives the optional gate."""
@@ -607,9 +609,15 @@ def compare_artifacts(
     if "arrow_pool" in controls and ("arrow_pool" not in left.config or "arrow_pool" not in right.config):
         raise ComparisonError("arrow_pool comparison requires verified evidence on both sides")
     differences: Object = {}
-    _compare_config(
-        left.config, right.config, controls | (VERSION_PATHS if allow_version_change else set()), differences
-    )
+    allowed = controls | (VERSION_PATHS if allow_version_change else set())
+    if expect_added_capability is not None:
+        # Validation already rejects duplicates. Removing the sole new entry
+        # must reproduce the original capability list in its original order.
+        added = expect_added_capability
+        if added not in right.capabilities or tuple(c for c in right.capabilities if c != added) != left.capabilities:
+            raise ComparisonError(f"Expected the candidate to add only the capability {added!r}")
+        allowed.add("repark_dotnet.native_identity.capabilities")
+    _compare_config(left.config, right.config, allowed, differences)
     if list(left.queries) != list(right.queries):
         raise ComparisonError("Query selection or execution order differs")
     comparisons: Object = {}
@@ -664,6 +672,7 @@ def compare_artifacts(
         "passed": not regressions,
         "allowed_controls": sorted(controls),
         "allow_version_change": allow_version_change,
+        "expect_added_capability": expect_added_capability,
         "differences": differences,
         "max_warm_regression_percent": max_regression_percent,
         "regressions": regressions,
@@ -698,6 +707,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--allow-version-change", action="store_true")
+    parser.add_argument("--expect-added-capability", help="Require exactly this additional worker capability")
     parser.add_argument("--allow-control", action="append", default=[], choices=sorted(CONTROLS))
     parser.add_argument(
         "--max-regression-percent", type=float, help="Fail if any RePark .NET warm median exceeds this increase"
@@ -710,6 +720,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             load_artifact(args.candidate),
             allow_controls=args.allow_control,
             allow_version_change=args.allow_version_change,
+            expect_added_capability=args.expect_added_capability,
             max_regression_percent=args.max_regression_percent,
         )
         result["baseline"] = str(args.baseline)

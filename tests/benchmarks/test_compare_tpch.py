@@ -355,6 +355,45 @@ def test_version_and_execution_control_changes_require_explicit_allowances() -> 
         compare_artifacts(baseline, candidate, allow_controls=["inputs"])
 
 
+def test_added_worker_capability_is_explicit_and_auditable() -> None:
+    baseline, candidate = evidence(), evidence()
+    path = "repark_dotnet.native_identity.capabilities"
+    replace(candidate, path, ["streamingStateStep", "worker"])
+    with pytest.raises(ComparisonError, match="capabilities"):
+        compare_artifacts(baseline, candidate, allow_version_change=True)
+    result = compare_artifacts(baseline, candidate, expect_added_capability="streamingStateStep")
+    assert result["passed"] and result["expect_added_capability"] == "streamingStateStep"
+    assert nested(result, "differences")[path] == {
+        "baseline": ["worker"],
+        "candidate": ["streamingStateStep", "worker"],
+    }
+    replace(candidate, "repark_dotnet.native_identity.protocol", 4)
+    with pytest.raises(ComparisonError, match="protocol"):
+        compare_artifacts(baseline, candidate, expect_added_capability="streamingStateStep")
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        ["read", "worker"],
+        ["read", "other", "worker"],
+        ["read", "new", "other", "worker"],
+        ["new", "worker"],
+        ["worker", "new", "read"],
+        ["read", "new", "worker", "new"],
+    ],
+)
+def test_added_capability_rejects_missing_unexpected_removed_reordered_or_duplicate_entries(
+    capabilities: list[str],
+) -> None:
+    baseline, candidate = evidence(), evidence()
+    path = "repark_dotnet.native_identity.capabilities"
+    replace(baseline, path, ["read", "worker"])
+    replace(candidate, path, capabilities)
+    with pytest.raises(ComparisonError, match="capabilit"):
+        compare_artifacts(baseline, candidate, expect_added_capability="new")
+
+
 def test_different_sample_counts_are_explicit_and_still_validate_every_raw_sample() -> None:
     baseline, candidate = evidence(), evidence()
     candidate["runs"] = 2

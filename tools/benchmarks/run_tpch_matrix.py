@@ -257,6 +257,7 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
     allowed = ("buffer_parquet_input",) if buffered else ()
     metadata = {
         "mode": args.mode,
+        "expect_added_capability": args.expect_added_capability,
         "buffer_parquet_input": buffered,
         "mode_settings": asdict(mode),
         "placements": placements,
@@ -342,7 +343,12 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
                 reference = artifact
             check_plan(artifact, mode, args.runs, args.warm_repeats, workload, args.profile_repeats)
             check_input_buffer(artifact, buffered, label)
-            compare_artifacts(reference, artifact, allow_controls=allowed)
+            compare_artifacts(
+                reference,
+                artifact,
+                allow_controls=allowed,
+                expect_added_capability=args.expect_added_capability if label.startswith("b") else None,
+            )
         if args.synchronize_clients:
             evidence = synchronized_evidence(artifacts)
             (root / f"{label}-memory.json").write_text(json.dumps(evidence, indent=2, allow_nan=False))
@@ -351,7 +357,10 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
         for i in range(mode.clients):
             name = f"{pair}-{i}"
             report = compare_artifacts(
-                load_artifact(root / f"a{name}.json"), load_artifact(root / f"b{name}.json"), allow_controls=allowed
+                load_artifact(root / f"a{name}.json"),
+                load_artifact(root / f"b{name}.json"),
+                allow_controls=allowed,
+                expect_added_capability=args.expect_added_capability,
             )
             (root / f"pair-{name}.json").write_text(json.dumps(report, indent=2, allow_nan=False))
 
@@ -360,6 +369,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True, help="Baseline wheel's Python executable")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate wheel's Python executable")
+    parser.add_argument("--expect-added-capability", help="Require exactly this additional candidate worker capability")
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument(
         "--execution-parallelism", type=int, choices=range(1, 9), help="CPUs and execution lanes per client"
