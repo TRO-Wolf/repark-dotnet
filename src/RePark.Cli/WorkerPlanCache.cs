@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -37,10 +36,17 @@ internal sealed class WorkerPlanCache
         reused = candidate.WrittenSpan.SequenceEqual(key);
         if (reused) return plan;
 
-        var compiled = JsonSerializer.SerializeToElement(PlanPreparation.Prepare(request, parquetSources));
-        if (candidate.WrittenCount <= MaxRequestBytes && JsonMarshal.GetRawUtf8Value(compiled).Length <= MaxPlanBytes)
+        // The expanded plan is already JSON. Reuse the key buffer on a
+        // miss and let JsonElement own the parsed bytes independently.
+        var expanded = PlanPreparation.Prepare(request, parquetSources);
+        var nextKey = candidate.WrittenCount <= MaxRequestBytes ? candidate.WrittenSpan.ToArray() : null;
+        candidate.ResetWrittenCount();
+        using (var writer = new Utf8JsonWriter(candidate, new JsonWriterOptions { MaxDepth = 64 }))
+            expanded.WriteTo(writer);
+        var compiled = JsonElement.Parse(candidate.WrittenSpan);
+        if (nextKey is not null && candidate.WrittenCount <= MaxPlanBytes)
         {
-            key = candidate.WrittenSpan.ToArray();
+            key = nextKey;
             plan = compiled;
         }
         return compiled;
