@@ -12,6 +12,8 @@
 
 Use a private executable tmpfs with space for two installed environments, temporary Arrow and Parquet files, .NET bundle extraction, logs and spills. Set the temporary paths **before** the offline wrapper creates a temporary home. Build into scratch from a source archive or reuse a verified wheel. On systems where tmpfs is mounted noexec, keep an existing installed runtime on executable storage and use RAM for the datasets. Monitor swap as well as free RAM. Tmpfs can be paged out.
 
+A local wheel install can also write an unpacked copy to the package cache. With locked dependencies already installed, use `uv --no-cache pip install --no-deps --python "$interpreter" "$wheel"` after setting `TMPDIR` to scratch, then run `uv pip check --python "$interpreter"`. This keeps the local wheel out of the persistent cache.
+
 The commands below assume two absolute Python interpreter paths in `A` and `B`, with the matching wheels installed, and a Bash shell in the checkout root. Install DuckDB and its packaged TPC-H extension at 2.0.0, Polars 2.2.0 and PyArrow 26.0.1 before isolation. Choose four available physical cores and adjust the reserves for the host. Use the flag for the extra capability only when comparing the two revisions below.
 
 ```bash
