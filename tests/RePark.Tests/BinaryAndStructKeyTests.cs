@@ -695,5 +695,61 @@ public sealed class BinaryAndStructKeyTests : IDisposable
         Assert.Equal("2", Snapshot(grouped[1][1])); // NaN and NaN group together
     }
 
+    [Fact]
+    public void BinaryLengthOctetLengthAndStructCastToStringMatchSparkSemantics()
+    {
+        var fsb4 = new FixedSizeBinaryType(4);
+        var innerType = new StructType([new Field("flag", BooleanType.Default, true), new Field("tag", StringType.Default, true)]);
+        var outerType = new StructType([
+            new Field("n", Int32Type.Default, true),
+            new Field("txt", StringType.Default, true),
+            new Field("inner", innerType, true)
+        ]);
+        var listStructType = new StructType([new Field("arr", new ListType(new Field("element", Int32Type.Default, true)), true)]);
+        var schema = new Schema([
+            new Field("id", Int32Type.Default, false),
+            new Field("b", BinaryType.Default, true),
+            new Field("f", fsb4, true),
+            new Field("s", StringType.Default, true),
+            new Field("st", outerType, true),
+            new Field("bad_st", listStructType, true)
+        ], null);
+
+        string path = WriteArrow("binary_struct_str.arrows", schema, new RecordBatch(schema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 1, 2, 3 }),
+            ArrowValues.Build(BinaryType.Default, new object?[] { System.Array.Empty<byte>(), new byte[] { 0x00, 0xFF, 0x10 }, null }),
+            ArrowValues.Build(fsb4, new object?[] { new byte[] { 1, 2, 3, 4 }, new byte[] { 9, 8, 7, 6 }, null }),
+            ArrowValues.Build(StringType.Default, new object?[] { "café", "🚀", null }),
+            ArrowValues.Build(outerType, new object?[] {
+                new object?[] { 10, "hi", new object?[] { true, "" } },
+                new object?[] { null, "x", null },
+                null
+            }),
+            ArrowValues.Build(listStructType, new object?[] {
+                new object?[] { new object?[] { 1, 2 } },
+                null,
+                null
+            })
+        ], 3));
+        var sources = new Dictionary<string, string> { ["t"] = path };
+
+        var rows = RunSql(
+            "SELECT id, LENGTH(b), OCTET_LENGTH(b), LENGTH(f), OCTET_LENGTH(f), LENGTH(s), OCTET_LENGTH(s), " +
+            "CAST(st AS STRING), TRY_CAST(st AS STRING), CAST(named_struct('a', id, 'b', b) AS STRING) " +
+            "FROM t ORDER BY id",
+            sources);
+
+        Assert.Equal(3, rows.Count);
+        Assert.Equal(["1", "0", "0", "4", "4", "4", "5", "{10, hi, {true, }}", "{10, hi, {true, }}", "{1, }"],
+            rows[0].Select(Snapshot));
+        Assert.Equal(["2", "3", "3", "4", "4", "1", "4", "{null, x, null}", "{null, x, null}"],
+            rows[1].Take(9).Select(Snapshot));
+        Assert.Equal(["3", "null", "null", "null", "null", "null", "null", "null", "null", "{3, null}"],
+            rows[2].Select(Snapshot));
+
+        // Struct containing list/map still fails cast to string cleanly.
+        Assert.Throws<ArgumentException>(() => RunSql("SELECT CAST(bad_st AS STRING) FROM t", sources));
+    }
+
     public void Dispose() => Directory.Delete(_root, recursive: true);
 }

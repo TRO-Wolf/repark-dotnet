@@ -702,9 +702,8 @@ def test_struct_scalar_and_key_operations_fail_at_binding(tmp_path: Path) -> Non
         assert len(frame.select("details").distinct().collect()) > 0
         assert len(frame.filter(SF.col("details") == SF.col("details")).collect()) > 0
         assert len(frame.agg(SF.min("details")).collect()) == 1
-        for operation in (
-            lambda: frame.select(SF.col("details").cast("string")).collect(),
-            lambda: frame.agg(SF.sum("details")).collect(),
-        ):
-            with pytest.raises(QueryError, match="[Ss]truct|numeric|Cannot cast"):
-                operation()
+        cast_rows = frame.select(SF.col("details").cast("string").alias("s")).collect()
+        assert len(cast_rows) > 0
+        assert any(r.s is not None and r.s.startswith("{") and r.s.endswith("}") for r in cast_rows)
+        with pytest.raises(QueryError, match="[Ss]truct|numeric|Cannot cast"):
+            frame.agg(SF.sum("details")).collect()

@@ -139,13 +139,11 @@ public static class IcebergTableReplacement
         Dictionary<string, string>? mergedUpdates = null;
         if (tableProperties is { Count: > 0 })
         {
+            IcebergPropertiesEvolution.ValidateWritableProperties(tableProperties, allowFormatVersion: true);
             var propsObj = root["properties"] as JsonObject ?? new JsonObject();
             mergedUpdates = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (k, v) in tableProperties)
             {
-                if (k.StartsWith("encryption.", StringComparison.Ordinal) ||
-                    k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl")
-                    throw new NotSupportedException($"Unsupported Iceberg table property '{k}'.");
                 if (string.Equals(k, "format-version", StringComparison.Ordinal))
                     continue;
                 propsObj[k] = v;

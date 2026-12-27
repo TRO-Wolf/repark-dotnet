@@ -168,6 +168,100 @@ public sealed class ParallelIntegerGroupTests
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void IntegerOutputPreservesKeyWidthNullSumsAndCountsAcrossBatches(bool wideKeys, bool countValues)
+    {
+        long edge = wideKeys ? long.MinValue : int.MinValue;
+        long?[] keys = [edge, null, 9, 3, 8, 9, null, 8];
+        long?[] values = [null, int.MaxValue, 5, null, int.MaxValue, -5, null, 1];
+        using var input = Input(wideKeys, true, i => keys[i], i => values[i], offset: 3, length: keys.Length);
+        var options = new EngineOptions(BatchSize: 2);
+        string[] expected = countValues
+            ? [$"{edge}|1|null|0", "null|2|2147483647|1", "9|2|0|2", "3|1|null|0", "8|2|2147483648|2"]
+            : [$"{edge}|1|null", "null|2|2147483647", "9|2|0", "3|1|null", "8|2|2147483648"];
+        Assert.Equal(expected, Run([input], options, out var metrics, countValues: countValues));
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ConsecutiveGroupsKeepTheirSlotsAcrossPagesGapsAndNulls(bool wideKeys, bool countValues)
+    {
+        const int groups = 4099;
+        long start = wideKeys ? long.MaxValue - groups + 1 : -2051;
+        using var first = Input(wideKeys, false, i => start + i / 2, i => i % 2 == 0 ? null : i,
+            offset: 5, length: groups * 2);
+        long?[] tail = [start + 2048, null, start - 2, start + 2047, start - 1, start, null, start - 2];
+        using var second = Input(wideKeys, false, i => tail[i], i => i == 1 ? null : -i, length: tail.Length);
+        using var third = Input(wideKeys, false, i => start + groups - 1 - i, _ => 1, length: groups);
+        var options = new EngineOptions(BatchSize: 1031);
+        var expected = Run([first, second, third], options with { FuseMultiAggregate = false }, out _,
+            countValues: countValues);
+        Assert.Equal(groups + 3, expected.Length);
+        Assert.Equal(expected, Run([first, second, third], options, out var metrics, countValues: countValues));
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(19)]
+    public void NullSlotCannotBecomePartOfAConsecutiveRun(int beforeNull)
+    {
+        using var first = Input(false, false, i => i == beforeNull ? null : i < beforeNull ? i : i - 1,
+            _ => 1, length: 65);
+        using var second = Input(false, false, i => i % 64, i => i, length: 256);
+        var options = new EngineOptions(BatchSize: 7);
+        var expected = Run([first, second], options with { FuseMultiAggregate = false }, out _);
+        Assert.Equal("null|1|1", expected[beforeNull]);
+        Assert.Equal(expected, Run([first, second], options, out var metrics));
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void ParallelPreflightSeesBothConsecutiveAndScatteredSlots()
+    {
+        using var first = Input(true, false, i => i < 64 ? i : i + 1, i => i + 7, length: 128);
+        using var second = Input(true, false, i => i * 17 % 129, i => i % 7);
+        var options = new EngineOptions(MaxStateRows: 129) { ExecutionParallelism = 4 };
+        var expected = Run([first, second], options with { FuseMultiAggregate = false }, out _);
+        Assert.Equal(expected, Run([first, second], options, out var metrics));
+        Assert.StartsWith("64|", expected[^1]);
+        Assert.Equal(Rows, metrics.ParallelAggregateRows);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void ConsecutiveKeysAtSignedWrapRemainDistinctAndRespectAdmission()
+    {
+        const int groups = 2050;
+        using var input = Input(true, false, i => unchecked(long.MaxValue - 1023 + i % groups), _ => 1,
+            length: groups * 2);
+        var options = new EngineOptions(MaxStateRows: groups);
+        var expected = Run([input], options with { FuseMultiAggregate = false }, out _);
+        Assert.Equal(expected, Run([input], options, out var measured));
+        Assert.Equal($"{long.MaxValue}|2|2", expected[1023]);
+        Assert.Equal($"{long.MinValue}|2|2", expected[1024]);
+        Assert.Equal(0, measured.CurrentMemoryBytes);
+        var limits = new[]
+        {
+            options with { MaxStateRows = groups - 1 },
+            options with { MaxMemoryBytes = measured.PeakMemoryBytes - 1 }
+        };
+        foreach (var limited in limits)
+        {
+            QueryMetrics? metrics = null;
+            Assert.Throws<StateLimitException>(() => Run([input], limited, out metrics));
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+        }
+    }
+
     private static RecordBatch Input(bool wideKeys, bool narrowValues, Func<int, long?> key, Func<int, long?> value,
         int offset = 0, int length = Rows)
     {
@@ -203,9 +297,10 @@ public sealed class ParallelIntegerGroupTests
 
     private static string[] Run(RecordBatch[] inputs, EngineOptions options, out QueryMetrics metrics,
         bool filtered = false, bool countOnly = false, Action? afterInput = null, CancellationToken token = default,
-        bool groupedRead = false, bool cached = false)
+        bool groupedRead = false, bool cached = false, bool countValues = false)
     {
-        string sql = $"SELECT k,count(*) AS n{(countOnly ? "" : ",sum(v) AS s")} FROM t" +
+        string sql = $"SELECT k,count(*) AS n{(countOnly ? "" : ",sum(v) AS s")}" +
+            (countValues ? ",count(v) AS present" : "") + " FROM t" +
             (filtered ? " WHERE v >= 0" : "") + " GROUP BY k";
         var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql));
         while (plan.GetProperty("op").GetString() != "aggregate") plan = plan.GetProperty("input");
@@ -218,10 +313,15 @@ public sealed class ParallelIntegerGroupTests
         {
             foreach (var batch in QueryResources.Execute(query, options, token, m => counters = m))
                 using (batch)
+                {
+                    Assert.Equal(inputs[0].Column(0).GetType(), batch.Column(0).GetType());
+                    for (int column = 1; column < batch.ColumnCount; column++)
+                        Assert.IsType<Int64Array>(batch.Column(column));
                     for (int row = 0; row < batch.Length; row++)
                         output.Add(string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(column =>
                             batch.Column(column) is Int32Array narrow ? narrow.GetValue(row)?.ToString() ?? "null"
                                 : ((Int64Array)batch.Column(column)).GetValue(row)?.ToString() ?? "null")));
+                }
             return output.ToArray();
         }
         finally { metrics = counters!; }

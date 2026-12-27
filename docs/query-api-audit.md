@@ -1,8 +1,29 @@
-# Local query API audit for the 0.89 work
+# Local query API audit
 
-This page records historical 0.89–0.93 audit observations. In `0.100.0`, `Float32` scalar literals and execution, named/positional SQL parameter binding, Spark 4.3 error classes (`ParseException` / `AnalysisException` in `repark_dotnet.spark.sql`, preserving native `rp.Session` exceptions), and YAML/TOML session profiles are implemented. Spark 3.5 qualification ended in December 2026; active verification uses Spark 4.3 Classic/Connect and Spark 4.1.4 / Iceberg 1.12.0 JDBC. See the [December 21 rerun](audit-2026-12-21.md#spark-and-python) and [delivery plan](roadmap.md#current-priorities) for current status.
+## 0.100.0 rerun against Classic Spark 4.3.0
 
-This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../tools/benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
+A fresh local rerun on package `0.100.0` (Release wheel `repark_dotnet-0.100.0-py3-none-linux_x86_64.whl`, SHA-256 `6b2909b71ac20045bab611b4969b765de75db98d2555eaec6288eb2b9479177c`) compared `scripts/spark/probe_query_api.py --include-search` against Classic PySpark 4.3.0 with Java 21 (CPython 3.12.3, PyArrow 26.0.1 in both isolated environments).
+
+- **Generated orders and UTF-8 search parity:** **12 of 12** queries matched PySpark 4.3.0 on schemas and typed row multiplicities (`fixture` SHA-256 `f84c622ba481db5c47436e0e214e5d2c79fb21500a858f714bd4ec0a4bf1932d`, `comments` SHA-256 `f9c405be0a5f4cb6fa2e91e58fc1975a29ab1a8c9368cf5144911ef1e7bb382a`).
+- **Behavior probes (all earlier 0.89–0.93 gaps closed):**
+
+| Probe | PySpark 4.3.0 | RePark .NET `0.100.0` Spark façade |
+| --- | --- | --- |
+| `getOrCreate()` reuse | `true` | `true` |
+| `SELECT 5 / 2 AS q` without a table | `2.5` | `2.5` |
+| Named parameter binding (`args={"x": 1}`) | `1` | `1` |
+| Blank filter (`df.filter("   ")`) | `ParseException` | `ParseException` |
+| Missing table (`spark.table("missing")`) | `AnalysisException` | `AnalysisException` |
+| Post-`stop()` lookup | — | `RuntimeError` |
+
+- **Minimal install floor check:** `scripts/check_minimal_install.py --wheel <wheel>` passed on CPython `3.10.20` with only `pyarrow==18.0.0` and `repark-dotnet==0.100.0` (`uv pip check` clean).
+- Spark 3.5 qualification ended in December 2026; active verification uses Spark 4.3 Classic/Connect and Spark 4.1.4 / Iceberg 1.12.0 JDBC. See the [December 21 rerun](audit-2026-12-21.md#spark-and-python) and [delivery plan](roadmap.md#current-priorities) for current status.
+
+---
+
+## Historical 0.89–0.93 audit observations
+
+The sections below preserve the original 0.89–0.93 development-wheel observations (distribution `0.88.0`, [Q1 comparison](../tools/benchmarks/q1-filtered-groups.md)). No aliases, implicit sessions or SQL syntax were retroactively altered in the historical tables.
 
 ## 0.93 text filters and wheel recovery
 

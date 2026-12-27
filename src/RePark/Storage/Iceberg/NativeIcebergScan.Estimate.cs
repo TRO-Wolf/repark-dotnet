@@ -81,10 +81,11 @@ internal static partial class NativeIcebergScan
             if (left is null || right is null) return op == "and" ? left ?? right : null;
             return op == "and" ? (m, s) => left(m, s) && right(m, s) : (m, s) => left(m, s) || right(m, s);
         }
-        if (op is "isNull" or "isNotNull")
+        if (op is "isnull" or "isnotnull" or "isNull" or "isNotNull")
         {
             if (!expr.TryGetProperty("arg", out var arg) || !arg.TryGetProperty("col", out var colEl) ||
                 binding.Field(colEl.GetString()) is not { } field) return null;
+            bool isNull = op is "isnull" or "isNull";
             return (manifest, spec) =>
             {
                 if (manifest.Partitions is not { } summaries || summaries.Count != spec.Fields.Count) return true;
@@ -93,8 +94,9 @@ internal static partial class NativeIcebergScan
                     var pf = spec.Fields[i];
                     if (pf.SourceId != field.Id || pf.Transform == "void") continue;
                     var sum = summaries[i];
-                    if (op == "isNull" && !sum.ContainsNull) return false;
-                    if (op == "isNotNull" && sum.ContainsNull && sum.LowerBound is null && sum.UpperBound is null && sum.ContainsNaN != true)
+                    if (isNull && !sum.ContainsNull) return false;
+                    if (!isNull && sum.ContainsNull && sum.LowerBound is null && sum.UpperBound is null &&
+                        (field.Type is not IcebergPrimitiveType { Name: "float" or "double" } || sum.ContainsNaN == false))
                         return false;
                 }
                 return true;
@@ -128,8 +130,45 @@ internal static partial class NativeIcebergScan
             return null;
         }
         if (expr.TryGetProperty("left", out var lhs) && expr.TryGetProperty("right", out var rhs))
+        {
+            if (op is "startsWith" or "like")
+                return BindManifestStringPrefix(op, expr, lhs, rhs, binding);
             return BindManifestComparison(op, lhs, rhs, binding);
+        }
         return null;
+    }
+
+    private static Func<IcebergManifest, IcebergPartitionSpec, bool>? BindManifestStringPrefix(
+        string op, JsonElement expr, JsonElement left, JsonElement right, PredicateBinding binding)
+    {
+        if (left.ValueKind != JsonValueKind.Object || left.GetPropertyCount() != 1 ||
+            !left.TryGetProperty("col", out var colEl) || colEl.GetString() is not { } name ||
+            binding.Field(name) is not { Type: IcebergPrimitiveType { Name: "string" } } field)
+            return null;
+        if (!ParquetPruning.TryExtractStringPrefix(op, expr, right, out var prefixBytes, out var exclusiveUpper))
+            return null;
+        return (manifest, spec) =>
+        {
+            if (manifest.Partitions is not { } summaries || summaries.Count != spec.Fields.Count) return true;
+            for (int i = 0; i < spec.Fields.Count; i++)
+            {
+                var pf = spec.Fields[i];
+                if (pf.SourceId != field.Id || pf.Transform == "void") continue;
+                var sum = summaries[i];
+                if (sum.LowerBound is null && sum.UpperBound is null)
+                {
+                    if (sum.ContainsNull) return false;
+                    continue;
+                }
+                if (sum.LowerBound is null || sum.UpperBound is null) continue;
+                if (pf.Transform == "identity")
+                {
+                    if (!PrefixBytesRangeMayMatch(sum.LowerBound, sum.UpperBound, prefixBytes, exclusiveUpper))
+                        return false;
+                }
+            }
+            return true;
+        };
     }
 
     private static Func<IcebergManifest, IcebergPartitionSpec, bool>? BindManifestComparison(
@@ -143,10 +182,10 @@ internal static partial class NativeIcebergScan
             op = op switch { "lt" => "gt", "le" => "ge", "gt" => "lt", "ge" => "le", _ => op };
         }
         string? name = column.GetString();
-        if (left.GetPropertyCount() != 1 || right.GetPropertyCount() != 1 || name is null ||
-            !right.TryGetProperty("lit", out var literal) || binding.Field(name) is not { Type: IcebergPrimitiveType fieldType } field)
+        if (left.GetPropertyCount() != 1 || name is null ||
+            binding.Field(name) is not { Type: IcebergPrimitiveType fieldType } field)
             return null;
-        if (!TryExtractLiteral(fieldType, literal, out object? targetValue)) return null;
+        if (!TryExtractLiteralExpr(fieldType, right, out object? targetValue)) return null;
         if (targetValue is null) return null;
         var cmpKind = op switch
         {
@@ -163,10 +202,12 @@ internal static partial class NativeIcebergScan
                 var pf = spec.Fields[i];
                 if (pf.SourceId != field.Id || pf.Transform == "void") continue;
                 var sum = summaries[i];
-                // All-null manifest cannot match any non-null comparison.
+                // All-null manifest cannot match any non-null comparison; for float/double,
+                // require explicit ContainsNaN == false because NaN-only manifests omit bounds.
                 if (sum.LowerBound is null && sum.UpperBound is null)
                 {
-                    if (sum.ContainsNull && sum.ContainsNaN != true) return false;
+                    if (sum.ContainsNull && (fieldType.Name is not ("float" or "double") || sum.ContainsNaN == false))
+                        return false;
                     continue;
                 }
                 if (sum.LowerBound is null || sum.UpperBound is null) continue;
@@ -217,13 +258,14 @@ internal static partial class NativeIcebergScan
             if (left is null || right is null) return op == "and" ? left ?? right : null;
             return op == "and" ? (f, s) => left(f, s) && right(f, s) : (f, s) => left(f, s) || right(f, s);
         }
-        if (op is "isNull" or "isNotNull")
+        if (op is "isnull" or "isnotnull" or "isNull" or "isNotNull")
         {
             if (!expr.TryGetProperty("arg", out var arg) || !arg.TryGetProperty("col", out var colEl) ||
                 binding.Field(colEl.GetString()) is not { } field) return null;
+            bool isNull = op is "isnull" or "isNull";
             return (file, spec) =>
             {
-                if (op == "isNull")
+                if (isNull)
                 {
                     foreach (var pf in spec.Fields)
                         if (pf.SourceId == field.Id && pf.Transform != "void" &&
@@ -271,8 +313,56 @@ internal static partial class NativeIcebergScan
             return null;
         }
         if (expr.TryGetProperty("left", out var lhs) && expr.TryGetProperty("right", out var rhs))
+        {
+            if (op is "startsWith" or "like")
+                return BindFileStringPrefix(op, expr, lhs, rhs, binding);
             return BindTypedFileComparison(op, lhs, rhs, binding);
+        }
         return null;
+    }
+
+    private static Func<IcebergDataFile, IcebergPartitionSpec, bool>? BindFileStringPrefix(
+        string op, JsonElement expr, JsonElement left, JsonElement right, PredicateBinding binding)
+    {
+        if (left.ValueKind != JsonValueKind.Object || left.GetPropertyCount() != 1 ||
+            !left.TryGetProperty("col", out var colEl) || colEl.GetString() is not { } name ||
+            binding.Field(name) is not { Type: IcebergPrimitiveType { Name: "string" } } field)
+            return null;
+        if (!ParquetPruning.TryExtractStringPrefix(op, expr, right, out var prefixBytes, out var exclusiveUpper))
+            return null;
+        return (file, spec) =>
+        {
+            foreach (var pf in spec.Fields)
+            {
+                if (pf.SourceId != field.Id || pf.Transform == "void" ||
+                    !file.Partition.TryGetValue(pf.FieldId, out var partVal)) continue;
+                if (partVal is null) return false;
+                if (pf.Transform == "identity" && partVal is string s)
+                {
+                    var bytes = Encoding.UTF8.GetBytes(s);
+                    if (!bytes.AsSpan().StartsWith(prefixBytes)) return false;
+                }
+            }
+            if (file.NullValueCounts is not null && file.NullValueCounts.TryGetValue(field.Id, out long nulls) &&
+                nulls == file.RecordCount)
+                return false;
+            if (file.LowerBounds is not null && file.UpperBounds is not null &&
+                file.LowerBounds.TryGetValue(field.Id, out var loBytes) &&
+                file.UpperBounds.TryGetValue(field.Id, out var hiBytes))
+            {
+                if (!PrefixBytesRangeMayMatch(loBytes, hiBytes, prefixBytes, exclusiveUpper))
+                    return false;
+            }
+            return true;
+        };
+    }
+
+    private static bool PrefixBytesRangeMayMatch(byte[] loBytes, byte[] hiBytes, byte[] prefixBytes, byte[]? exclusiveUpper)
+    {
+        if (loBytes.AsSpan().SequenceCompareTo(hiBytes) > 0) return true;
+        if (hiBytes.AsSpan().SequenceCompareTo(prefixBytes) < 0) return false;
+        if (exclusiveUpper is not null && loBytes.AsSpan().SequenceCompareTo(exclusiveUpper) >= 0) return false;
+        return true;
     }
 
     private static Func<IcebergDataFile, IcebergPartitionSpec, bool>? BindTypedFileComparison(
@@ -298,10 +388,10 @@ internal static partial class NativeIcebergScan
             op = op switch { "lt" => "gt", "le" => "ge", "gt" => "lt", "ge" => "le", _ => op };
         }
         string? name = column.GetString();
-        if (left.GetPropertyCount() != 1 || right.GetPropertyCount() != 1 || name is null ||
-            !right.TryGetProperty("lit", out var literal) || binding.Field(name) is not { Type: IcebergPrimitiveType fieldType } field)
+        if (left.GetPropertyCount() != 1 || name is null ||
+            binding.Field(name) is not { Type: IcebergPrimitiveType fieldType } field)
             return null;
-        if (!TryExtractLiteral(fieldType, literal, out object? targetValue) || targetValue is null) return null;
+        if (!TryExtractLiteralExpr(fieldType, right, out object? targetValue) || targetValue is null) return null;
         var cmpKind = op switch
         {
             "eq" => IcebergComparison.Equal, "ne" => IcebergComparison.NotEqual,
@@ -361,6 +451,20 @@ internal static partial class NativeIcebergScan
         };
     }
 
+    private static bool TryExtractLiteralExpr(IcebergPrimitiveType type, JsonElement expr, out object? value)
+    {
+        value = null;
+        if (type.Name is "float" or "double" && ParquetPruning.TryParseFloatingExpr(expr, out double d))
+        {
+            value = d;
+            return true;
+        }
+        if (expr.ValueKind == JsonValueKind.Object && expr.GetPropertyCount() == 1 &&
+            expr.TryGetProperty("lit", out var literal))
+            return TryExtractLiteral(type, literal, out value);
+        return false;
+    }
+
     private static bool TryExtractLiteral(IcebergPrimitiveType type, JsonElement literal, out object? value)
     {
         value = null;
@@ -370,6 +474,12 @@ internal static partial class NativeIcebergScan
             var decArrow = new Decimal128Type(type.Precision.Value, type.Scale!.Value);
             if (!ParquetPruning.TryParseDecimalLiteral(literal, decArrow, out BigInteger unscaled)) return false;
             value = new IcebergDecimal(unscaled, type.Scale.Value);
+            return true;
+        }
+        if (type.Length.HasValue)
+        {
+            if (!ParquetPruning.TryParseBinaryLiteral(literal, out byte[]? fixedBytes)) return false;
+            value = fixedBytes!;
             return true;
         }
         switch (type.Name)

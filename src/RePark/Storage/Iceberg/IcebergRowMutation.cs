@@ -280,7 +280,7 @@ public static partial class IcebergRowMutation
                 "abs" or "ceil" or "ceiling" or "floor" or "round" or "sqrt" or "exp" or "ln" or "log10" or "log2" or
                 "sin" or "cos" or "tan" or "sign" or "signum" or "pow" or "power" or "greatest" or "least" or
                 "like" or "contains" or "startsWith" or "endsWith" or "substring" or "substr" or "concat_ws" or
-                "lpad" or "rpad" or "concat" or "length" or "upper" or "lower" or "trim" or "ltrim" or "rtrim" or
+                "lpad" or "rpad" or "concat" or "length" or "octet_length" or "upper" or "lower" or "trim" or "ltrim" or "rtrim" or
                 "reverse" or "initcap" or "replace" or "repeat" or "rlike" or "regexp_like" or "regexp_replace" or
                 "regexp_extract" or "split" or "instr" or "locate" or "translate" or
                 "year" or "month" or "dayofmonth" or "dayofweek" or "dayofyear" or "quarter" or "weekofyear" or

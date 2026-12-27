@@ -23,6 +23,7 @@ from tools.benchmarks.compare_tpch import (
     _int,
     _list,
     _object,
+    _text,
     compare_artifacts,
     load_artifact,
     validate_artifact,
@@ -39,6 +40,18 @@ def check_input_buffer(artifact: object, side: object, label: str) -> None:
         raise ValueError("Invalid buffer_parquet_input side")
     if _object(artifact, "artifact").get("buffer_parquet_input", False) is not (side == label[0]):
         raise ValueError(f"Unexpected buffer_parquet_input for {label}")
+
+
+def check_matrix_client(reference: object, artifact: object, label: str, buffered: object, added: object) -> None:
+    """Check every run against A1, including when replaying synchronized memory evidence."""
+    check_input_buffer(artifact, buffered, label)
+    expected = _text(added, "expect_added_capability") if added is not None else None
+    compare_artifacts(
+        reference,
+        artifact,
+        allow_controls=("buffer_parquet_input",) if buffered else (),
+        expect_added_capability=expected if label.startswith("b") else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -257,6 +270,7 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
     allowed = ("buffer_parquet_input",) if buffered else ()
     metadata = {
         "mode": args.mode,
+        "expect_added_capability": args.expect_added_capability,
         "buffer_parquet_input": buffered,
         "mode_settings": asdict(mode),
         "placements": placements,
@@ -341,8 +355,7 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
             if reference is None:
                 reference = artifact
             check_plan(artifact, mode, args.runs, args.warm_repeats, workload, args.profile_repeats)
-            check_input_buffer(artifact, buffered, label)
-            compare_artifacts(reference, artifact, allow_controls=allowed)
+            check_matrix_client(reference, artifact, label, buffered, args.expect_added_capability)
         if args.synchronize_clients:
             evidence = synchronized_evidence(artifacts)
             (root / f"{label}-memory.json").write_text(json.dumps(evidence, indent=2, allow_nan=False))
@@ -351,7 +364,10 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
         for i in range(mode.clients):
             name = f"{pair}-{i}"
             report = compare_artifacts(
-                load_artifact(root / f"a{name}.json"), load_artifact(root / f"b{name}.json"), allow_controls=allowed
+                load_artifact(root / f"a{name}.json"),
+                load_artifact(root / f"b{name}.json"),
+                allow_controls=allowed,
+                expect_added_capability=args.expect_added_capability,
             )
             (root / f"pair-{name}.json").write_text(json.dumps(report, indent=2, allow_nan=False))
 
@@ -360,6 +376,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True, help="Baseline wheel's Python executable")
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate wheel's Python executable")
+    parser.add_argument("--expect-added-capability", help="Require exactly this additional candidate worker capability")
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument(
         "--execution-parallelism", type=int, choices=range(1, 9), help="CPUs and execution lanes per client"

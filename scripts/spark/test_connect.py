@@ -443,6 +443,184 @@ def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bo
         assert stub.ReleaseSession(release_session, timeout=5, metadata=alice).server_side_session_id == third
         assert stub.ReleaseSession(release_session, timeout=5, metadata=alice).server_side_session_id == third
         expect_status(grpc.StatusCode.NOT_FOUND, lambda: analyze(version()))
+
+        # Phase 2: Operation tags, INTERRUPT_TYPE_TAG, and bounded ReattachExecute + ReleaseUntil.
+        p2_session = str(uuid4())
+        try:
+            # Invalid comma tag must fail with INVALID_ARGUMENT.
+            expect_status(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                lambda: list(
+                    stub.ExecutePlan(
+                        p.ExecutePlanRequest(
+                            session_id=p2_session,
+                            plan=p.Plan(root=named_table("orders")),
+                            tags=["bad,tag"],
+                        ),
+                        timeout=5,
+                        metadata=alice,
+                    )
+                ),
+            )
+            tagged_op = str(uuid4())
+            other_op = str(uuid4())
+            tagged_stream = stub.ExecutePlan(
+                p.ExecutePlanRequest(
+                    session_id=p2_session,
+                    operation_id=tagged_op,
+                    plan=p.Plan(root=named_table("slow")),
+                    tags=["wave2-tag"],
+                ),
+                timeout=20,
+                metadata=alice,
+            )
+            other_stream = stub.ExecutePlan(
+                p.ExecutePlanRequest(
+                    session_id=p2_session,
+                    operation_id=other_op,
+                    plan=p.Plan(root=named_table("slow")),
+                    tags=["keep-me"],
+                ),
+                timeout=20,
+                metadata=alice,
+            )
+            try:
+                assert next(tagged_stream).HasField("schema")
+                assert next(other_stream).HasField("schema")
+                tag_int = stub.Interrupt(
+                    p.InterruptRequest(
+                        session_id=p2_session,
+                        interrupt_type=p.InterruptRequest.INTERRUPT_TYPE_TAG,
+                        operation_tag="wave2-tag",
+                    ),
+                    timeout=5,
+                    metadata=alice,
+                )
+                assert list(tag_int.interrupted_ids) == [tagged_op]
+                expect_status(grpc.StatusCode.CANCELLED, lambda: list(tagged_stream))
+                # Release the other stream cleanly.
+                rel_other = stub.ReleaseExecute.future(
+                    p.ReleaseExecuteRequest(
+                        session_id=p2_session,
+                        operation_id=other_op,
+                        release_all=p.ReleaseExecuteRequest.ReleaseAll(),
+                    ),
+                    timeout=5,
+                    metadata=alice,
+                )
+                expect_status(grpc.StatusCode.CANCELLED, lambda: list(other_stream))
+                assert rel_other.result().operation_id == other_op
+            finally:
+                tagged_stream.cancel()
+                other_stream.cancel()
+
+            # Bounded ReattachExecute + ReleaseUntil across simulated disconnect.
+            reattach_op = str(uuid4())
+            reattach_req = p.ExecutePlanRequest(
+                session_id=p2_session,
+                operation_id=reattach_op,
+                plan=p.Plan(root=named_table("orders")),
+                request_options=[
+                    p.ExecutePlanRequest.RequestOption(reattach_options=p.ReattachOptions(reattachable=True))
+                ],
+            )
+            initial_stream = stub.ExecutePlan(reattach_req, timeout=10, metadata=alice)
+            first_resp = next(initial_stream)
+            assert first_resp.HasField("schema")
+            # Duplicate operation_id must fail with ALREADY_EXISTS and must NOT evict the live op.
+            expect_status(
+                grpc.StatusCode.ALREADY_EXISTS,
+                lambda: list(stub.ExecutePlan(reattach_req, timeout=5, metadata=alice)),
+            )
+            initial_stream.cancel()
+            # Unmatched ReleaseUntil response_id must NOT evict the live reattachable op.
+            stub.ReleaseExecute(
+                p.ReleaseExecuteRequest(
+                    session_id=p2_session,
+                    operation_id=reattach_op,
+                    release_until=p.ReleaseExecuteRequest.ReleaseUntil(response_id="nonexistent-response-id"),
+                ),
+                timeout=5,
+                metadata=alice,
+            )
+            # Reattach from the first response ID and read remaining arrow batch + result_complete.
+            resumed = list(
+                stub.ReattachExecute(
+                    p.ReattachExecuteRequest(
+                        session_id=p2_session,
+                        operation_id=reattach_op,
+                        last_response_id=first_resp.response_id,
+                    ),
+                    timeout=10,
+                    metadata=alice,
+                )
+            )
+            assert any(r.HasField("arrow_batch") for r in resumed)
+            assert resumed[-1].HasField("result_complete")
+            # Release up to first_resp, then verify reattaching from the start fails with FAILED_PRECONDITION.
+            stub.ReleaseExecute(
+                p.ReleaseExecuteRequest(
+                    session_id=p2_session,
+                    operation_id=reattach_op,
+                    release_until=p.ReleaseExecuteRequest.ReleaseUntil(response_id=first_resp.response_id),
+                ),
+                timeout=5,
+                metadata=alice,
+            )
+            expect_status(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                lambda: list(
+                    stub.ReattachExecute(
+                        p.ReattachExecuteRequest(session_id=p2_session, operation_id=reattach_op),
+                        timeout=5,
+                        metadata=alice,
+                    )
+                ),
+            )
+            # Releasing through the final response cleans up the operation.
+            stub.ReleaseExecute(
+                p.ReleaseExecuteRequest(
+                    session_id=p2_session,
+                    operation_id=reattach_op,
+                    release_until=p.ReleaseExecuteRequest.ReleaseUntil(response_id=resumed[-1].response_id),
+                ),
+                timeout=5,
+                metadata=alice,
+            )
+            expect_status(
+                grpc.StatusCode.NOT_FOUND,
+                lambda: list(
+                    stub.ReattachExecute(
+                        p.ReattachExecuteRequest(session_id=p2_session, operation_id=reattach_op),
+                        timeout=5,
+                        metadata=alice,
+                    )
+                ),
+            )
+            # Raw WriteOperationV2 MODE_OVERWRITE without overwrite_condition must fail closed (INVALID_ARGUMENT).
+            expect_status(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                lambda: list(
+                    stub.ExecutePlan(
+                        p.ExecutePlanRequest(
+                            session_id=p2_session,
+                            plan=p.Plan(
+                                command=p.Command(
+                                    write_operation_v2=p.WriteOperationV2(
+                                        input=named_table("orders"),
+                                        table_name="lake_rw.sales.events",
+                                        mode=p.WriteOperationV2.MODE_OVERWRITE,
+                                    )
+                                )
+                            ),
+                        ),
+                        timeout=5,
+                        metadata=alice,
+                    )
+                ),
+            )
+        finally:
+            stub.ReleaseSession(p.ReleaseSessionRequest(session_id=p2_session), timeout=5, metadata=alice)
     return {
         "separate_tokens": True,
         "release_and_reconnect": True,
@@ -451,6 +629,8 @@ def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bo
         "stable_error_statuses": True,
         "join_cancellation": True,
         "targeted_interrupt": True,
+        "tag_interrupt": True,
+        "reattachable_execute": True,
         "blocked_commands_and_paths": True,
         "temp_view_isolation": True,
     }
@@ -805,18 +985,185 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         # M5 & H4: listColumns reflects isPartition from default partition spec.
         demo_cols = {c.name: c for c in spark.catalog.listColumns("lake_rw.connect_ddl.demo")}
         assert demo_cols["name"].isPartition is True and demo_cols["id"].isPartition is False
-        # H4: unsupported CREATE OR REPLACE / LOCATION / WRITE ORDERED BY / DESCRIBE EXTENDED fail closed.
+        # Phase 2: DESCRIBE EXTENDED, CTAS, CREATE OR REPLACE TABLE, and DataFrameWriterV2 via Connect.
+        ext_rows = [
+            (r.col_name, r.data_type) for r in spark.sql("DESCRIBE EXTENDED lake_rw.connect_ddl.demo").collect()
+        ]
+        assert ("# Detailed Table Information", "") in ext_rows
+        assert ("Provider", "iceberg") in ext_rows
+        assert not any(v.startswith("/") for _, v in ext_rows)
+
+        spark.sql(
+            "CREATE TABLE lake_rw.connect_ddl.ctas_demo USING iceberg AS SELECT id, name FROM lake_rw.connect_ddl.demo"
+        ).collect()
+        assert tuples(spark.sql("SELECT id, name FROM lake_rw.connect_ddl.ctas_demo")) == [(10, "ok")]
+        spark.sql(
+            "CREATE OR REPLACE TABLE lake_rw.connect_ddl.ctas_demo USING iceberg AS "
+            "SELECT CAST(99 AS BIGINT) AS id, 'replaced' AS name"
+        ).collect()
+        assert tuples(spark.sql("SELECT id, name FROM lake_rw.connect_ddl.ctas_demo")) == [(99, "replaced")]
+
+        v2_src = spark.createDataFrame([(1, "east", 10), (2, "west", 20)], "id BIGINT, region STRING, amount BIGINT")
+        v2_src.writeTo("lake_rw.connect_ddl.v2_tbl").using("iceberg").partitionedBy("region").create()
+        spark.createDataFrame([(3, "east", 30)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.connect_ddl.v2_tbl"
+        ).append()
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl").orderBy("id")) == [
+            (1, "east", 10),
+            (2, "west", 20),
+            (3, "east", 30),
+        ]
+        spark.createDataFrame([(4, "west", 40)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.connect_ddl.v2_tbl"
+        ).overwritePartitions()
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl").orderBy("id")) == [
+            (1, "east", 10),
+            (3, "east", 30),
+            (4, "west", 40),
+        ]
+        spark.createDataFrame([(7, "north", 70)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.connect_ddl.v2_tbl"
+        ).overwrite(F.lit(True))
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl").orderBy("id")) == [(7, "north", 70)]
+        spark.createDataFrame([(8, "south", 80)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.connect_ddl.v2_tbl"
+        ).using("iceberg").createOrReplace()
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl").orderBy("id")) == [(8, "south", 80)]
+
+        # Track 2: WriteOperationV2 predicate overwrite(condition), ALTER TABLE DDL, SHOW TBLPROPERTIES,
+        # TRUNCATE TABLE, and MERGE with source column aliases.
+        spark.createDataFrame(
+            [(1, "east", 10), (2, "west", 20), (3, "west", 30)], "id BIGINT, region STRING, amount BIGINT"
+        ).writeTo("lake_rw.connect_ddl.v2_tbl").using("iceberg").createOrReplace()
+        spark.createDataFrame([(20, "west", 200)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.connect_ddl.v2_tbl"
+        ).overwrite(F.col("region") == F.lit("west"))
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl").orderBy("id")) == [
+            (1, "east", 10),
+            (20, "west", 200),
+        ]
+        # Audit regressions: WriteOperationV2 preserves logical column names on projected DFs,
+        # handles tableProperty("format-version", "3"), PlanId overwrite predicates, invalid options/props,
+        # and scoped SHOW NAMESPACES IN catalog.parent.
+        proj_df = spark.table("lake_rw.connect_ddl.v2_tbl").select(
+            (F.col("id") + F.lit(100)).alias("id"),
+            F.col("region").alias("region"),
+            (F.col("amount") * F.lit(2)).alias("amount"),
+        )
+        proj_df.writeTo("lake_rw.connect_ddl.v2_proj").using("iceberg").tableProperty("format-version", "3").create()
+        assert spark.table("lake_rw.connect_ddl.v2_proj").schema.names == ["id", "region", "amount"]
+        spark.table("lake_rw.connect_ddl.v2_tbl").filter(F.col("id") == 1).select(
+            (F.col("id") + F.lit(200)).alias("id"),
+            F.lit("south").alias("region"),
+            F.lit(500).alias("amount"),
+        ).writeTo("lake_rw.connect_ddl.v2_proj").append()
+        v2_proj_tbl = spark.table("lake_rw.connect_ddl.v2_proj")
+        spark.createDataFrame([(120, "west", 999)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.connect_ddl.v2_proj"
+        ).overwrite(v2_proj_tbl["region"] == F.lit("west"))
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_proj").orderBy("id")) == [
+            (101, "east", 20),
+            (120, "west", 999),
+            (201, "south", 500),
+        ]
+        assert tuples(spark.sql("SHOW NAMESPACES IN lake_rw.connect_ddl")) == []
+        for bad_write in (
+            lambda: (
+                proj_df.writeTo("lake_rw.connect_ddl.v2_bad_fv")
+                .using("iceberg")
+                .tableProperty("format-version", "99")
+                .create()
+            ),
+            lambda: (
+                proj_df.writeTo("lake_rw.connect_ddl.v2_bad_opt").using("iceberg").option("unknown-opt", "1").create()
+            ),
+            lambda: spark.sql(
+                "ALTER TABLE lake_rw.connect_ddl.v2_proj SET TBLPROPERTIES ('s3.endpoint' = 'http://127.0.0.1:9999')"
+            ).collect(),
+        ):
+            try:
+                bad_write()
+                raise AssertionError("Connect unexpectedly accepted invalid WriteOperationV2/property setting")
+            except Exception as err:
+                assert any(
+                    tok in str(err) for tok in ("INVALID_ARGUMENT", "UNIMPLEMENTED", "PERMISSION_DENIED", "Unsupported")
+                ), err
+        # MERGE with source column aliases
+        spark.sql(
+            """
+            MERGE INTO lake_rw.connect_ddl.v2_tbl t
+            USING (
+                SELECT CAST(1 AS BIGINT), 'east', CAST(15 AS BIGINT)
+                UNION ALL
+                SELECT CAST(21 AS BIGINT), 'north', CAST(210 AS BIGINT)
+            ) AS s(sid, sreg, samt)
+            ON t.id = s.sid
+            WHEN MATCHED THEN UPDATE SET amount = s.samt
+            WHEN NOT MATCHED THEN INSERT (id, region, amount) VALUES (s.sid, s.sreg, s.samt)
+            """
+        ).collect()
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl").orderBy("id")) == [
+            (1, "east", 15),
+            (20, "west", 200),
+            (21, "north", 210),
+        ]
+        # ALTER TABLE: schema evolution, partition evolution, properties + SHOW TBLPROPERTIES, TRUNCATE, RENAME
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl ADD COLUMN note STRING").collect()
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl RENAME COLUMN note TO memo").collect()
+        assert "memo" in [c.name for c in spark.catalog.listColumns("lake_rw.connect_ddl.v2_tbl")]
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl DROP COLUMN memo").collect()
+        assert "memo" not in [c.name for c in spark.catalog.listColumns("lake_rw.connect_ddl.v2_tbl")]
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl SET TBLPROPERTIES ('owner' = 'connect-qa')").collect()
+        props_all = {row[0]: row[1] for row in tuples(spark.sql("SHOW TBLPROPERTIES lake_rw.connect_ddl.v2_tbl"))}
+        assert props_all.get("owner") == "connect-qa"
+        assert tuples(spark.sql("SHOW TBLPROPERTIES lake_rw.connect_ddl.v2_tbl ('owner')")) == [("owner", "connect-qa")]
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl UNSET TBLPROPERTIES ('owner')").collect()
+        props_after = {row[0]: row[1] for row in tuples(spark.sql("SHOW TBLPROPERTIES lake_rw.connect_ddl.v2_tbl"))}
+        assert "owner" not in props_after
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl ADD PARTITION FIELD region").collect()
+        assert {c.name: c.isPartition for c in spark.catalog.listColumns("lake_rw.connect_ddl.v2_tbl")}[
+            "region"
+        ] is True
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl DROP PARTITION FIELD region").collect()
+        spark.sql("TRUNCATE TABLE lake_rw.connect_ddl.v2_tbl").collect()
+        assert tuples(spark.table("lake_rw.connect_ddl.v2_tbl")) == []
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl RENAME TO lake_rw.connect_ddl.v2_tbl_renamed").collect()
+        assert spark.catalog.tableExists("lake_rw.connect_ddl.v2_tbl_renamed")
+        assert not spark.catalog.tableExists("lake_rw.connect_ddl.v2_tbl")
+        spark.sql("ALTER TABLE lake_rw.connect_ddl.v2_tbl_renamed RENAME TO lake_rw.connect_ddl.v2_tbl").collect()
+
+        # Binary length/octet_length and struct cast to string over Connect
+        bs_row = spark.sql(
+            "SELECT LENGTH(X'010203') AS bl, OCTET_LENGTH('café') AS so, "
+            "CAST(NAMED_STRUCT('a', 1, 'b', CAST(NULL AS STRING)) AS STRING) AS st"
+        ).collect()[0]
+        assert (bs_row.bl, bs_row.so, bs_row.st) == (3, 5, "{1, null}")
+
+        # Read-only catalog rejects WriteOperationV2 and ALTER TABLE fail-closed.
+        try:
+            v2_src.writeTo("lake.sales.v2_denied").using("iceberg").create()
+            raise AssertionError("Read-only Connect catalog unexpectedly allowed WriteOperationV2")
+        except Exception as err:
+            assert "PERMISSION_DENIED" in str(err) or "read-only" in str(err).lower(), err
+        try:
+            spark.sql("ALTER TABLE lake.sales.events SET TBLPROPERTIES ('owner' = 'nope')").collect()
+            raise AssertionError("Read-only Connect catalog unexpectedly allowed ALTER TABLE")
+        except Exception as err:
+            assert "PERMISSION_DENIED" in str(err) or "read-only" in str(err).lower(), err
+
+        # Unsupported LOCATION / WRITE ORDERED BY remain rejected fail-closed.
         for unsupported_ddl in (
-            "CREATE OR REPLACE TABLE lake_rw.connect_ddl.bad1 (id BIGINT) USING iceberg",
             "CREATE TABLE lake_rw.connect_ddl.bad2 (id BIGINT) USING iceberg LOCATION '/tmp/nowhere'",
             "CREATE TABLE lake_rw.connect_ddl.bad3 (id BIGINT) USING iceberg WRITE ORDERED BY id",
-            "DESCRIBE EXTENDED lake_rw.connect_ddl.demo",
         ):
             try:
                 spark.sql(unsupported_ddl).collect()
                 raise AssertionError(f"Connect unexpectedly accepted unsupported DDL: {unsupported_ddl}")
             except Exception as err:
                 assert "UNIMPLEMENTED" in str(err) or "Unsupported" in str(err), err
+        spark.sql("DROP TABLE IF EXISTS lake_rw.connect_ddl.v2_proj").collect()
+        spark.sql("DROP TABLE IF EXISTS lake_rw.connect_ddl.v2_tbl").collect()
+        spark.sql("DROP TABLE IF EXISTS lake_rw.connect_ddl.ctas_demo").collect()
         spark.sql("DROP TABLE IF EXISTS lake_rw.connect_ddl.demo").collect()
         spark.sql("DROP NAMESPACE IF EXISTS lake_rw.connect_ddl").collect()
         iceberg_dml_verified = True
@@ -1110,13 +1457,18 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
         server_env = env.copy()
         tokens = [server_env.pop("REPARK_CONNECT_TOKEN"), server_env.pop("REPARK_CONNECT_OTHER_TOKEN")]
         server_env["REPARK_CONNECT_TOKENS"] = ",".join(tokens)
-        # M6: verify Connect server CLI rejects invalid option ranges and orphan --iceberg-cache-bytes.
+        # M6 & Phase 2: verify Connect server CLI rejects invalid option ranges, orphan --iceberg-cache-bytes,
+        # non-loopback plaintext --listen without --tls-cert, and invalid --token-policy.
+        bad_policy = output / "bad-policy.json"
+        bad_policy.write_text(json.dumps({"0": {"catalogs": ["lake"], "writable": ["lake"]}}))
         for bad_args in (
             ["--port", "-1"],
             ["--port", "70000"],
             ["--batch-size", "0"],
             ["--max-memory-bytes", "0"],
             ["--iceberg-cache-bytes", "1024"],
+            ["--listen", "0.0.0.0", "--port", "0"],
+            ["--iceberg-catalog", f"lake={iceberg_root}", "--token-policy", str(bad_policy)],
         ):
             bad_proc = subprocess.run(
                 [str(dotnet), str(server_path), *bad_args],
@@ -1189,7 +1541,169 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
                     terminate(client)
         finally:
             terminate(server)
+
+    # Phase 2: verify TLS transport + fail-closed per-token RBAC policy.
+    verify_tls_and_rbac(output, dotnet, server_path, parquet, iceberg_rw_root, env)
     print(output / "verification.json")
+
+
+def verify_tls_and_rbac(
+    output: Path,
+    dotnet: Path,
+    server_path: Path,
+    parquet: Path,
+    iceberg_rw_root: Path,
+    base_env: dict[str, str],
+) -> None:
+    import grpc
+    from pyspark.sql.connect import proto as p
+    from pyspark.sql.connect.proto import base_pb2_grpc
+
+    cert_path = output / "connect.crt"
+    key_path = output / "connect.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    policy_path = output / "token-policy.json"
+    policy_path.write_text(
+        json.dumps(
+            {
+                "0": {"tables": ["orders"], "catalogs": ["lake_rw"], "writable": ["lake_rw"]},
+                "1": {"tables": ["orders"], "catalogs": ["lake_rw"], "writable": []},
+                "2": {"tables": ["orders"], "catalogs": []},
+            }
+        )
+    )
+    t_admin, t_reader, t_limited = secrets.token_hex(24), secrets.token_hex(24), secrets.token_hex(24)
+    tls_env = base_env.copy()
+    tls_env.pop("REPARK_CONNECT_TOKEN", None)
+    tls_env.pop("REPARK_CONNECT_OTHER_TOKEN", None)
+    tls_env["REPARK_CONNECT_TOKENS"] = f"{t_admin},{t_reader},{t_limited}"
+    stdout = output / "tls-server.stdout.log"
+    with stdout.open("w") as out, (output / "tls-server.stderr.log").open("w") as err:
+        server = subprocess.Popen(
+            [
+                str(dotnet),
+                str(server_path),
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--tls-cert",
+                str(cert_path),
+                "--tls-key",
+                str(key_path),
+                "--token-policy",
+                str(policy_path),
+                "--table",
+                f"orders={parquet}",
+                "--iceberg-catalog",
+                f"lake_rw={iceberg_rw_root}",
+                "--iceberg-writable",
+                "lake_rw",
+            ],
+            stdout=out,
+            stderr=err,
+            env=tls_env,
+            cwd=output,
+        )
+        try:
+            port = await_port(server, stdout)
+            creds = grpc.ssl_channel_credentials(root_certificates=cert_path.read_bytes())
+            with grpc.secure_channel(f"127.0.0.1:{port}", creds) as channel:
+                stub = base_pb2_grpc.SparkConnectServiceStub(channel)
+
+                def meta(tok: str) -> _Metadata:
+                    return (("authorization", f"Bearer {tok}"),)
+
+                def exec_sql(tok: str, query: str) -> list[p.ExecutePlanResponse]:
+                    sid = str(uuid4())
+                    try:
+                        return list(
+                            stub.ExecutePlan(
+                                p.ExecutePlanRequest(
+                                    session_id=sid,
+                                    plan=p.Plan(
+                                        command=p.Command(
+                                            sql_command=p.SqlCommand(input=p.Relation(sql=p.SQL(query=query)))
+                                        )
+                                    ),
+                                ),
+                                timeout=10,
+                                metadata=meta(tok),
+                            )
+                        )
+                    finally:
+                        stub.ReleaseSession(p.ReleaseSessionRequest(session_id=sid), timeout=5, metadata=meta(tok))
+
+                def read_tbl(tok: str, name: str) -> list[p.ExecutePlanResponse]:
+                    sid = str(uuid4())
+                    try:
+                        return list(
+                            stub.ExecutePlan(
+                                p.ExecutePlanRequest(
+                                    session_id=sid,
+                                    plan=p.Plan(
+                                        root=p.Relation(
+                                            read=p.Read(named_table=p.Read.NamedTable(unparsed_identifier=name))
+                                        )
+                                    ),
+                                ),
+                                timeout=10,
+                                metadata=meta(tok),
+                            )
+                        )
+                    finally:
+                        stub.ReleaseSession(p.ReleaseSessionRequest(session_id=sid), timeout=5, metadata=meta(tok))
+
+                # Admin can read and write lake_rw over TLS.
+                assert read_tbl(t_admin, "lake_rw.sales.events")[-1].HasField("result_complete")
+                assert exec_sql(
+                    t_admin, "INSERT INTO lake_rw.sales.events SELECT 99 AS id, 'tls' AS region, 99 AS amount"
+                )[-1].HasField("result_complete")
+                # Reader can read lake_rw over TLS, but write is denied fail-closed.
+                assert read_tbl(t_reader, "lake_rw.sales.events")[-1].HasField("result_complete")
+                expect_status(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    lambda: exec_sql(t_reader, "DELETE FROM lake_rw.sales.events WHERE id = 99"),
+                )
+                expect_status(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    lambda: exec_sql(t_reader, "ALTER TABLE lake_rw.sales.events SET TBLPROPERTIES ('k' = 'v')"),
+                )
+                # Limited token can read orders, cannot access lake_rw at all.
+                assert read_tbl(t_limited, "orders")[-1].HasField("result_complete")
+                expect_status(
+                    grpc.StatusCode.NOT_FOUND,
+                    lambda: read_tbl(t_limited, "lake_rw.sales.events"),
+                )
+        finally:
+            terminate(server)
+    evidence = output / "verification.json"
+    report = json.loads(evidence.read_text())
+    report["tls_and_token_rbac"] = True
+    evidence.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def main() -> None:

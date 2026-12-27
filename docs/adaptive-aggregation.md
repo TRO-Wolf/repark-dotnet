@@ -98,6 +98,20 @@ The fallback never reads the source twice. Late disorder can still require extra
 
 The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../tools/benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
 
+## Spilling a decimal sum and matching count
+
+```sql
+SELECT part_id, SUM(quantity) AS total_qty, COUNT(quantity) AS items
+FROM line_items
+GROUP BY part_id
+```
+
+With an Int32 or Int64 key and a Decimal128 input, the [ordered reducer](../src/RePark/Operators/Aggregates/StatefulOrderedAggregate.cs) can combine the sum and non-null count in one typed run. Either output order works. If adaptive grouping retains some keys, only the remaining rows reach this reducer. Inputs selected for adjacent partial reduction keep that path.
+
+The [run writer](../src/RePark/Operators/Aggregates/DecimalGroupPages.cs) stores the key and a checked Int64 count before the exact coefficient. It uses the same narrow or wide representation and merge limits as the two-key sum below. A null value contributes to neither metric. All-null groups produce a null sum and zero count, including across merges. The final precision check runs after merging all subtotals for a key.
+
+This path requires at least 64 ordered state rows, 1 MiB of available tracked memory and enabled batch decimal expressions, partial aggregation and multi-aggregate fusion. Other shapes including `COUNT(*)` and counts of a different column retain their existing paths. Use `spillRuns`, `spillBytesWritten` and the resident/overflow counters for diagnostics. The pair counters below apply only to two-key aggregation.
+
 ## Spilling a decimal sum by two integer keys
 
 With spill enabled, the [ordered reducer](../src/RePark/Operators/Aggregates/StatefulOrderedAggregate.cs) can use a typed sort when a query groups by two distinct Int32 or Int64 columns and computes a single Decimal128 SUM. It needs at least 64 state rows in the ordered portion and 1 MiB of available tracked memory at entry. Both keys may be null. Other shapes, tighter limits and `Session(batch_decimal_expressions=False)` use the existing aggregation paths. That switch also disables other decimal optimizations.
@@ -108,11 +122,11 @@ FROM line_items
 GROUP BY part_id, supplier_id
 ```
 
-The [sorter](../src/RePark/Operators/Aggregates/DecimalPairRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a presence flag in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
+The [sorter](../src/RePark/Operators/Aggregates/DecimalGroupRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a non-null indicator in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
 
 The input buffer grows up to the smallest of the ordered row allowance, 1,048,576 rows and a quarter of the remaining tracked budget including its own allocation. The sorter charges both arrays during growth. It orders keys with nulls first and combines equal pairs in place. A buffer that holds the complete input needs no spill file. A full buffer spills only when another row arrives.
 
-Each [private Arrow IPC run](../src/RePark/Operators/Aggregates/DecimalPairPages.cs) preserves the original integer widths. One nullable signed 64-bit column stores the unscaled sum if every subtotal in the run fits. Otherwise three 64-bit columns encode the exact total, with null in the low column for an all-null group. Consolidation always writes three columns because a sum of narrow subtotals can need more bits.
+Each [private Arrow IPC run](../src/RePark/Operators/Aggregates/DecimalGroupPages.cs) preserves the original integer widths. One nullable signed 64-bit column stores the unscaled sum if every subtotal in the run fits. Otherwise three 64-bit columns encode the exact total, with null in the low column for an all-null group. Consolidation always writes three columns because a sum of narrow subtotals can need more bits.
 
 Each input reader reserves its largest page until the merge finishes. Initial spills and intermediate consolidation runs use pages of at most 2,048 rows. The batch size, ordered state limit and available memory can lower that cap. Final output can still contain up to 8,192 rows per batch. Smaller private pages reduce the simultaneous reader reservations and add IPC headers, so jobs near a disk quota should allow for the extra bytes.
 

@@ -5,20 +5,22 @@ namespace RePark;
 
 internal static partial class RelationalOps
 {
-    private sealed partial class DecimalPairRuns
+    private sealed partial class DecimalGroupRuns
     {
         // Private IPC stores exact unscaled coefficients. A null low limb
         // denotes an all-null group. Avoid declaring an intermediate as a
         // Decimal128: even valid sums can exceed 38 digits before cancellation.
-        private readonly Schema narrow = PhysicalSchema(input.Schema, wide: false);
-        private readonly Schema wide = PhysicalSchema(input.Schema, wide: true);
+        private readonly Schema narrow = PhysicalSchema(input.Schema, countColumn != 0, wide: false);
+        private readonly Schema wide = PhysicalSchema(input.Schema, countColumn != 0, wide: true);
 
-        private static Schema PhysicalSchema(Schema input, bool wide)
+        private static Schema PhysicalSchema(Schema input, bool withCount, bool wide)
         {
             var fields = new List<Field>
             {
                 new("left", input[0].DataType, true),
-                new("right", input[1].DataType, true),
+                // Single-key runs use the second IPC column for the number of
+                // non-null amounts, leaving the coefficient layout unchanged.
+                withCount ? new("count", Int64Type.Default, false) : new("right", input[1].DataType, true),
                 new("low", Int64Type.Default, true)
             };
             if (wide)
@@ -29,7 +31,7 @@ internal static partial class RelationalOps
             return new Schema(fields, null);
         }
 
-        private Schema SpillSchema(PairSum[] rows, int count)
+        private Schema SpillSchema(GroupSum[] rows, int count)
         {
             for (int i = 0; i < count; i++)
             {
@@ -40,10 +42,11 @@ internal static partial class RelationalOps
             return narrow;
         }
 
-        private static void AddPartial(ref PairSum group, RecordBatch batch, int index)
+        private void AddPartial(ref GroupSum group, RecordBatch batch, int index)
         {
             if (((Int64Array)batch.Column(2)).GetValue(index) is not long low) return;
-            group.Present = true;
+            if (WithCount) group.Present = checked(group.Present + ((Int64Array)batch.Column(1)).Values[index]);
+            else group.Present = 1;
             if (batch.ColumnCount == 3) group.Total.Add(low);
             else
             {
@@ -53,7 +56,7 @@ internal static partial class RelationalOps
             }
         }
 
-        private IEnumerable<SortPage> Pages(PairSum[] rows, int count, int pageRows,
+        private IEnumerable<SortPage> Pages(GroupSum[] rows, int count, int pageRows,
             Schema schema, ResourceAccount memory)
         {
             for (int start = 0; start < count; start += pageRows)
@@ -73,18 +76,18 @@ internal static partial class RelationalOps
             }
         }
 
-        private IArrowArray BuildColumn(PairSum[] rows, int start, int length, Schema schema, int column)
+        private IArrowArray BuildColumn(GroupSum[] rows, int start, int length, Schema schema, int column)
         {
-            if (column == 2 && schema[column].DataType is Decimal128Type target)
+            if (schema[column].DataType is Decimal128Type target)
             {
-                int scale = ((Decimal128Type)input.Schema[2].DataType).Scale;
+                int scale = ((Decimal128Type)input.Schema[AmountColumn].DataType).Scale;
                 var sums = new Decimal128Array.Builder(target);
                 sums.Reserve(length);
                 for (int i = start; i < start + length; i++)
                 {
                     if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                     ref var group = ref rows[i];
-                    if (!group.Present) sums.AppendNull();
+                    if (group.Present == 0) sums.AppendNull();
                     else DecimalMath.Append(sums, group.Total.IsInt128
                         ? DecimalMath.FinishInt128(group.Total.Low, scale, target, 1)
                         : DecimalMath.Finish(group.Total.ToBigInteger(), scale, target, 1));
@@ -92,6 +95,7 @@ internal static partial class RelationalOps
                 return sums.Build();
             }
 
+            bool count = WithCount && column == (ReferenceEquals(schema, output) ? countColumn : 1);
             bool small = schema[column].DataType is Int32Type;
             var ints = small ? new Int32Array.Builder() : null;
             var longs = small ? null : new Int64Array.Builder();
@@ -101,11 +105,11 @@ internal static partial class RelationalOps
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                 ref var group = ref rows[i];
-                long? value = column switch
+                long? value = count ? group.Present : column switch
                 {
                     0 => group.Key.First,
                     1 => group.Key.Second,
-                    2 => group.Present ? unchecked((long)group.Total.Low) : null,
+                    2 => group.Present != 0 ? unchecked((long)group.Total.Low) : null,
                     3 => unchecked((long)(group.Total.Low >> 64)),
                     _ => group.Total.High
                 };

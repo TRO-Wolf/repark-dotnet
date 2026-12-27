@@ -35,7 +35,7 @@ internal static partial class RelationalOps
                 if (options.ClusteredDistinctCount && groupKeys.Length == 1 &&
                     (clusteredEligible ?? output.FieldsList.Count == 2))
                 {
-                    var counts = new IntegerPairCounts(memory, options);
+                    using var counts = new IntegerPairCounts(memory, options);
                     long rangeRows = 0;
                     foreach (var batch in range.Read(token))
                     {

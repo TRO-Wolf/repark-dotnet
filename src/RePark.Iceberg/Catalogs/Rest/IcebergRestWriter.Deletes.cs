@@ -51,7 +51,7 @@ public sealed partial class IcebergRestWriter
                 ? (brRef.Type == "branch" ? brRef.SnapshotId
                     : throw new IcebergConflictException($"Iceberg reference '{branch}' is a tag, not a branch."))
                 : null;
-        if (existing is null && request.ExpectedSnapshotId.HasValue && branchBase != request.ExpectedSnapshotId)
+        if (existing is null && (request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue) && branchBase != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST delete base snapshot changed.");
 
         using var scratch = CreateWorkspace();

@@ -90,7 +90,9 @@ def _input_table(data: _TableInput, schema: _SchemaInput) -> pa.Table:
     return pa.table(columns, schema=schema if isinstance(schema, pa.Schema) else None)
 
 
-def _wire_plan(plan: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]], set[str]]:
+def _wire_plan(
+    plan: dict[str, Any], *, prefix: str = "v"
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], set[str]]:
     """Serialize a lazy DAG, preserving shared subplans and captured view snapshots."""
     todo = [plan]
     seen, shared = set(), set()
@@ -111,7 +113,7 @@ def _wire_plan(plan: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str
     def reference(node: dict[str, Any]) -> dict[str, str]:
         identity = id(node)
         if identity not in identifiers:
-            name = f"v{len(identifiers)}"
+            name = f"{prefix}{len(identifiers)}"
             identifiers[identity] = name
             pending.append((name, node))
         return {"op": "ref", "id": identifiers[identity]}
@@ -281,6 +283,7 @@ class Session:
         self._lock = RLock()
         self._pending_releases: deque[tuple[str, Path | None]] = deque()
         self._sources: dict[str, str] = {}
+        self._iceberg_live_refs: dict[str, tuple[Any, tuple[str, ...], str | None, str | None, str | None]] = {}
         self._staged_sources: dict[str, int] = {}
         self._max_staged_bytes = max_staged_bytes
         self._staged_bytes = 0
@@ -322,6 +325,7 @@ class Session:
                 self._views.clear()
                 self._stream_sources.clear()
                 self._sources.clear()
+                self._iceberg_live_refs.clear()
                 self._staged_sources.clear()
                 self._staged_bytes = 0
                 self._catalogs.clear()
@@ -367,6 +371,7 @@ class Session:
             if owned_path is not None:
                 owned_path.unlink(missing_ok=True)
             self._sources.pop(name, None)
+            self._iceberg_live_refs.pop(name, None)
             self._staged_bytes -= self._staged_sources.pop(name, 0)
 
     def _release_source(self, name: str, owned_path: Path | None) -> None:
@@ -611,6 +616,38 @@ class Session:
         if bindings:
             request["bindings"] = bindings
         return request
+
+    def _streaming_state_step(
+        self,
+        pre_agg_plan: dict[str, Any],
+        streaming_config: dict[str, Any],
+        *,
+        pre_watermark_plan: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._check_open()
+            root, bindings, sources = _wire_plan(pre_agg_plan)
+            cfg = dict(streaming_config)
+            if pre_watermark_plan is not None:
+                wm_root, wm_bindings, wm_sources = _wire_plan(pre_watermark_plan, prefix="wm")
+                sources.update(wm_sources)
+                bindings.update(wm_bindings)
+                wm_cfg = dict(cfg["watermark"])
+                wm_cfg["preWatermarkPlan"] = wm_root
+                cfg["watermark"] = wm_cfg
+            request: dict[str, Any] = {
+                "version": 3,
+                "queryId": str(uuid4()),
+                "action": "streamingStateStep",
+                "plan": root,
+                "sources": {name: self._sources[name] for name in sources},
+                "options": self._options,
+                "streaming": cfg,
+            }
+            if bindings:
+                request["bindings"] = bindings
+            raw = _transport.text_result(request, worker=self._worker, env=self._worker_env)
+            return cast(dict[str, Any], json.loads(raw))
 
     def _execute(self, plan: dict[str, Any]) -> _transport.BatchStream:
         if self._stream_sources:

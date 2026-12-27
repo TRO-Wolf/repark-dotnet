@@ -285,3 +285,122 @@ logical-prefix = "{_PREFIX}"
     with ReparkSession.builder.config_file(config, profile="research").create() as spark:
         query = f"SELECT COUNT(*) AS n FROM {_TABLE} VERSION AS OF 1001"
         assert sql(query).collect()[0].n == spark.sql(query).collect()[0].n == 8
+
+
+def test_iceberg_null_prefix_float32_and_fixed_binary_pruning(tmp_path: Path) -> None:
+    import pyarrow as pa
+    from repark_dotnet import functions as F
+
+    catalog = NativeCatalog.local(tmp_path, name="lab", write_namespaces=["pruning"])
+    catalog.create_namespace("pruning")
+    table_name = "lab.pruning.items"
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("tag", pa.string(), nullable=True),
+            pa.field("code", pa.binary(4), nullable=True),
+            pa.field("score", pa.float32(), nullable=True),
+        ]
+    )
+    f1 = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "tag": pa.array(["alpha-1", "alpha-2"], type=pa.string()),
+            "code": pa.array([b"\x01\x00\x00\x01", b"\x01\x00\x00\x02"], type=pa.binary(4)),
+            "score": pa.array([1.0, 2.0], type=pa.float32()),
+        },
+        schema=schema,
+    )
+    f2 = pa.table(
+        {
+            "id": pa.array([3, 4], type=pa.int64()),
+            "tag": pa.array([None, None], type=pa.string()),
+            "code": pa.array([None, None], type=pa.binary(4)),
+            "score": pa.array([None, None], type=pa.float32()),
+        },
+        schema=schema,
+    )
+    f3 = pa.table(
+        {
+            "id": pa.array([5, 6], type=pa.int64()),
+            "tag": pa.array([None, "gamma-é"], type=pa.string()),
+            "code": pa.array([None, b"\x08\x00\x00\x09"], type=pa.binary(4)),
+            "score": pa.array([8.0, float("nan")], type=pa.float32()),
+        },
+        schema=schema,
+    )
+    with SparkSession.builder.create() as spark:
+        spark.register_catalog("lab", catalog)
+        spark.createDataFrame(f1).writeTo(table_name).create()
+        spark.createDataFrame(f2).writeTo(table_name).append()
+        spark.createDataFrame(f3).writeTo(table_name).append()
+
+        sess = spark._session
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("tag").isNull()).data_files == 2
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("tag").isNotNull()).data_files == 2
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("tag").startswith("alpha")).data_files == 1
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("tag").like("gamma-%")).data_files == 1
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("code") == F.lit(b"\x08\x00\x00\x09")).data_files == 1
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("score") < F.lit(3.0).cast("float")).data_files == 1
+        # NaN file (f3) must be kept for > 5.0 under Spark total float ordering.
+        assert sess.read.plan_iceberg(table_name, predicate=F.col("score") > F.lit(5.0).cast("float")).data_files == 1
+
+        # Verify actual rows before unlinking any files.
+        tbl = spark.table(table_name)
+        assert sorted(r.id for r in tbl.filter(F.col("tag").isNull()).collect()) == [3, 4, 5]
+        assert sorted(r.id for r in tbl.filter(F.col("tag").isNotNull()).collect()) == [1, 2, 6]
+        assert sorted(r.id for r in tbl.filter(F.col("tag").startswith("alpha")).collect()) == [1, 2]
+        assert sorted(r.id for r in tbl.filter(F.col("tag").like("gamma-%")).collect()) == [6]
+        assert sorted(r.id for r in tbl.filter(F.col("code") == F.lit(b"\x08\x00\x00\x09")).collect()) == [6]
+        assert sorted(r.id for r in tbl.filter(F.col("score") > F.lit(5.0).cast("float")).collect()) == [5, 6]
+        assert sorted(r.id for r in tbl.filter(F.col("score") < F.lit(3.0).cast("float")).collect()) == [1, 2]
+
+        # Delete the non-alpha Parquet files to prove execution never opens pruned files.
+        data_files = sorted(
+            (p for p in catalog.root.rglob("*.parquet")),
+            key=lambda p: p.stat().st_mtime_ns,
+        )
+        assert len(data_files) == 3
+        data_files[1].unlink()
+        data_files[2].unlink()
+        assert sorted(r.id for r in spark.table(table_name).filter(F.col("tag").startswith("alpha")).collect()) == [
+            1,
+            2,
+        ]
+        assert sorted(
+            r.id for r in spark.table(table_name).filter(F.col("score") < F.lit(3.0).cast("float")).collect()
+        ) == [1, 2]
+
+        # Partitioned table exercises Iceberg manifest-level pruning (BindManifestPredicate),
+        # including IS NULL, IS NOT NULL, startsWith, LIKE, Float32 {null, NaN}, and FixedSizeBinary.
+        part_tbl = "lab.pruning.part_items"
+        spark.createDataFrame(f1).writeTo(part_tbl).partitionedBy("tag", "score", "code").create()
+        spark.createDataFrame(f2).writeTo(part_tbl).append()
+        spark.createDataFrame(f3).writeTo(part_tbl).append()
+        # Separate manifest containing ONLY {null, NaN} score partition values.
+        f4 = pa.table(
+            {
+                "id": pa.array([7, 8], type=pa.int64()),
+                "tag": pa.array(["delta", "delta"], type=pa.string()),
+                "code": pa.array([b"\x09\x00\x00\x01", b"\x09\x00\x00\x02"], type=pa.binary(4)),
+                "score": pa.array([None, float("nan")], type=pa.float32()),
+            },
+            schema=schema,
+        )
+        spark.createDataFrame(f4).writeTo(part_tbl).append()
+
+        pt = spark.table(part_tbl)
+        assert sorted(r.id for r in pt.filter(F.col("tag").isNull()).collect()) == [3, 4, 5]
+        assert sorted(r.id for r in pt.filter(F.col("tag").isNotNull()).collect()) == [1, 2, 6, 7, 8]
+        assert sorted(r.id for r in pt.filter(F.col("tag").startswith("alpha")).collect()) == [1, 2]
+        assert sorted(r.id for r in pt.filter(F.col("tag").like("gamma-%")).collect()) == [6]
+        assert sorted(r.id for r in pt.filter(F.col("code") == F.lit(b"\x08\x00\x00\x09")).collect()) == [6]
+        # {null, NaN} manifest (f4) MUST NOT be pruned for IS NOT NULL or > 5.0!
+        assert sorted(r.id for r in pt.filter(F.col("score").isNotNull()).collect()) == [1, 2, 5, 6, 8]
+        assert sorted(r.id for r in pt.filter(F.col("score") > F.lit(5.0).cast("float")).collect()) == [5, 6, 8]
+        assert sess.read.plan_iceberg(part_tbl, predicate=F.col("tag").startswith("alpha")).data_files == 2
+        assert sess.read.plan_iceberg(part_tbl, predicate=F.col("code") == F.lit(b"\x08\x00\x00\x09")).data_files == 1
+
+        # Verify OCTET_LENGTH works in Iceberg DELETE row-mutation predicates.
+        spark.sql(f"DELETE FROM {part_tbl} WHERE OCTET_LENGTH(tag) = 5").collect()
+        assert sorted(r.id for r in spark.table(part_tbl).collect()) == [1, 2, 3, 4, 5, 6]

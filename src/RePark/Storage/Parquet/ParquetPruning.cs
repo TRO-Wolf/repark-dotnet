@@ -37,7 +37,7 @@ internal static class ParquetPruning
         if (expr.TryGetProperty("col", out _) || expr.TryGetProperty("lit", out _) ||
             !expr.TryGetProperty("op", out var operation)) return null;
         string? op = operation.GetString();
-        if (op is "isNull" or "isNotNull")
+        if (op is "isnull" or "isnotnull" or "isNull" or "isNotNull")
             return BindNullCheck(op, expr, physical);
         if (op is "in" or "between")
         {
@@ -54,11 +54,15 @@ internal static class ParquetPruning
             if (a is null || b is null) return partial && op == "and" ? a ?? b : null;
             return op == "and" ? group => a(group) && b(group) : group => a(group) || b(group);
         }
+        if (op is "startsWith" or "like")
+            return BindStringPrefix(op, expr, left, right, schema, physical);
 
         if (Comparison(op, left, right, schema, physical) is { } term)
             return BindIntegralComparison(term);
         return BindTypedComparison(op, left, right, schema, physical);
     }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private static Func<RowGroupMetaData, bool>? BindNullCheck(string op, JsonElement expr,
         IReadOnlyDictionary<string, int> physical)
@@ -67,23 +71,99 @@ internal static class ParquetPruning
             arg.GetPropertyCount() != 1 || !arg.TryGetProperty("col", out var colEl) ||
             colEl.GetString() is not { } colName || !physical.TryGetValue(colName, out int index))
             return null;
-        return op == "isNull"
+        bool isNull = op is "isnull" or "isNull";
+        return isNull
             ? group =>
             {
-                using var chunk = group.GetColumnChunkMetaData(index);
-                if (!chunk.IsStatsSet) return true;
-                using var stats = chunk.Statistics;
-                if (stats is null || stats.NullCount + stats.NumValues != group.NumRows) return true;
-                return stats.NullCount > 0;
+                // ParquetSharp does not expose Thrift Statistics.has_null_count; a
+                // missing optional null_count reports NullCount == 0. Only prune
+                // IS NULL when the Parquet column descriptor itself is required.
+                if (group.Schema.Column(index).MaxDefinitionLevel == 0)
+                    return false;
+                return true;
             }
             : group =>
             {
+                if (group.NumRows <= 0) return false;
+                if (group.Schema.Column(index).MaxDefinitionLevel == 0) return true;
                 using var chunk = group.GetColumnChunkMetaData(index);
                 if (!chunk.IsStatsSet) return true;
                 using var stats = chunk.Statistics;
                 if (stats is null || stats.NullCount + stats.NumValues != group.NumRows) return true;
                 return stats.NullCount < group.NumRows;
             };
+    }
+
+    internal static bool TryExtractStringPrefix(string op, JsonElement expr, JsonElement right, out byte[] prefixBytes,
+        out byte[]? exclusiveUpper)
+    {
+        prefixBytes = [];
+        exclusiveUpper = null;
+        if (right.ValueKind != JsonValueKind.Object || right.GetPropertyCount() != 1 ||
+            !right.TryGetProperty("lit", out var lit) || lit.ValueKind != JsonValueKind.String)
+            return false;
+        string? raw;
+        try { raw = lit.GetString(); }
+        catch (InvalidOperationException) { return false; }
+        if (raw is null || raw.Contains('\uFFFD'))
+            return false;
+        string prefix;
+        if (op == "startsWith")
+        {
+            prefix = raw;
+        }
+        else if (op == "like")
+        {
+            if (expr.TryGetProperty("escape", out _)) return false;
+            int wildcard = raw.AsSpan().IndexOfAny('%', '_', '\\');
+            prefix = wildcard < 0 ? raw : raw[..wildcard];
+        }
+        else
+        {
+            return false;
+        }
+        if (prefix.Length == 0 || prefix.Length > 1024) return false;
+        try
+        {
+            // Reject unpaired UTF-16 surrogates (UTF-16 StartsWith matches leading surrogates
+            // of supplementary scalars, whereas UTF-8 replacement U+FFFD would break ordering).
+            prefixBytes = StrictUtf8.GetBytes(prefix);
+        }
+        catch (EncoderFallbackException)
+        {
+            return false;
+        }
+        exclusiveUpper = NextBytePrefixUpper(prefixBytes);
+        return true;
+    }
+
+    internal static byte[]? NextBytePrefixUpper(ReadOnlySpan<byte> prefix)
+    {
+        for (int i = prefix.Length - 1; i >= 0; i--)
+        {
+            if (prefix[i] < 0xFF)
+            {
+                var upper = new byte[i + 1];
+                prefix[..(i + 1)].CopyTo(upper);
+                upper[i] = (byte)(upper[i] + 1);
+                return upper;
+            }
+        }
+        return null;
+    }
+
+    private static Func<RowGroupMetaData, bool>? BindStringPrefix(string op, JsonElement expr, JsonElement left,
+        JsonElement right, Schema schema, IReadOnlyDictionary<string, int> physical)
+    {
+        if (left.ValueKind != JsonValueKind.Object || left.GetPropertyCount() != 1 ||
+            !left.TryGetProperty("col", out var colEl) || colEl.GetString() is not { } colName ||
+            !physical.TryGetValue(colName, out int index) ||
+            schema.GetFieldIndex(colName, StringComparer.Ordinal) < 0 ||
+            schema.GetFieldByName(colName).DataType is not StringType)
+            return null;
+        if (!TryExtractStringPrefix(op, expr, right, out var prefixBytes, out var exclusiveUpper))
+            return null;
+        return group => ByteArrayPrefixMayMatch(group, index, prefixBytes, exclusiveUpper);
     }
 
     private static Func<RowGroupMetaData, bool> BindIntegralComparison(Term term) => group =>
@@ -141,25 +221,12 @@ internal static class ParquetPruning
             op = op switch { "lt" => "gt", "le" => "ge", "gt" => "lt", "ge" => "le", _ => op };
         }
         string? name = column.GetString();
-        if (left.GetPropertyCount() != 1 || right.GetPropertyCount() != 1 ||
-            name is null || !physical.TryGetValue(name, out int index) ||
-            !right.TryGetProperty("lit", out var literal)) return null;
+        if (left.GetPropertyCount() != 1 || name is null || !physical.TryGetValue(name, out int index))
+            return null;
         if (schema.GetFieldIndex(name, StringComparer.Ordinal) < 0) return null;
         var type = schema.GetFieldByName(name).DataType;
 
-        if (type is BooleanType && literal.ValueKind is JsonValueKind.True or JsonValueKind.False)
-        {
-            bool target = literal.GetBoolean();
-            return group =>
-            {
-                using var chunk = group.GetColumnChunkMetaData(index);
-                if (!chunk.IsStatsSet) return true;
-                using var stats = chunk.Statistics;
-                if (stats is not Statistics<bool> s || !s.HasMinMax || s.Min.CompareTo(s.Max) > 0) return true;
-                return EvalComparable(op, s.Min.CompareTo(target), s.Max.CompareTo(target));
-            };
-        }
-        if (type is FloatType or DoubleType && TryParseFloatingLiteral(literal, out double dTarget))
+        if (type is FloatType or DoubleType && TryParseFloatingExpr(right, out double dTarget))
         {
             // Parquet row-group min/max exclude NaN and do not store NaN counts. Under Spark total
             // float ordering (NaN > +Infinity > finite), NaN satisfies >, >=, and != against any
@@ -179,12 +246,26 @@ internal static class ParquetPruning
                 return EvalComparable(op, min.CompareTo(dTarget), max.CompareTo(dTarget));
             };
         }
+        if (right.GetPropertyCount() != 1 || !right.TryGetProperty("lit", out var literal)) return null;
+
+        if (type is BooleanType && literal.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            bool target = literal.GetBoolean();
+            return group =>
+            {
+                using var chunk = group.GetColumnChunkMetaData(index);
+                if (!chunk.IsStatsSet) return true;
+                using var stats = chunk.Statistics;
+                if (stats is not Statistics<bool> s || !s.HasMinMax || s.Min.CompareTo(s.Max) > 0) return true;
+                return EvalComparable(op, s.Min.CompareTo(target), s.Max.CompareTo(target));
+            };
+        }
         if (type is StringType && literal.ValueKind == JsonValueKind.String && literal.GetString() is { } sTarget)
         {
             byte[] targetBytes = System.Text.Encoding.UTF8.GetBytes(sTarget);
             return group => ByteArrayBoundsMayMatch(group, index, op, targetBytes);
         }
-        if (type is BinaryType && TryParseBinaryLiteral(literal, out byte[]? binTarget))
+        if ((type is BinaryType || type is FixedSizeBinaryType and not Decimal128Type) && TryParseBinaryLiteral(literal, out byte[]? binTarget))
         {
             return group => ByteArrayBoundsMayMatch(group, index, op, binTarget!);
         }
@@ -201,16 +282,50 @@ internal static class ParquetPruning
 
     private static unsafe bool ByteArrayBoundsMayMatch(RowGroupMetaData group, int index, string op, byte[] target)
     {
+        var descriptor = group.Schema.Column(index);
+        if (descriptor.SortOrder != SortOrder.Unsigned) return true;
         using var chunk = group.GetColumnChunkMetaData(index);
         if (!chunk.IsStatsSet) return true;
         using var stats = chunk.Statistics;
+        if (stats is Statistics<ByteArray> s && s.HasMinMax)
+        {
+            var minVal = s.Min;
+            var maxVal = s.Max;
+            var minSpan = minVal.Pointer == IntPtr.Zero ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>((void*)minVal.Pointer, minVal.Length);
+            var maxSpan = maxVal.Pointer == IntPtr.Zero ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>((void*)maxVal.Pointer, maxVal.Length);
+            if (minSpan.SequenceCompareTo(maxSpan) > 0) return true;
+            return EvalComparable(op, minSpan.SequenceCompareTo(target), maxSpan.SequenceCompareTo(target));
+        }
+        if (stats is Statistics<FixedLenByteArray> flba && flba.HasMinMax)
+        {
+            int width = descriptor.TypeLength;
+            if (width <= 0 || flba.Min.Pointer == IntPtr.Zero || flba.Max.Pointer == IntPtr.Zero) return true;
+            var minSpan = new ReadOnlySpan<byte>((void*)flba.Min.Pointer, width);
+            var maxSpan = new ReadOnlySpan<byte>((void*)flba.Max.Pointer, width);
+            if (minSpan.SequenceCompareTo(maxSpan) > 0) return true;
+            return EvalComparable(op, minSpan.SequenceCompareTo(target), maxSpan.SequenceCompareTo(target));
+        }
+        return true;
+    }
+
+    private static unsafe bool ByteArrayPrefixMayMatch(RowGroupMetaData group, int index, byte[] prefix, byte[]? exclusiveUpper)
+    {
+        if (group.Schema.Column(index).SortOrder != SortOrder.Unsigned) return true;
+        using var chunk = group.GetColumnChunkMetaData(index);
+        if (!chunk.IsStatsSet) return true;
+        using var stats = chunk.Statistics;
+        if (stats is null) return true;
+        if (stats.NullCount + stats.NumValues == group.NumRows && stats.NullCount == group.NumRows)
+            return false;
         if (stats is not Statistics<ByteArray> s || !s.HasMinMax) return true;
         var minVal = s.Min;
         var maxVal = s.Max;
         var minSpan = minVal.Pointer == IntPtr.Zero ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>((void*)minVal.Pointer, minVal.Length);
         var maxSpan = maxVal.Pointer == IntPtr.Zero ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>((void*)maxVal.Pointer, maxVal.Length);
         if (minSpan.SequenceCompareTo(maxSpan) > 0) return true;
-        return EvalComparable(op, minSpan.SequenceCompareTo(target), maxSpan.SequenceCompareTo(target));
+        if (maxSpan.SequenceCompareTo(prefix) < 0) return false;
+        if (exclusiveUpper is not null && minSpan.SequenceCompareTo(exclusiveUpper) >= 0) return false;
+        return true;
     }
 
     private static unsafe (BigInteger Min, BigInteger Max)? DecimalBounds(RowGroupMetaData group, int index)
@@ -255,6 +370,46 @@ internal static class ParquetPruning
         "ge" => cmpMax >= 0,
         _ => true
     };
+
+    internal static bool TryParseFloatingExpr(JsonElement expr, out double value)
+    {
+        value = 0;
+        if (expr.ValueKind != JsonValueKind.Object) return false;
+        if (expr.GetPropertyCount() == 1 && expr.TryGetProperty("lit", out var lit))
+            return TryParseFloatingLiteral(lit, out value);
+        if (expr.TryGetProperty("op", out var opEl) && opEl.GetString() == "cast" &&
+            expr.TryGetProperty("type", out var typeEl) && typeEl.GetString() is string targetType &&
+            expr.TryGetProperty("arg", out var arg) && arg.ValueKind == JsonValueKind.Object &&
+            arg.GetPropertyCount() == 1 && arg.TryGetProperty("lit", out var innerLit))
+        {
+            if (targetType == "float")
+            {
+                // Avoid double-rounding int64 -> double -> float32 near half-ULP boundaries above 2^53.
+                if (innerLit.ValueKind == JsonValueKind.Number && innerLit.TryGetInt64(out long iv))
+                {
+                    float fInt = iv;
+                    if (!float.IsFinite(fInt)) return false;
+                    value = fInt;
+                    return true;
+                }
+                if (TryParseFloatingLiteral(innerLit, out double rawFloat))
+                {
+                    float f = (float)rawFloat;
+                    if (!float.IsFinite(f)) return false;
+                    value = f;
+                    return true;
+                }
+                return false;
+            }
+            if (targetType == "double" && TryParseFloatingLiteral(innerLit, out double rawDouble))
+            {
+                if (!double.IsFinite(rawDouble)) return false;
+                value = rawDouble;
+                return true;
+            }
+        }
+        return false;
+    }
 
     internal static bool TryParseFloatingLiteral(JsonElement literal, out double value)
     {

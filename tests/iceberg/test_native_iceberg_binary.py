@@ -191,16 +191,18 @@ def test_native_binary_merge_payload_retries_stamps_scope_and_conflicts(
 def test_binary_unsupported_operations_fail_explicitly(tmp_path: Path, empty: bool) -> None:
     with SparkSession.builder.create() as spark:
         frame = spark.createDataFrame(_table(0, 0 if empty else 5))
-        # Binary keys, comparisons, casts, and min/max are supported; numeric/string-only ops fail cleanly.
+        # Binary keys, comparisons, casts, length/octet_length, and min/max are supported; numeric-only ops fail cleanly.
         assert len(frame.groupBy("payload").count().collect()) == (0 if empty else 5)
         assert len(frame.select("payload").distinct().collect()) == (0 if empty else 5)
         assert len(frame.filter(F.col("payload") == F.col("payload")).collect()) == (0 if empty else 4)
         assert len(frame.select(F.col("payload").cast("string")).collect()) == (0 if empty else 5)
+        len_rows = frame.select(F.length("payload").alias("l"), F.octet_length("payload").alias("o")).collect()
+        assert len(len_rows) == (0 if empty else 5)
+        assert all(r.l == r.o for r in len_rows)
         assert len(frame.agg(F.min("payload")).collect()) == 1
         right_frame = frame.select(F.col("id").alias("rid"), "payload")
         assert len(frame.select("id", "payload").join(right_frame, "payload").collect()) == (0 if empty else 4)
         unsupported = [
-            lambda: frame.select(F.length("payload")).collect(),
             lambda: frame.agg(F.sum("payload")).collect(),
             lambda: frame.agg(F.avg("payload")).collect(),
         ]

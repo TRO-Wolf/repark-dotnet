@@ -822,6 +822,10 @@ def length(column: str | Column) -> Column:
     return _unary("length", column)
 
 
+def octet_length(column: str | Column) -> Column:
+    return _unary("octet_length", column)
+
+
 def upper(column: str | Column) -> Column:
     return _unary("upper", column)
 

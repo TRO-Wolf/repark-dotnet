@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -24,19 +23,40 @@ internal static partial class RelationalOps
         metrics.All(m => m.Order < 0 && (m.Kind == AggregateKind.Count ||
             m.Kind == AggregateKind.Sum && schema[m.Input].DataType is Int32Type or Int64Type));
 
-    // Dictionary values and the optional dense table are indexes into first-seen
-    // state. Neither representation imposes an input-order or key-range promise.
+    // For an initial run of consecutive distinct keys, key - firstKey is the
+    // first-seen slot. A gap or null freezes that prefix. Later keys use the
+    // dictionary without copying or rehashing any part of the prefix.
     private sealed class IntegerReductionStates(ResourceAccount memory, EngineOptions options, int metrics, bool compact)
     {
-        internal readonly List<IntegerReductionGroup> Groups = [];
-        internal readonly List<IntegerReductionValues>? Values = compact ? null : [];
+        internal readonly GroupPages<IntegerReductionGroup> Groups = new();
+        internal readonly GroupPages<IntegerReductionValues>? Values = compact ? null : new();
         private readonly Dictionary<long, int> index = [];
+        private long firstKey;
+        private int prefixLength;
         private int nullIndex = -1;
         private int[]? dense;
         private long denseBase;
         private const int DenseLength = 1024;
 
-        internal bool TryFind(long key, out int slot) => index.TryGetValue(key, out slot);
+        // Shared by serial reduction, batch replay and the parallel preflight.
+        // Unsigned offsets keep the full Int64 domain distinct at both extremes.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryDirect(long key, out int slot)
+        {
+            ulong offset = unchecked((ulong)(key - firstKey));
+            if (offset < (uint)prefixLength)
+            {
+                slot = (int)offset;
+                return true;
+            }
+
+            offset = unchecked((ulong)(key - denseBase));
+            slot = dense is not null && offset < DenseLength ? dense[(int)offset] - 1 : -1;
+            return slot >= 0;
+        }
+
+        internal bool TryFind(long key, out int slot) =>
+            TryDirect(key, out slot) || index.TryGetValue(key, out slot);
 
         // A staged parallel batch must be able to admit all new keys before
         // changing any totals. Leave room for Find's optional dense cache too.
@@ -48,12 +68,7 @@ internal static partial class RelationalOps
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal int Find(long key, bool isNull)
         {
-            if (!isNull)
-            {
-                ulong offset = unchecked((ulong)(key - denseBase));
-                if (dense is not null && offset < DenseLength && dense[(int)offset] != 0)
-                    return dense[(int)offset] - 1;
-            }
+            if (!isNull && TryDirect(key, out int slot)) return slot;
             return FindUncached(key, isNull);
         }
 
@@ -64,6 +79,14 @@ internal static partial class RelationalOps
                 if (nullIndex >= 0) return nullIndex;
                 return nullIndex = Add(null);
             }
+            if (prefixLength == Groups.Count && (prefixLength == 0 || key == unchecked(firstKey + prefixLength)))
+            {
+                if (prefixLength == 0) firstKey = key;
+                int next = Add(key);
+                prefixLength++;
+                return next;
+            }
+
             ulong offset = unchecked((ulong)(key - denseBase));
             if (!index.TryGetValue(key, out int slot))
             {
@@ -93,20 +116,15 @@ internal static partial class RelationalOps
         }
 
         // Within a fully selected batch, the index can cover entire runs.
-        // Never retain a span across insertion, which can move the backing array.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal int ReduceDense<TKey, TValue>(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values,
             CancellationToken ct) where TKey : struct, IBinaryInteger<TKey> where TValue : struct, IBinaryInteger<TValue>
         {
-            if (dense is not { } slots) return 0;
-            var groups = CollectionsMarshal.AsSpan(Groups);
-            long origin = denseBase;
             for (int row = 0; row < keys.Length; row++)
             {
                 if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                ulong offset = unchecked((ulong)(long.CreateChecked(keys[row]) - origin));
-                if (offset >= (ulong)slots.Length || slots[(int)offset] == 0) return row;
-                ref var group = ref groups[slots[(int)offset] - 1];
+                if (!TryDirect(long.CreateChecked(keys[row]), out int slot)) return row;
+                ref var group = ref Groups[slot];
                 group.Rows = checked(group.Rows + 1);
                 group.HasSum = true;
                 group.Sum = checked(group.Sum + long.CreateChecked(values[row]));
@@ -120,13 +138,13 @@ internal static partial class RelationalOps
             long bytes = GroupStateBytes(metrics) + (key.HasValue ? 24 : 0);
             if (dense is not null && memory.AvailableBytes < bytes) ReleaseDense();
             memory.Reserve(bytes);
-            Groups.Add(new()
+            int slot = Groups.Append(new()
             {
                 Key = key.GetValueOrDefault(),
                 IsNull = !key.HasValue
             });
-            Values?.Add(new(new long[metrics], new long[metrics]));
-            return Groups.Count - 1;
+            Values?.Append(new(new long[metrics], new long[metrics]));
+            return slot;
         }
     }
 
@@ -135,7 +153,7 @@ internal static partial class RelationalOps
         Func<RecordBatch, CancellationToken, bool>? allMatch = null)
     {
         // Keep compact keys and reductions together without per-group references.
-        // Other count/sum combinations use a separate list of typed arrays.
+        // Other count/sum combinations keep typed arrays at the same slot in Values.
         int sumIndex = System.Array.FindIndex(metrics, m => m.Kind == AggregateKind.Sum);
         bool compact = metrics.All(m => m.Kind == AggregateKind.Count && m.Input < 0 || m.Kind == AggregateKind.Sum) &&
             metrics.Count(m => m.Kind == AggregateKind.Sum) <= 1;
@@ -202,20 +220,53 @@ internal static partial class RelationalOps
             {
                 ct.ThrowIfCancellationRequested();
                 int size = Math.Min(options.BatchSize, states.Groups.Count - start);
-                yield return BuildBatch(schema, size, (column, row) =>
-                {
-                    var group = states.Groups[start + row];
-                    if (column == 0)
-                        return group.IsNull ? null : schema[0].DataType is Int32Type ? (object?)(int)group.Key : group.Key;
-                    int i = column - 1;
-                    if (compact) return metrics[i].Kind == AggregateKind.Count ? group.Rows :
-                        group.HasSum ? group.Sum : null;
-                    var values = states.Values![start + row];
-                    return metrics[i].Kind == AggregateKind.Sum && values.Counts[i] == 0 ? null : values.Totals[i];
-                });
+                yield return BatchViews.Build(schema, size, column =>
+                    IntegerGroupColumn(states, schema, metrics, column, start, size, ct));
                 start += size;
             }
         }
+    }
+
+    // Only a key can be Int32. COUNT and integer SUM always produce Int64,
+    // including when the input being summed is Int32.
+    private static IArrowArray IntegerGroupColumn(IntegerReductionStates states, Schema schema, Metric[] metrics,
+        int column, int start, int size, CancellationToken ct)
+    {
+        if (column == 0 && schema[0].DataType is Int32Type)
+        {
+            var keys = new Int32Array.Builder().Reserve(size);
+            for (int row = 0; row < size; row++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                ref readonly var group = ref states.Groups[start + row];
+                if (group.IsNull) keys.AppendNull();
+                else keys.Append(checked((int)group.Key));
+            }
+            return keys.Build();
+        }
+
+        var output = new Int64Array.Builder().Reserve(size);
+        int metric = column - 1;
+        bool sum = metric >= 0 && metrics[metric].Kind == AggregateKind.Sum;
+        for (int row = 0; row < size; row++)
+        {
+            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+            ref readonly var group = ref states.Groups[start + row];
+            if (column == 0)
+            {
+                if (group.IsNull) output.AppendNull();
+                else output.Append(group.Key);
+            }
+            else if (states.Values is { } values)
+            {
+                var state = values[start + row];
+                if (sum && state.Counts[metric] == 0) output.AppendNull();
+                else output.Append(state.Totals[metric]);
+            }
+            else if (sum && !group.HasSum) output.AppendNull();
+            else output.Append(sum ? group.Sum : group.Rows);
+        }
+        return output.Build();
     }
 
     private static void ReduceIntegerGroups<T>(PrimitiveArray<T> keys, RecordBatch batch, Metric[] metrics,
@@ -273,7 +324,7 @@ internal static partial class RelationalOps
             int row = positions is null ? n : positions[n];
             if (predicate is not null && predicate(batch, row) != true) continue;
             int slot = states.Find(long.CreateChecked(keyValues[row]), nullableKey && keys.IsNull(row));
-            ref var group = ref CollectionsMarshal.AsSpan(states.Groups)[slot];
+            ref var group = ref states.Groups[slot];
             group.Rows = checked(group.Rows + 1);
             if (values is null || nullableValue && values.IsNull(row)) continue;
             group.HasSum = true;

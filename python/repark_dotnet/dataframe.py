@@ -501,6 +501,17 @@ class DataFrame:
 
     def drop_duplicates(self, subset: Sequence[str] | str | None = None) -> DataFrame:
         """Remove duplicate rows globally or by a subset of key columns in C#."""
+        if self.is_streaming:
+            if subset is None:
+                return self._transform("streamingDeduplicate", keys=[], withinWatermark=False)
+            keys = [F._name(subset)] if isinstance(subset, str) else list(dict.fromkeys(F._name(c) for c in subset))
+            if not keys:
+                return self._transform("streamingDeduplicate", keys=[], withinWatermark=False)
+            columns = self.columns
+            missing = [name for name in keys if name not in columns]
+            if missing:
+                raise ValueError(f"Unknown deduplication columns: {missing!r}")
+            return self._transform("streamingDeduplicate", keys=keys, withinWatermark=False)
         if subset is None:
             return self.distinct()
         keys = [F._name(subset)] if isinstance(subset, str) else list(dict.fromkeys(F._name(c) for c in subset))
@@ -522,7 +533,25 @@ class DataFrame:
 
     dropDuplicates = drop_duplicates
 
+    def dropDuplicatesWithinWatermark(self, subset: Sequence[str] | str | None = None) -> DataFrame:
+        """Deduplicate streaming rows within the configured event-time watermark delay."""
+        if not self.is_streaming:
+            raise ValueError("dropDuplicatesWithinWatermark is only supported on streaming DataFrames")
+        if subset is None:
+            keys: list[str] = []
+        else:
+            keys = [F._name(subset)] if isinstance(subset, str) else list(dict.fromkeys(F._name(c) for c in subset))
+            columns = self.columns
+            missing = [name for name in keys if name not in columns]
+            if missing:
+                raise ValueError(f"Unknown deduplication columns: {missing!r}")
+        return self._transform("streamingDeduplicate", keys=keys, withinWatermark=True)
+
+    drop_duplicates_within_watermark = dropDuplicatesWithinWatermark
+
     def distinct(self) -> DataFrame:
+        if self.is_streaming:
+            return self._transform("streamingDeduplicate", keys=[], withinWatermark=False)
         return self._transform("distinct")
 
     unique = distinct

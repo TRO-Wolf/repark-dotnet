@@ -11,7 +11,8 @@ public sealed record IcebergDeleteCommitRequest(
     IReadOnlyCollection<string>? ReplacedDeleteDataTargets = null,
     string? IntentFingerprint = null,
     string? Branch = null,
-    string ReceiptKind = "delete");
+    string ReceiptKind = "delete",
+    bool RequireExpectedSnapshot = false);
 
 public sealed record IcebergReplacedDeleteEntry(
     string FilePath,
@@ -95,7 +96,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
             using var db = Open();
             priorReceipt = Receipt(db, null, ns, name, request.OperationId, null, receiptKind);
         }
-        if (priorReceipt is null && request.ExpectedSnapshotId.HasValue && branchBase != request.ExpectedSnapshotId)
+        if (priorReceipt is null && (request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue) && branchBase != request.ExpectedSnapshotId)
             throw new IcebergConflictException("Iceberg target does not match the expected table or snapshot.");
         if (metadata.Properties.Keys.Any(p => p.StartsWith("encryption.", StringComparison.Ordinal) ||
             p is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))

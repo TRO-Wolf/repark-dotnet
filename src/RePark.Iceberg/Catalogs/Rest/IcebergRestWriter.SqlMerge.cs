@@ -22,7 +22,7 @@ public sealed partial class IcebergRestWriter
         limits.Validate();
         if (request.Mode != IcebergWriteMode.Overwrite || request.Epoch is not null || request.InitialPartition is not null ||
             !request.RequireExpectedSnapshot || request.ExpectedSchemaId is not >= 0 || request.ExpectedSpecId is not >= 0 ||
-            request.ExpectedSnapshotId is not > 0 || intent.ValueKind != JsonValueKind.Object ||
+            (request.ExpectedSnapshotId is { } expectedSnap && expectedSnap <= 0) || intent.ValueKind != JsonValueKind.Object ||
             !intent.TryGetProperty("clause", out var clause) || clause.ValueKind != JsonValueKind.Object ||
             !intent.TryGetProperty("pins", out var pins) || pins.ValueKind != JsonValueKind.Array)
             throw new ArgumentException("REST SQL MERGE requires an exact table, snapshot, schema, spec and bound SQL intent.");

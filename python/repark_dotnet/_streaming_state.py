@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 _MICROSECONDS_PER_DAY = 86_400_000_000
 _ALGEBRAIC_FNS = frozenset({"count", "sum", "avg", "min", "max"})
 _POST_AGG_OPS = frozenset({"project", "withColumn", "drop", "filter", "sort", "limit", "renameColumns"})
-_UNSUPPORTED_PRE_AGG_OPS = frozenset({"aggregate", "maskedAggregate", "distinct", "limit", "slice", "withRowIndex"})
+_UNSUPPORTED_PRE_AGG_OPS = frozenset(
+    {"aggregate", "maskedAggregate", "distinct", "streamingDeduplicate", "limit", "slice", "withRowIndex"}
+)
 _MAX_MERGE_KEYS = 8
 
 
@@ -39,6 +41,15 @@ class StatefulAggPlan:
     window_col: str | None
     algebraic: bool
     pre_agg_schema: pa.Schema
+
+
+@dataclass(frozen=True)
+class StatefulDedupPlan:
+    pre_dedup_plan: dict[str, Any]
+    keys: tuple[str, ...]
+    post_dedup_ops: tuple[dict[str, Any], ...]
+    within_watermark: bool
+    pre_dedup_schema: pa.Schema
 
 
 def extract_watermark(plan: Mapping[str, Any]) -> WatermarkSpec | None:
@@ -217,6 +228,13 @@ def _find_time_window_col(
         if op == "streamSource":
             break
         nxt = cur.get("input")
+        if not isinstance(nxt, Mapping) and op in ("join", "sqlJoin", "crossJoin", "cross_join"):
+            left = cur.get("left")
+            right = cur.get("right")
+            if isinstance(left, Mapping) and _has_stream_leaf(left):
+                nxt = left
+            elif isinstance(right, Mapping) and _has_stream_leaf(right):
+                nxt = right
         cur = nxt if isinstance(nxt, Mapping) else None
     chain.reverse()
 
@@ -338,6 +356,99 @@ def extract_stateful_agg(
         window_col=window_col,
         algebraic=algebraic,
         pre_agg_schema=pre_agg_schema,
+    )
+
+
+def _iter_embedded_plans(obj: object) -> list[Mapping[str, Any]]:
+    """Collect any relational plan nodes nested inside expression dicts/lists (e.g. scalar/exists/in subqueries)."""
+    found: list[Mapping[str, Any]] = []
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            for key in ("subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+                sub = cur.get(key)
+                if isinstance(sub, Mapping):
+                    found.append(sub)
+            for k, v in cur.items():
+                if k not in ("subquery", "scalarSubquery", "existsSubquery", "inSubquery") and isinstance(
+                    v, (Mapping, list, tuple)
+                ):
+                    stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            for item in cur:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append(item)
+    return found
+
+
+def plan_has_dedup(plan: Mapping[str, Any]) -> bool:
+    """Return True if the plan contains a streamingDeduplicate operator anywhere above a stream source."""
+    stack: list[Mapping[str, Any]] = [plan]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        ident = id(node)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if node.get("op") == "streamingDeduplicate":
+            return True
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+            child = node.get(key)
+            if isinstance(child, Mapping):
+                stack.append(child)
+        if node.get("op") == "sql" and isinstance(node.get("views"), Mapping):
+            for view in node["views"].values():
+                if isinstance(view, Mapping):
+                    stack.append(view)
+        for key, val in node.items():
+            if key not in (
+                "op",
+                "input",
+                "left",
+                "right",
+                "views",
+                "subquery",
+                "scalarSubquery",
+                "existsSubquery",
+                "inSubquery",
+            ) and isinstance(val, (Mapping, list, tuple)):
+                stack.extend(_iter_embedded_plans(val))
+    return False
+
+
+def extract_stateful_dedup(
+    plan: dict[str, Any], session: Session, watermark: WatermarkSpec | None
+) -> StatefulDedupPlan | None:
+    """Decompose a top-level (or post-op-wrapped) streamingDeduplicate plan for native stateful execution."""
+    post_ops: list[dict[str, Any]] = []
+    cur: dict[str, Any] = plan
+    while cur.get("op") in _POST_AGG_OPS and isinstance(cur.get("input"), dict):
+        post_op = {k: v for k, v in cur.items() if k != "input"}
+        if _contains_window_expr(post_op):
+            return None
+        post_ops.append(post_op)
+        cur = cast(dict[str, Any], cur["input"])
+    if cur.get("op") != "streamingDeduplicate":
+        return None
+    pre_dedup_plan = cast(dict[str, Any], cur["input"])
+    if _has_unsupported_pre_agg_ops(pre_dedup_plan, session):
+        return None
+    within_wm = bool(cur.get("withinWatermark", False))
+    if within_wm and watermark is None:
+        raise ValueError(
+            "dropDuplicatesWithinWatermark requires a watermark via withWatermark(eventTime, delayThreshold)"
+        )
+    keys = tuple(str(k) for k in cur.get("keys", ()))
+    post_ops.reverse()
+    pre_dedup_schema = DataFrame(session, pre_dedup_plan).schema
+    return StatefulDedupPlan(
+        pre_dedup_plan=pre_dedup_plan,
+        keys=keys,
+        post_dedup_ops=tuple(post_ops),
+        within_watermark=within_wm,
+        pre_dedup_schema=pre_dedup_schema,
     )
 
 
@@ -844,6 +955,366 @@ def build_merge_clause(merge_keys: tuple[str, ...], schema: pa.Schema) -> str:
         predicates.append(f"__t.{q} = __s.{q}")
     on_sql = " AND ".join(predicates)
     return f"{on_sql} WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+
+
+_ROW_DROPPING_GENERATORS = frozenset({"explode", "posexplode", "inline"})
+
+
+def _expr_contains_row_dropping_generator(obj: object) -> bool:
+    if isinstance(obj, Mapping):
+        op = obj.get("op")
+        if isinstance(op, str) and op.lower() in _ROW_DROPPING_GENERATORS:
+            return True
+        return any(_expr_contains_row_dropping_generator(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_expr_contains_row_dropping_generator(v) for v in obj)
+    return False
+
+
+def can_observe_watermark_inline(
+    pre_agg_plan: Mapping[str, Any],
+    event_time_col: str,
+    pre_agg_schema: pa.Schema,
+) -> bool:
+    """Return True if max(event_time) can be observed in-flight on pre_agg_plan without a separate scan."""
+    if pre_agg_schema.get_field_index(event_time_col) < 0:
+        return False
+    cur: Mapping[str, Any] | None = pre_agg_plan
+    while isinstance(cur, Mapping):
+        op = cur.get("op")
+        if op == "withWatermark":
+            return cur.get("eventTime") == event_time_col
+        if op == "withColumn":
+            if cur.get("name") == event_time_col:
+                return False
+            if _expr_contains_row_dropping_generator(cur.get("expr")):
+                return False
+        elif op == "drop":
+            dropped = cur.get("columns")
+            if isinstance(dropped, (list, tuple)) and event_time_col in dropped:
+                return False
+        elif op == "renameColumns":
+            mapping = cur.get("mapping")
+            if not isinstance(mapping, Mapping):
+                return False
+            if mapping.get(event_time_col, event_time_col) != event_time_col:
+                return False
+            if any(k != event_time_col and v == event_time_col for k, v in mapping.items()):
+                return False
+        elif op == "project":
+            cols = cur.get("columns")
+            if not isinstance(cols, (list, tuple)):
+                return False
+            preserved = False
+            for entry in cols:
+                if not isinstance(entry, Mapping):
+                    return False
+                expr = entry.get("expr")
+                if _expr_contains_row_dropping_generator(expr):
+                    return False
+                if entry.get("name") == event_time_col:
+                    if isinstance(expr, Mapping) and len(expr) == 1 and expr.get("col") == event_time_col:
+                        preserved = True
+                    else:
+                        return False
+            if not preserved:
+                return False
+        else:
+            return False
+        nxt = cur.get("input")
+        cur = nxt if isinstance(nxt, Mapping) else None
+    return False
+
+
+def refresh_static_iceberg_plan(
+    session: Session,
+    plan: dict[str, Any],
+    pinned_snapshots: Mapping[str, int | None] | None = None,
+) -> tuple[dict[str, Any], dict[str, int | None]]:
+    """Refresh live static Iceberg scan leaves to latest head (or replay pinned_snapshots on recovery)."""
+    from .iceberg import IcebergConflict
+
+    live_refs = session._iceberg_live_refs
+    if not live_refs:
+        return plan, {}
+
+    resolved_snaps: dict[str, int | None] = {}
+    refreshed_nodes: dict[str, dict[str, Any]] = {}
+    memo: dict[int, dict[str, Any]] = {}
+
+    def visit_expr(obj: object) -> tuple[object, bool]:
+        if isinstance(obj, dict):
+            changed = False
+            out: dict[str, Any] = dict(obj)
+            for k, v in obj.items():
+                if k in ("subquery", "scalarSubquery", "existsSubquery", "inSubquery") and isinstance(v, dict):
+                    replaced = visit(v)
+                    if replaced is not v:
+                        out[k] = replaced
+                        changed = True
+                elif isinstance(v, (dict, list)):
+                    nv, ch = visit_expr(v)
+                    if ch:
+                        out[k] = nv
+                        changed = True
+            return (out if changed else obj), changed
+        if isinstance(obj, list):
+            changed = False
+            out_list: list[object] = []
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    nv, ch = visit_expr(item)
+                    if ch:
+                        changed = True
+                    out_list.append(nv)
+                else:
+                    out_list.append(item)
+            return (out_list if changed else obj), changed
+        return obj, False
+
+    def visit(node: dict[str, Any]) -> dict[str, Any]:
+        ident = id(node)
+        if ident in memo:
+            return memo[ident]
+        op = node.get("op")
+        if op == "iceberg" and isinstance(node.get("name"), str) and node["name"] in live_refs:
+            src_name = node["name"]
+            if src_name not in refreshed_nodes:
+                catalog, identifier, ref, reference_type, metadata_table = live_refs[src_name]
+                pin_info_orig = node.get("pin")
+                table_uuid = (
+                    str(pin_info_orig["tableUuid"])
+                    if isinstance(pin_info_orig, Mapping) and isinstance(pin_info_orig.get("tableUuid"), str)
+                    else ".".join(identifier)
+                )
+                snap_key = f"{table_uuid}|{ref or ''}|{metadata_table or ''}"
+                if pinned_snapshots is not None:
+                    if snap_key not in pinned_snapshots:
+                        raise IcebergConflict(
+                            f"Static Iceberg table {'.'.join(identifier)!r} identity changed during streaming recovery"
+                        )
+                    snap_override = pinned_snapshots[snap_key]
+                    if snap_override is None:
+                        empty_schema = DataFrame(session, node).schema
+                        empty_tbl = pa.Table.from_batches([], schema=empty_schema)
+                        refreshed_plan = session.createDataFrame(empty_tbl)._plan
+                        refreshed_nodes[src_name] = refreshed_plan
+                        resolved_snaps[snap_key] = None
+                    else:
+                        refreshed_df = catalog._read(
+                            session,
+                            identifier,
+                            snapshot_id=snap_override,
+                            ref=None,
+                            as_of_ms=None,
+                            columns=None,
+                            predicate=None,
+                            reference_type=None,
+                            metadata_table=metadata_table,
+                        )
+                        refreshed_plan = cast(dict[str, Any], refreshed_df._plan)
+                        pin_info = refreshed_plan.get("pin")
+                        actual_uuid = (
+                            str(pin_info["tableUuid"])
+                            if isinstance(pin_info, Mapping) and isinstance(pin_info.get("tableUuid"), str)
+                            else None
+                        )
+                        if actual_uuid is not None and actual_uuid != table_uuid:
+                            raise IcebergConflict(
+                                f"Static Iceberg table {'.'.join(identifier)!r} UUID changed during streaming recovery"
+                            )
+                        refreshed_nodes[src_name] = refreshed_plan
+                        resolved_snaps[snap_key] = snap_override
+                else:
+                    refreshed_df = catalog._read(
+                        session,
+                        identifier,
+                        snapshot_id=None,
+                        ref=ref,
+                        as_of_ms=None,
+                        columns=None,
+                        predicate=None,
+                        reference_type=reference_type,
+                        metadata_table=metadata_table,
+                    )
+                    refreshed_plan = cast(dict[str, Any], refreshed_df._plan)
+                    refreshed_nodes[src_name] = refreshed_plan
+                    pin_info = refreshed_plan.get("pin")
+                    actual_uuid = (
+                        str(pin_info["tableUuid"])
+                        if isinstance(pin_info, Mapping) and isinstance(pin_info.get("tableUuid"), str)
+                        else table_uuid
+                    )
+                    actual_key = f"{actual_uuid}|{ref or ''}|{metadata_table or ''}"
+                    snap_id = (
+                        int(pin_info["snapshotId"])
+                        if isinstance(pin_info, Mapping) and isinstance(pin_info.get("snapshotId"), int)
+                        else None
+                    )
+                    resolved_snaps[actual_key] = snap_id
+            memo[ident] = refreshed_nodes[src_name]
+            return refreshed_nodes[src_name]
+        changed = False
+        out: dict[str, Any] = dict(node)
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+            if key in node and isinstance(node[key], dict):
+                replaced = visit(node[key])
+                if replaced is not node[key]:
+                    out[key] = replaced
+                    changed = True
+        if op == "sql" and isinstance(node.get("views"), dict):
+            new_views: dict[str, dict[str, Any]] = {}
+            views_changed = False
+            for name, view in node["views"].items():
+                replaced = visit(view)
+                new_views[name] = replaced
+                if replaced is not view:
+                    views_changed = True
+            if views_changed:
+                out["views"] = new_views
+                changed = True
+        for key, val in node.items():
+            if key not in (
+                "op",
+                "input",
+                "left",
+                "right",
+                "views",
+                "subquery",
+                "scalarSubquery",
+                "existsSubquery",
+                "inSubquery",
+            ) and isinstance(val, (dict, list)):
+                nv, ch = visit_expr(val)
+                if ch:
+                    out[key] = nv
+                    changed = True
+        result = out if changed else node
+        memo[ident] = result
+        return result
+
+    return visit(plan), resolved_snaps
+
+
+def execute_native_streaming_state_step(
+    session: Session,
+    agg_plan: StatefulAggPlan,
+    concrete_pre_agg_plan: dict[str, Any],
+    *,
+    prev_state_path: Path | None,
+    next_state_path: Path,
+    output_mode: str,
+    watermark: WatermarkSpec | None,
+    effective_watermark_us: int | None,
+    pre_watermark_concrete_plan: dict[str, Any] | None,
+    filter_event_time_in_step: bool = False,
+) -> tuple[DataFrame, int | None, int | None, int, int, str]:
+    """Execute one complete stateful micro-batch in a single C# worker pass."""
+    from uuid import uuid4
+
+    from ._job_checkpoint import sync_dir
+
+    emit_path = Path(session._temp.name) / f"stream-emit-{uuid4().hex}.arrows"
+    streaming_cfg: dict[str, Any] = {
+        "keys": list(agg_plan.keys),
+        "metrics": list(agg_plan.metrics),
+        "algebraic": agg_plan.algebraic,
+        "windowCol": agg_plan.window_col,
+        "outputMode": output_mode,
+        "postAggOps": list(agg_plan.post_agg_ops),
+        "prevStatePath": str(prev_state_path.resolve()) if prev_state_path is not None else None,
+        "nextStatePath": str(next_state_path.resolve()),
+        "emitPath": str(emit_path.resolve()),
+    }
+    if watermark is not None:
+        streaming_cfg["watermark"] = {
+            "eventTime": watermark.event_time,
+            "delayThresholdUs": watermark.delay_us,
+            "effectiveWatermarkUs": effective_watermark_us,
+            "filterEventTimeInStep": filter_event_time_in_step,
+        }
+    try:
+        result = session._streaming_state_step(
+            concrete_pre_agg_plan,
+            streaming_cfg,
+            pre_watermark_plan=pre_watermark_concrete_plan,
+        )
+        sync_dir(next_state_path.parent)
+        emit_size = emit_path.stat().st_size if emit_path.exists() else 0
+        emit_frame = session._scan(emit_path, "scan", staged_bytes=emit_size)
+    except Exception:
+        emit_path.unlink(missing_ok=True)
+        raise
+    max_ev_raw = result.get("maxEventTimeUs")
+    next_wm_raw = result.get("nextWatermarkUs")
+    return (
+        emit_frame,
+        int(max_ev_raw) if max_ev_raw is not None else None,
+        int(next_wm_raw) if next_wm_raw is not None else None,
+        int(result["preAggRows"]),
+        int(result["stateRows"]),
+        str(result["stateSha256"]),
+    )
+
+
+def execute_native_streaming_dedup_step(
+    session: Session,
+    dedup_plan: StatefulDedupPlan,
+    concrete_pre_dedup_plan: dict[str, Any],
+    *,
+    prev_state_path: Path | None,
+    next_state_path: Path,
+    output_mode: str,
+    watermark: WatermarkSpec | None,
+    effective_watermark_us: int | None,
+    pre_watermark_concrete_plan: dict[str, Any] | None,
+    filter_event_time_in_step: bool = False,
+) -> tuple[DataFrame, int | None, int | None, int, int, str]:
+    """Execute one stateful streaming deduplication micro-batch in a single C# worker pass."""
+    from uuid import uuid4
+
+    from ._job_checkpoint import sync_dir
+
+    emit_path = Path(session._temp.name) / f"stream-emit-{uuid4().hex}.arrows"
+    streaming_cfg: dict[str, Any] = {
+        "mode": "dedup",
+        "keys": list(dedup_plan.keys),
+        "withinWatermark": dedup_plan.within_watermark,
+        "outputMode": output_mode,
+        "postAggOps": list(dedup_plan.post_dedup_ops),
+        "prevStatePath": str(prev_state_path.resolve()) if prev_state_path is not None else None,
+        "nextStatePath": str(next_state_path.resolve()),
+        "emitPath": str(emit_path.resolve()),
+    }
+    if watermark is not None:
+        streaming_cfg["watermark"] = {
+            "eventTime": watermark.event_time,
+            "delayThresholdUs": watermark.delay_us,
+            "effectiveWatermarkUs": effective_watermark_us,
+            "filterEventTimeInStep": filter_event_time_in_step,
+        }
+    try:
+        result = session._streaming_state_step(
+            concrete_pre_dedup_plan,
+            streaming_cfg,
+            pre_watermark_plan=pre_watermark_concrete_plan,
+        )
+        sync_dir(next_state_path.parent)
+        emit_size = emit_path.stat().st_size if emit_path.exists() else 0
+        emit_frame = session._scan(emit_path, "scan", staged_bytes=emit_size)
+    except Exception:
+        emit_path.unlink(missing_ok=True)
+        raise
+    max_ev_raw = result.get("maxEventTimeUs")
+    next_wm_raw = result.get("nextWatermarkUs")
+    return (
+        emit_frame,
+        int(max_ev_raw) if max_ev_raw is not None else None,
+        int(next_wm_raw) if next_wm_raw is not None else None,
+        int(result["preAggRows"]),
+        int(result["stateRows"]),
+        str(result["stateSha256"]),
+    )
 
 
 def ensure_state_schema_cast(frame: DataFrame, target: pa.Schema) -> DataFrame:

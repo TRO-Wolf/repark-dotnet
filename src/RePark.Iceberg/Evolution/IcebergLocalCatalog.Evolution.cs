@@ -130,6 +130,7 @@ public sealed partial class IcebergLocalCatalog
         if (Guid.Parse(metadata.TableUuid) != expectedUuid || metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
             throw new IcebergConflictException("The Iceberg table identity or snapshot differs from the expected base.");
         var evolved = IcebergPropertiesEvolution.Apply(metadata, request.Updates, request.Removals);
+        Files.ValidateTable(evolved);
         return await PublishEvolutionAsync(ns, name, request.OperationId, fingerprint, prior, evolved, "properties",
             cancellationToken).ConfigureAwait(false);
     }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -54,15 +55,562 @@ internal static partial class RelationalOps
         catch { memory.Dispose(); throw; }
     }
 
+    private static DirectIntJoinProbe<TKey>? TryCreateDirectOrderedIntProbe<TKey>(List<RecordBatch> batches,
+        int[] buildKeys, PooledPages<BuildRowEntry> buildEntries, long minKey, long maxKey, int orderedRows,
+        EngineOptions options, CancellationToken ct) where TKey : struct, IEquatable<TKey>
+    {
+        if (!options.BatchJoinProbe || orderedRows <= 0 ||
+            (typeof(TKey) != typeof(int) && typeof(TKey) != typeof(long)))
+            return null;
+        ulong range = unchecked((ulong)maxKey - (ulong)minKey);
+        if (range >= 2_000_000 || range >= 4UL * (ulong)orderedRows) return null;
+        const int blockSize = 256;
+        int denseLen = (int)range + 1;
+        long bytes = 256L + blockSize * (sizeof(int) + 1L) + 128L + (long)denseLen * sizeof(int);
+        var memory = QueryResources.Current.MemoryAccount("Join batch probe");
+        if (bytes > memory.AvailableBytes / 16 || !memory.TryReserve(bytes))
+        {
+            memory.Dispose();
+            return null;
+        }
+        int[]? dense = null;
+        try
+        {
+            dense = ArrayPool<int>.Shared.Rent(denseLen);
+            dense.AsSpan(0, denseLen).Clear();
+            int indexed = 0;
+            for (int b = 0; b < batches.Count && indexed < orderedRows; b++)
+            {
+                var page = batches[b];
+                var array = (PrimitiveArray<TKey>)page.Column(buildKeys[0]);
+                var values = array.Values;
+                int limit = Math.Min(page.Length, orderedRows - indexed);
+                for (int row = 0; row < limit; row++)
+                {
+                    if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    int id = buildEntries.Append(new BuildRowEntry(b, row, -1));
+                    long keyVal = typeof(TKey) == typeof(int)
+                        ? Unsafe.As<TKey, int>(ref Unsafe.AsRef(in values[row]))
+                        : Unsafe.As<TKey, long>(ref Unsafe.AsRef(in values[row]));
+                    dense[(int)(keyVal - minKey)] = id + 1;
+                    indexed++;
+                }
+            }
+            return new DirectIntJoinProbe<TKey>(dense, denseLen, minKey, orderedRows, memory, blockSize,
+                options.VectorizedJoinProbe);
+        }
+        catch
+        {
+            if (dense is not null) ArrayPool<int>.Shared.Return(dense, clearArray: false);
+            memory.Dispose();
+            throw;
+        }
+    }
+
+    private static KeyBitsetFilter<TKey>? TryCreateKeyBitsetFilter<TKey>(Dictionary<TKey, int> lookup,
+        EngineOptions options, CancellationToken ct) where TKey : struct, IEquatable<TKey>
+    {
+        if (!options.BatchJoinProbe || lookup.Count < 64 ||
+            (typeof(TKey) != typeof(int) && typeof(TKey) != typeof(long)))
+            return null;
+        long min = long.MaxValue, max = long.MinValue;
+        int checkedKeys = 0;
+        foreach (var key in lookup.Keys)
+        {
+            if ((checkedKeys++ & 1023) == 0) ct.ThrowIfCancellationRequested();
+            long val = typeof(TKey) == typeof(int)
+                ? Unsafe.As<TKey, int>(ref Unsafe.AsRef(in key))
+                : Unsafe.As<TKey, long>(ref Unsafe.AsRef(in key));
+            if (val < min) min = val;
+            if (val > max) max = val;
+            if (unchecked((ulong)max - (ulong)min) >= 4_000_000UL) return null;
+        }
+        ulong range = unchecked((ulong)max - (ulong)min);
+        if (range >= 4_000_000UL) return null;
+        int wordCount = (int)(range >> 6) + 1;
+        long bytes = 128L + (long)wordCount * sizeof(ulong);
+        var memory = QueryResources.Current.MemoryAccount("Join bitset filter");
+        if (bytes > memory.AvailableBytes / 16 || !memory.TryReserve(bytes))
+        {
+            memory.Dispose();
+            return null;
+        }
+        ulong[]? words = null;
+        try
+        {
+            words = ArrayPool<ulong>.Shared.Rent(wordCount);
+            words.AsSpan(0, wordCount).Clear();
+            int i = 0;
+            foreach (var key in lookup.Keys)
+            {
+                if ((i++ & 1023) == 0) ct.ThrowIfCancellationRequested();
+                long val = typeof(TKey) == typeof(int)
+                    ? Unsafe.As<TKey, int>(ref Unsafe.AsRef(in key))
+                    : Unsafe.As<TKey, long>(ref Unsafe.AsRef(in key));
+                ulong slot = unchecked((ulong)val - (ulong)min);
+                words[(int)(slot >> 6)] |= 1UL << (int)slot;
+            }
+            return new KeyBitsetFilter<TKey>(words, min, range + 1UL, memory);
+        }
+        catch
+        {
+            if (words is not null) ArrayPool<ulong>.Shared.Return(words, clearArray: false);
+            memory.Dispose();
+            throw;
+        }
+    }
+
     // Only borrow immutable membership. Upstream pulls can be interleaved
     // with probing, so the active block and its match handles must stay intact.
     private static JoinChainFilter? ActivateChainFilter<TKey, TMatch>(JoinChainFilter? filter,
-        Dictionary<TKey, TMatch> lookup, JoinBatchProbe<TMatch>? probe) where TKey : struct, IEquatable<TKey>
+        Dictionary<TKey, TMatch>? lookup, JoinBatchProbe<TMatch>? probe, KeyBitsetFilter<TKey>? bitset = null)
+        where TKey : struct, IEquatable<TKey>
     {
         if (filter is null) return null;
-        return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct
-            ? filter.ActivateDirect<TKey>(direct.SelectMatches, direct.HasContiguousRange ? direct.ContainsAll : null)
-            : filter.Activate<TKey>(lookup.ContainsKey);
+        if (probe is DirectIntJoinProbe<TKey> directInt)
+            return filter.ActivateDirect<TKey>(directInt.SelectMatches,
+                directInt.HasContiguousRange ? directInt.ContainsAll : null);
+        if (probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct)
+            return filter.ActivateDirect<TKey>(direct.SelectMatches, direct.HasContiguousRange ? direct.ContainsAll : null);
+        if (bitset is not null)
+            return filter.ActivateDirect<TKey>(bitset.SelectMatches);
+        return filter.Activate<TKey>(lookup!.ContainsKey);
+    }
+
+    // Exact 1-bit presence filter for wide-but-bounded sparse integer domains
+    // (e.g. filtered TPC-H o_orderkey in [1..600k]), fitting in L2 cache so
+    // non-matching probe rows skip hash lookups completely.
+    private sealed class KeyBitsetFilter<TKey>(ulong[] words, long minimum, ulong length, ResourceAccount memory) : IDisposable
+        where TKey : struct, IEquatable<TKey>
+    {
+        private ulong[]? buffer = words;
+        internal ulong[] Words => buffer!;
+        internal long Minimum => minimum;
+        internal ulong Length => length;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int ProbeDirect(PrimitiveArray<TKey> col, Dictionary<TKey, int> lookup, int start, int maxOutput,
+            List<int> probeRows, List<int> buildMatchIds, ref bool contiguous, ResourceAccount matchMemory, CancellationToken ct)
+        {
+            var vals = col.Values;
+            bool colNull = col.NullCount != 0;
+            ulong[] bits = buffer!;
+            long min = minimum;
+            ulong blen = length;
+            bool hasPrev = false;
+            long prevVal = 0;
+            int prevMatch = -1;
+            int total = col.Length;
+            if (!colNull)
+            {
+                for (int i = start; i < total; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    TKey key = vals[i];
+                    long v = typeof(TKey) == typeof(int)
+                        ? Unsafe.As<TKey, int>(ref key) : Unsafe.As<TKey, long>(ref key);
+                    int matchId;
+                    if (hasPrev && v == prevVal)
+                    {
+                        matchId = prevMatch;
+                        if (matchId < 0) continue;
+                    }
+                    else
+                    {
+                        hasPrev = true;
+                        prevVal = v;
+                        ulong slot = unchecked((ulong)v - (ulong)min);
+                        if (slot >= blen || (bits[(int)(slot >> 6)] & (1UL << (int)slot)) == 0 ||
+                            !lookup.TryGetValue(key, out matchId))
+                        {
+                            prevMatch = -1;
+                            continue;
+                        }
+                        prevMatch = matchId;
+                    }
+                    if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                    if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != i) contiguous = false;
+                    probeRows.Add(i);
+                    buildMatchIds.Add(matchId);
+                    if (probeRows.Count == maxOutput) return i + 1;
+                }
+            }
+            else
+            {
+                for (int i = start; i < total; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    if (!col.IsValid(i)) continue;
+                    TKey key = vals[i];
+                    long v = typeof(TKey) == typeof(int)
+                        ? Unsafe.As<TKey, int>(ref key) : Unsafe.As<TKey, long>(ref key);
+                    int matchId;
+                    if (hasPrev && v == prevVal)
+                    {
+                        matchId = prevMatch;
+                        if (matchId < 0) continue;
+                    }
+                    else
+                    {
+                        hasPrev = true;
+                        prevVal = v;
+                        ulong slot = unchecked((ulong)v - (ulong)min);
+                        if (slot >= blen || (bits[(int)(slot >> 6)] & (1UL << (int)slot)) == 0 ||
+                            !lookup.TryGetValue(key, out matchId))
+                        {
+                            prevMatch = -1;
+                            continue;
+                        }
+                        prevMatch = matchId;
+                    }
+                    if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                    if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != i) contiguous = false;
+                    probeRows.Add(i);
+                    buildMatchIds.Add(matchId);
+                    if (probeRows.Count == maxOutput) return i + 1;
+                }
+            }
+            return total;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool Contains(TKey key)
+        {
+            long val = typeof(TKey) == typeof(int)
+                ? Unsafe.As<TKey, int>(ref key) : Unsafe.As<TKey, long>(ref key);
+            ulong slot = unchecked((ulong)val - (ulong)minimum);
+            return slot < length && (buffer![(int)(slot >> 6)] & (1UL << (int)slot)) != 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int SelectMatches(PrimitiveArray<TKey> keys, int[] rows, CancellationToken ct)
+        {
+            var values = keys.Values;
+            var bits = buffer!;
+            long min = minimum;
+            ulong len = length;
+            int selected = 0;
+            if (keys.NullCount == 0)
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    long val = typeof(TKey) == typeof(int)
+                        ? Unsafe.As<TKey, int>(ref Unsafe.AsRef(in values[i]))
+                        : Unsafe.As<TKey, long>(ref Unsafe.AsRef(in values[i]));
+                    ulong slot = unchecked((ulong)val - (ulong)min);
+                    if (slot < len && (bits[(int)(slot >> 6)] & (1UL << (int)slot)) != 0) rows[selected++] = i;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    if (!keys.IsValid(i)) continue;
+                    long val = typeof(TKey) == typeof(int)
+                        ? Unsafe.As<TKey, int>(ref Unsafe.AsRef(in values[i]))
+                        : Unsafe.As<TKey, long>(ref Unsafe.AsRef(in values[i]));
+                    ulong slot = unchecked((ulong)val - (ulong)min);
+                    if (slot < len && (bits[(int)(slot >> 6)] & (1UL << (int)slot)) != 0) rows[selected++] = i;
+                }
+            }
+            return selected;
+        }
+
+        public void Dispose()
+        {
+            if (buffer is { } arr)
+            {
+                buffer = null;
+                ArrayPool<ulong>.Shared.Return(arr, clearArray: false);
+            }
+            memory.Dispose();
+        }
+    }
+
+    // Pooled dense direct-indexed probe built straight from a strictly ordered
+    // distinct integer key stream without constructing a Dictionary<TKey, int>.
+    // Encodes 0 = empty and (rowId + 1) = match handle, eliminating bool[] occupied.
+    private sealed class DirectIntJoinProbe<TKey> : JoinBatchProbe<int>
+        where TKey : struct, IEquatable<TKey>
+    {
+        private int[]? dense;
+        private readonly int denseLength;
+        private readonly long minimum;
+        private readonly int distinctCount;
+        private readonly ResourceAccount memory;
+        private readonly bool vectorEnabled;
+        private readonly int[] matches;
+        private readonly bool[] found;
+        private bool rejectRanges, allMisses;
+        private int first, end;
+
+        internal override int End => end;
+        internal override bool AllMisses => allMisses;
+        internal bool HasContiguousRange => vectorEnabled && denseLength == distinctCount;
+
+        internal DirectIntJoinProbe(int[] dense, int denseLength, long minimum, int distinctCount,
+            ResourceAccount memory, int blockSize, bool vectorize)
+        {
+            this.dense = dense;
+            this.denseLength = denseLength;
+            this.minimum = minimum;
+            this.distinctCount = distinctCount;
+            this.memory = memory;
+            vectorEnabled = vectorize && Vector.IsHardwareAccelerated;
+            matches = new int[blockSize];
+            found = new bool[blockSize];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static long Integer(TKey key) => typeof(TKey) == typeof(int)
+            ? Unsafe.As<TKey, int>(ref key) : Unsafe.As<TKey, long>(ref key);
+
+        private static TKey Key(long value)
+        {
+            if (typeof(TKey) == typeof(long)) return Unsafe.As<long, TKey>(ref value);
+            int narrow = (int)value;
+            return Unsafe.As<int, TKey>(ref narrow);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int SelectMatches(PrimitiveArray<TKey> keys, int[] rows, CancellationToken ct)
+        {
+            var values = keys.Values;
+            var table = dense!;
+            long min = minimum;
+            ulong len = (ulong)denseLength;
+            int selected = 0;
+            if (keys.NullCount == 0)
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                    if (slot < len && table[(int)slot] != 0) rows[selected++] = i;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    if (!keys.IsValid(i)) continue;
+                    ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                    if (slot < len && table[(int)slot] != 0) rows[selected++] = i;
+                }
+            }
+            return selected;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal bool ContainsAll(PrimitiveArray<TKey> keys, CancellationToken ct)
+        {
+            if (keys.NullCount != 0) return false;
+            var values = keys.Values;
+            int width = Vector<TKey>.Count;
+            var lower = new Vector<TKey>(Key(minimum));
+            var upper = new Vector<TKey>(Key(minimum + (denseLength - 1L)));
+            ref TKey start = ref MemoryMarshal.GetReference(values);
+            int i = 0;
+            for (; i <= values.Length - width; i += width)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                var lanes = Vector.LoadUnsafe(ref start, (nuint)i);
+                var outside = Vector.LessThan(lanes, lower) | Vector.GreaterThan(lanes, upper);
+                if (Vector.EqualsAll(outside, Vector<TKey>.Zero)) continue;
+                QueryResources.Current.RecordVectorJoinProbe(i + width);
+                return false;
+            }
+            QueryResources.Current.RecordVectorJoinProbe(i);
+            var table = dense!;
+            for (; i < values.Length; i++)
+            {
+                ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)minimum);
+                if (slot >= (ulong)denseLength || table[(int)slot] == 0) return false;
+            }
+            return true;
+        }
+
+        internal override void Read(RecordBatch batch, int column, int first)
+        {
+            this.first = first;
+            int count = Math.Min(matches.Length, batch.Length - first);
+            end = first + count;
+            var array = (PrimitiveArray<TKey>)batch.Column(column);
+            var values = array.Values.Slice(first, count);
+            allMisses = false;
+            if (rejectRanges && RejectRange(values))
+            {
+                allMisses = true;
+            }
+            else
+            {
+                int outside = ResolveDense(array, values, first);
+                rejectRanges = outside >= count * 7 / 8 && vectorEnabled && count >= 32;
+            }
+            QueryResources.Current.RecordBatchJoinProbe(count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int ProbeDirect(PrimitiveArray<TKey> array, int start, int maxOutput,
+            List<int> probeRows, List<int> buildMatchIds, ref bool contiguous, ResourceAccount matchMemory, CancellationToken ct)
+        {
+            var table = dense!;
+            ulong dlen = (ulong)denseLength;
+            long min = minimum;
+            bool nullable = array.NullCount != 0;
+            int total = array.Length;
+            var allValues = array.Values;
+            int pos = start;
+
+            while (pos < total)
+            {
+                ct.ThrowIfCancellationRequested();
+                int count = Math.Min(256, total - pos);
+                var slice = allValues.Slice(pos, count);
+                if (rejectRanges && RejectRange(slice))
+                {
+                    QueryResources.Current.RecordBatchJoinProbe(count);
+                    pos += count;
+                    continue;
+                }
+                int outside = 0;
+                int endPos = pos + count;
+                if (!nullable)
+                {
+                    for (int j = pos; j < endPos; j++)
+                    {
+                        ulong slot = unchecked((ulong)Integer(allValues[j]) - (ulong)min);
+                        if (slot < dlen)
+                        {
+                            int entry = table[(int)slot];
+                            if (entry != 0)
+                            {
+                                if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                                if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != j) contiguous = false;
+                                probeRows.Add(j);
+                                buildMatchIds.Add(entry - 1);
+                                if (probeRows.Count == maxOutput)
+                                {
+                                    QueryResources.Current.RecordBatchJoinProbe(j + 1 - pos);
+                                    return j + 1;
+                                }
+                            }
+                        }
+                        else outside++;
+                    }
+                }
+                else
+                {
+                    for (int j = pos; j < endPos; j++)
+                    {
+                        ulong slot = unchecked((ulong)Integer(allValues[j]) - (ulong)min);
+                        if (slot < dlen)
+                        {
+                            int entry = table[(int)slot];
+                            if (entry != 0 && array.IsValid(j))
+                            {
+                                if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                                if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != j) contiguous = false;
+                                probeRows.Add(j);
+                                buildMatchIds.Add(entry - 1);
+                                if (probeRows.Count == maxOutput)
+                                {
+                                    QueryResources.Current.RecordBatchJoinProbe(j + 1 - pos);
+                                    return j + 1;
+                                }
+                            }
+                        }
+                        else outside++;
+                    }
+                }
+                rejectRanges = outside >= count * 7 / 8 && vectorEnabled && count >= 32;
+                QueryResources.Current.RecordBatchJoinProbe(count);
+                pos = endPos;
+            }
+            return total;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private bool RejectRange(ReadOnlySpan<TKey> values)
+        {
+            int width = Vector<TKey>.Count;
+            var lower = new Vector<TKey>(Key(minimum));
+            var upper = new Vector<TKey>(Key(minimum + (denseLength - 1L)));
+            int i = 0;
+            ref TKey start = ref MemoryMarshal.GetReference(values);
+            for (; i <= values.Length - width; i += width)
+            {
+                var value = Vector.LoadUnsafe(ref start, (nuint)i);
+                var inside = Vector.GreaterThanOrEqual(value, lower) & Vector.LessThanOrEqual(value, upper);
+                if (!Vector.EqualsAll(inside, Vector<TKey>.Zero))
+                {
+                    QueryResources.Current.RecordVectorJoinProbe(i + width);
+                    return false;
+                }
+            }
+            QueryResources.Current.RecordVectorJoinProbe(i);
+            for (; i < values.Length; i++)
+                if (unchecked((ulong)Integer(values[i]) - (ulong)minimum) < (ulong)denseLength)
+                    return false;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private int ResolveDense(PrimitiveArray<TKey> array, ReadOnlySpan<TKey> values, int first)
+        {
+            var table = dense!;
+            ulong len = (ulong)denseLength;
+            long min = minimum;
+            bool nullable = array.NullCount != 0;
+            int outside = 0;
+            for (int i = 0; i < values.Length; i++)
+            {
+                ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                if (slot < len)
+                {
+                    int entry = table[(int)slot];
+                    bool hit = entry != 0 && (!nullable || array.IsValid(first + i));
+                    found[i] = hit;
+                    matches[i] = hit ? entry - 1 : 0;
+                }
+                else
+                {
+                    outside++;
+                    found[i] = false;
+                    matches[i] = 0;
+                }
+            }
+            return outside;
+        }
+
+        internal override bool TryGetNextValue(ref int row, out int match)
+        {
+            if (allMisses) { match = 0; return false; }
+            int slot = row - first;
+            match = matches[slot];
+            return found[slot];
+        }
+
+        internal override bool TryGetValue(int row, out int match)
+        {
+            if (allMisses) { match = 0; return false; }
+            int slot = row - first;
+            match = matches[slot];
+            return found[slot];
+        }
+
+        public override void Dispose()
+        {
+            if (dense is { } arr)
+            {
+                dense = null;
+                ArrayPool<int>.Shared.Return(arr, clearArray: false);
+            }
+            memory.Dispose();
+        }
     }
 
     private sealed class PrimitiveJoinBatchProbe<TKey, TMatch> : JoinBatchProbe<TMatch>
@@ -74,7 +622,11 @@ internal static partial class RelationalOps
         private bool[] found = [];
         private TMatch[]? dense;
         private bool[]? occupied;
+        private int denseLength;
+        private bool densePooled;
         private ushort[]? sparse;
+        private int sparseLength;
+        private bool sparsePooled;
         private TMatch[]? sparseMatches;
         private ushort[]? sparseRows;
         private ulong hits0, hits1, hits2, hits3;
@@ -86,7 +638,7 @@ internal static partial class RelationalOps
         internal override int End => end;
         internal override bool AllMisses => allMisses;
         internal bool HasDirectIndex => dense is not null || sparse is not null;
-        internal bool HasContiguousRange => vectorEnabled && dense?.Length == lookup.Count;
+        internal bool HasContiguousRange => vectorEnabled && dense is not null && denseLength == lookup.Count;
 
         internal PrimitiveJoinBatchProbe(Dictionary<TKey, TMatch> lookup, ResourceAccount memory,
             int blockSize, CancellationToken ct, bool vectorize, bool sparseProbe)
@@ -121,39 +673,69 @@ internal static partial class RelationalOps
                 long sparseBytes = 96L + ((long)range + 1 + blockSize) * sizeof(ushort) +
                     lookup.Count * (long)Unsafe.SizeOf<TMatch>();
                 if (sparseBytes > memory.AvailableBytes / 16 || !memory.TryReserve(sparseBytes)) return;
-                sparse = new ushort[(int)range + 1];
-                sparseMatches = new TMatch[lookup.Count];
-                sparseRows = new ushort[blockSize];
-                checkedKeys = 0;
-                foreach (var pair in lookup)
+                sparseLength = (int)range + 1;
+                sparsePooled = sparseLength >= 1024;
+                try
                 {
-                    if ((checkedKeys & 1023) == 0) ct.ThrowIfCancellationRequested();
-                    sparseMatches[checkedKeys] = pair.Value;
-                    sparse[(int)(Integer(pair.Key) - minimum)] = checked((ushort)++checkedKeys);
+                    sparse = sparsePooled ? ArrayPool<ushort>.Shared.Rent(sparseLength) : new ushort[sparseLength];
+                    if (sparsePooled) sparse.AsSpan(0, sparseLength).Clear();
+                    sparseMatches = new TMatch[lookup.Count];
+                    sparseRows = new ushort[blockSize];
+                    checkedKeys = 0;
+                    foreach (var pair in lookup)
+                    {
+                        if ((checkedKeys & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        sparseMatches[checkedKeys] = pair.Value;
+                        sparse[(int)(Integer(pair.Key) - minimum)] = checked((ushort)++checkedKeys);
+                    }
+                    vectorEnabled = vectorize && Vector.IsHardwareAccelerated;
                 }
-                vectorEnabled = vectorize && Vector.IsHardwareAccelerated;
+                catch
+                {
+                    ReturnPooledArrays();
+                    throw;
+                }
                 return;
             }
             long bytes = 128L + ((long)range + 1) * (Unsafe.SizeOf<TMatch>() + 1L);
             if (bytes > memory.AvailableBytes / 16 || !memory.TryReserve(bytes)) return;
-            dense = new TMatch[(int)range + 1];
-            occupied = new bool[dense.Length];
-            checkedKeys = 0;
-            foreach (var pair in lookup)
+            denseLength = (int)range + 1;
+            densePooled = denseLength >= 1024 && !RuntimeHelpers.IsReferenceOrContainsReferences<TMatch>();
+            try
             {
-                if ((checkedKeys++ & 1023) == 0) ct.ThrowIfCancellationRequested();
-                int slot = (int)(Integer(pair.Key) - minimum);
-                dense[slot] = pair.Value;
-                occupied[slot] = true;
+                if (densePooled)
+                {
+                    dense = ArrayPool<TMatch>.Shared.Rent(denseLength);
+                    occupied = ArrayPool<bool>.Shared.Rent(denseLength);
+                    occupied.AsSpan(0, denseLength).Clear();
+                }
+                else
+                {
+                    dense = new TMatch[denseLength];
+                    occupied = new bool[denseLength];
+                }
+                checkedKeys = 0;
+                foreach (var pair in lookup)
+                {
+                    if ((checkedKeys++ & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    int slot = (int)(Integer(pair.Key) - minimum);
+                    dense[slot] = pair.Value;
+                    occupied[slot] = true;
+                }
+                vectorEnabled = vectorize && Vector.IsHardwareAccelerated;
             }
-            vectorEnabled = vectorize && Vector.IsHardwareAccelerated;
+            catch
+            {
+                ReturnPooledArrays();
+                throw;
+            }
         }
 
         internal bool Contains(TKey key)
         {
             ulong slot = unchecked((ulong)Integer(key) - (ulong)minimum);
-            if (occupied is { } bits) return slot < (ulong)bits.Length && bits[(int)slot];
-            return slot < (ulong)sparse!.Length && sparse[(int)slot] != 0;
+            if (occupied is { } bits) return slot < (ulong)denseLength && bits[(int)slot];
+            return slot < (ulong)sparseLength && sparse![(int)slot] != 0;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -165,7 +747,7 @@ internal static partial class RelationalOps
             int selected = 0;
             if (occupied is { } bits)
             {
-                ulong len = (ulong)bits.Length;
+                ulong len = (ulong)denseLength;
                 if (!nullable)
                 {
                     for (int i = 0; i < values.Length; i++)
@@ -188,7 +770,7 @@ internal static partial class RelationalOps
                 return selected;
             }
             var slots = sparse!;
-            ulong slen = (ulong)slots.Length;
+            ulong slen = (ulong)sparseLength;
             if (!nullable)
             {
                 for (int i = 0; i < values.Length; i++)
@@ -220,7 +802,7 @@ internal static partial class RelationalOps
             var values = keys.Values;
             int width = Vector<TKey>.Count;
             var lower = new Vector<TKey>(Key(minimum));
-            var upper = new Vector<TKey>(Key(minimum + (dense!.Length - 1L)));
+            var upper = new Vector<TKey>(Key(minimum + (denseLength - 1L)));
             ref TKey start = ref MemoryMarshal.GetReference(values);
             int i = 0;
             for (; i <= values.Length - width; i += width)
@@ -304,6 +886,136 @@ internal static partial class RelationalOps
             QueryResources.Current.RecordBatchJoinProbe(count);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int ProbeDirectInt(PrimitiveArray<TKey> array, int start, int maxOutput,
+            List<int> probeRows, List<int> buildMatchIds, ref bool contiguous, ResourceAccount matchMemory, CancellationToken ct)
+        {
+            long min = minimum;
+            bool nullable = array.NullCount != 0;
+            int total = array.Length;
+            var allValues = array.Values;
+            int pos = start;
+
+            if (sparse is { } slots)
+            {
+                var sm = sparseMatches!;
+                ulong slen = (ulong)sparseLength;
+                while (pos < total)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int count = Math.Min(256, total - pos);
+                    var slice = allValues.Slice(pos, count);
+                    if (rejectRanges && RejectRange(slice))
+                    {
+                        QueryResources.Current.RecordSparseJoinProbe(count, count);
+                        QueryResources.Current.RecordBatchJoinProbe(count);
+                        pos += count;
+                        continue;
+                    }
+                    int outside = 0, hits = 0;
+                    int endPos = pos + count;
+                    if (!nullable)
+                    {
+                        for (int j = pos; j < endPos; j++)
+                        {
+                            ulong slot = unchecked((ulong)Integer(allValues[j]) - (ulong)min);
+                            if (slot >= slen) { outside++; continue; }
+                            ushort ordinal = slots[(int)slot];
+                            if (ordinal == 0) continue;
+                            hits++;
+                            int matchId = Unsafe.As<TMatch, int>(ref sm[ordinal - 1]);
+                            if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                            if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != j) contiguous = false;
+                            probeRows.Add(j);
+                            buildMatchIds.Add(matchId);
+                            if (probeRows.Count == maxOutput)
+                            {
+                                int done = j + 1 - pos;
+                                QueryResources.Current.RecordSparseJoinProbe(done, done - hits);
+                                QueryResources.Current.RecordBatchJoinProbe(done);
+                                return j + 1;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int j = pos; j < endPos; j++)
+                        {
+                            ulong slot = unchecked((ulong)Integer(allValues[j]) - (ulong)min);
+                            if (slot >= slen) { outside++; continue; }
+                            ushort ordinal = slots[(int)slot];
+                            if (ordinal == 0 || !array.IsValid(j)) continue;
+                            hits++;
+                            int matchId = Unsafe.As<TMatch, int>(ref sm[ordinal - 1]);
+                            if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                            if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != j) contiguous = false;
+                            probeRows.Add(j);
+                            buildMatchIds.Add(matchId);
+                            if (probeRows.Count == maxOutput)
+                            {
+                                int done = j + 1 - pos;
+                                QueryResources.Current.RecordSparseJoinProbe(done, done - hits);
+                                QueryResources.Current.RecordBatchJoinProbe(done);
+                                return j + 1;
+                            }
+                        }
+                    }
+                    rejectRanges = outside >= count * 7 / 8 && vectorEnabled && count >= 32;
+                    QueryResources.Current.RecordSparseJoinProbe(count, count - hits);
+                    QueryResources.Current.RecordBatchJoinProbe(count);
+                    pos = endPos;
+                }
+                return total;
+            }
+
+            if (dense is { } table)
+            {
+                var occ = occupied!;
+                ulong dlen = (ulong)denseLength;
+                while (pos < total)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int count = Math.Min(256, total - pos);
+                    var slice = allValues.Slice(pos, count);
+                    if (rejectRanges && RejectRange(slice))
+                    {
+                        QueryResources.Current.RecordBatchJoinProbe(count);
+                        pos += count;
+                        continue;
+                    }
+                    int outside = 0;
+                    int endPos = pos + count;
+                    for (int j = pos; j < endPos; j++)
+                    {
+                        ulong slot = unchecked((ulong)Integer(allValues[j]) - (ulong)min);
+                        if (slot < dlen)
+                        {
+                            if (occ[(int)slot] && (!nullable || array.IsValid(j)))
+                            {
+                                int matchId = Unsafe.As<TMatch, int>(ref table[(int)slot]);
+                                if (probeRows.Count == probeRows.Capacity) GrowJoinMatchIds(probeRows, buildMatchIds, maxOutput, matchMemory);
+                                if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != j) contiguous = false;
+                                probeRows.Add(j);
+                                buildMatchIds.Add(matchId);
+                                if (probeRows.Count == maxOutput)
+                                {
+                                    QueryResources.Current.RecordBatchJoinProbe(j + 1 - pos);
+                                    return j + 1;
+                                }
+                            }
+                        }
+                        else outside++;
+                    }
+                    rejectRanges = outside >= count * 7 / 8 && vectorEnabled && count >= 32;
+                    QueryResources.Current.RecordBatchJoinProbe(count);
+                    pos = endPos;
+                }
+                return total;
+            }
+
+            return start;
+        }
+
         private int end;
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -311,7 +1023,7 @@ internal static partial class RelationalOps
         {
             int width = Vector<TKey>.Count;
             var lower = new Vector<TKey>(Key(minimum));
-            int length = dense?.Length ?? sparse!.Length;
+            int length = dense is not null ? denseLength : sparseLength;
             var upper = new Vector<TKey>(Key(minimum + (length - 1L)));
             int i = 0;
             ref TKey start = ref MemoryMarshal.GetReference(values);
@@ -338,12 +1050,13 @@ internal static partial class RelationalOps
         {
             var table = dense!;
             var slots = occupied!;
+            ulong len = (ulong)denseLength;
             bool nullable = array.NullCount != 0;
             int outside = 0;
             for (int i = 0; i < values.Length; i++)
             {
                 ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)minimum);
-                if (slot < (ulong)table.Length)
+                if (slot < len)
                 {
                     found[i] = slots[(int)slot] && (!nullable || array.IsValid(first + i));
                     matches[i] = found[i] ? table[(int)slot] : default!;
@@ -363,13 +1076,14 @@ internal static partial class RelationalOps
         {
             var slots = sparse!;
             var rows = sparseRows!;
+            ulong len = (ulong)sparseLength;
             bool nullable = array.NullCount != 0;
             int outside = 0;
             hits = 0;
             for (int i = 0; i < values.Length; i++)
             {
                 ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)minimum);
-                if (slot >= (ulong)slots.Length) { outside++; continue; }
+                if (slot >= len) { outside++; continue; }
                 ushort ordinal = slots[(int)slot];
                 if (ordinal == 0 || nullable && !array.IsValid(first + i)) continue;
                 rows[i] = ordinal;
@@ -437,15 +1151,27 @@ internal static partial class RelationalOps
             return found[slot];
         }
 
+        private void ReturnPooledArrays()
+        {
+            if (densePooled)
+            {
+                if (dense is not null) ArrayPool<TMatch>.Shared.Return(dense, clearArray: false);
+                if (occupied is not null) ArrayPool<bool>.Shared.Return(occupied, clearArray: false);
+            }
+            dense = null;
+            occupied = null;
+            if (sparsePooled && sparse is not null)
+                ArrayPool<ushort>.Shared.Return(sparse, clearArray: false);
+            sparse = null;
+            sparseMatches = null;
+            sparseRows = null;
+        }
+
         public override void Dispose()
         {
             matches = [];
             found = [];
-            dense = null;
-            occupied = null;
-            sparse = null;
-            sparseMatches = null;
-            sparseRows = null;
+            ReturnPooledArrays();
             memory.Dispose();
         }
     }
