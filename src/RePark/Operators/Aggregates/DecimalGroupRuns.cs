@@ -62,7 +62,8 @@ internal static partial class RelationalOps
         internal IEnumerable<RecordBatch> Read()
         {
             var resources = QueryResources.Current;
-            using var memory = resources.MemoryAccount("Decimal pair sum");
+            var operation = WithCount ? "Decimal sum and count" : "Decimal pair sum";
+            using var memory = resources.MemoryAccount(operation);
             using var files = new SpillWorkspace(options.SpillDirectory!, wide, resources);
             var levels = new List<List<SortRun>>();
             // Keep at most eight reader frames, one output frame and the
@@ -84,7 +85,7 @@ internal static partial class RelationalOps
                         if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
                         if (count == buffer.Length && !Grow())
                         {
-                            if (count == 0) throw new StateLimitException("Decimal pair sum exceeded maxMemoryBytes.");
+                            if (count == 0) throw new StateLimitException($"{operation} exceeded maxMemoryBytes.");
                             AddRun(WriteRun());
                         }
                         var key = new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
@@ -140,6 +141,11 @@ internal static partial class RelationalOps
             void Compact()
             {
                 token.ThrowIfCancellationRequested();
+                if (WithCount && count >= 1024 && TryCompactRange(buffer.AsSpan(0, count), memory, out int distinct))
+                {
+                    count = distinct;
+                    return;
+                }
                 try { buffer.AsSpan(0, count).Sort(new RowOrder(token)); }
                 catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
                 {
@@ -194,29 +200,44 @@ internal static partial class RelationalOps
             var readers = new List<SortCursor>(runs.Count);
             try
             {
-                var queue = new PriorityQueue<SortCursor, DecimalPairKey>(runs.Count, KeyOrder.Instance);
+                // The fan-in is capped at eight. Each run has one row per key,
+                // so consume every matching head in a single pass and select
+                // the next key at the same time. No heap update per partial.
+                var heads = new DecimalPairKey[runs.Count];
+                int first = -1;
                 foreach (var run in runs)
                 {
+                    int index = readers.Count;
                     var reader = new SortCursor(run, memory);
                     readers.Add(reader);
                     reader.Load(token);
-                    if (reader.Batch is not null) queue.Enqueue(reader, ReadKey(reader));
+                    if (reader.Batch is null) continue;
+                    heads[index] = ReadKey(reader);
+                    if (first < 0 || KeyOrder.Instance.Compare(heads[index], heads[first]) < 0)
+                        first = index;
                 }
                 var groups = new GroupSum[pageRows];
                 int used = 0;
-                while (queue.TryPeek(out var cursor, out var key))
+                while (first >= 0)
                 {
                     if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
+                    var key = heads[first];
                     var group = new GroupSum(key);
-                    // Each source run has just one entry per key, including
-                    // after consolidation. Consume every tie before emitting.
-                    do
+                    first = -1;
+                    for (int i = 0; i < readers.Count; i++)
                     {
-                        AddPartial(ref group, cursor.Batch!, cursor.Index);
-                        if (++cursor.Index == cursor.Batch!.Length) cursor.Load(token);
-                        if (cursor.Batch is null) queue.Dequeue();
-                        else queue.DequeueEnqueue(cursor, ReadKey(cursor));
-                    } while (queue.TryPeek(out cursor, out var next) && next == key);
+                        var cursor = readers[i];
+                        if (cursor.Batch is null) continue;
+                        if (heads[i] == key)
+                        {
+                            AddPartial(ref group, cursor.Batch, cursor.Index);
+                            if (++cursor.Index == cursor.Batch.Length) cursor.Load(token);
+                            if (cursor.Batch is null) continue;
+                            heads[i] = ReadKey(cursor);
+                        }
+                        if (first < 0 || KeyOrder.Instance.Compare(heads[i], heads[first]) < 0)
+                            first = i;
+                    }
                     groups[used++] = group;
                     if (used < groups.Length) continue;
                     foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;

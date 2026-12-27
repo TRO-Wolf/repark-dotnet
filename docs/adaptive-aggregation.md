@@ -112,6 +112,8 @@ The [run writer](../src/RePark/Operators/Aggregates/DecimalGroupPages.cs) stores
 
 This path requires at least 64 ordered state rows, 1 MiB of available tracked memory and enabled batch decimal expressions, partial aggregation and multi-aggregate fusion. Other shapes including `COUNT(*)` and counts of a different column retain their existing paths. Use `spillRuns`, `spillBytesWritten` and the resident/overflow counters for diagnostics. The pair counters below apply only to two-key aggregation.
 
+For runs of at least 1,024 rows the [range sorter](../src/RePark/Operators/Aggregates/DecimalGroupRangeSort.cs) checks the distance between the lowest and highest non-null integer keys. If it is below 524,288 and below four times the row count, a temporary position array can map keys to exact subtotals in the existing row buffer. Slot zero represents a null key. After combining duplicates, the sorter moves each total into key order. It charges the pooled array against tracked memory and releases it before writing the run. A sparse range, an all-null key column or a refused reservation uses the comparison sort.
+
 ## Spilling a decimal sum by two integer keys
 
 With spill enabled, the [ordered reducer](../src/RePark/Operators/Aggregates/StatefulOrderedAggregate.cs) can use a typed sort when a query groups by two distinct Int32 or Int64 columns and computes a single Decimal128 SUM. It needs at least 64 state rows in the ordered portion and 1 MiB of available tracked memory at entry. Both keys may be null. Other shapes, tighter limits and `Session(batch_decimal_expressions=False)` use the existing aggregation paths. That switch also disables other decimal optimizations.
@@ -130,7 +132,7 @@ Each [private Arrow IPC run](../src/RePark/Operators/Aggregates/DecimalGroupPage
 
 Each input reader reserves its largest page until the merge finishes. Initial spills and intermediate consolidation runs use pages of at most 2,048 rows. The batch size, ordered state limit and available memory can lower that cap. Final output can still contain up to 8,192 rows per batch. Smaller private pages reduce the simultaneous reader reservations and add IPC headers, so jobs near a disk quota should allow for the extra bytes.
 
-At most eight runs participate in one merge. Each run contains one entry per key, so the reducer consumes all equal keys before emitting a group. A subtotal can exceed 38 digits and later cancel. The final decimal output alone undergoes precision and scale checks. A final overflow raises an error. Use `ORDER BY` for a defined query result order.
+At most eight runs participate in one merge for either decimal shape. Each sorted run contains at most one entry per key. The reducer scans the current entries once per output group, consumes every match and chooses the next key during that same pass. It skips exhausted readers and loads a new page as each reader advances. A subtotal can exceed 38 digits and later cancel. The final decimal output alone undergoes precision and scale checks. A final overflow raises an error. Use `ORDER BY` for a defined query result order.
 
 - `orderedPairDecimalRows` counts rows passed to the typed ordered reducer, including runs that fit in memory.
 - `pairDecimalCombinedRows` counts duplicates removed within the initial buffers. It excludes merges between runs.

@@ -55,6 +55,55 @@ public sealed partial class PairDecimalGroupTests
     }
 
     [Theory]
+    [InlineData(false, -1024L)]
+    [InlineData(true, long.MinValue)]
+    [InlineData(true, long.MaxValue - 2048)]
+    public void DenseRunsOrderNullableKeysAndCarryTotalsAcrossPageBoundaries(bool wide, long start)
+    {
+        // Each run has gaps, duplicate keys and a different order. Eight
+        // full runs combine before the shorter, partly disjoint final run.
+        var rows = new (long? A, long? B, Int128? Value)[8 * 1024 + 719];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int run = i / 1024;
+            int key = (i * 397 + run * 53) % 859;
+            rows[i] = i % 67 == 0 ? (null, null, null)
+                : (start + key * 2 + run % 2, null, key % 17 == 0 ? null : i % 513 - 256);
+        }
+        Write(wide, false, rows);
+
+        var options = SpillOptions with { BatchSize = 73, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var reference = SumCount(options with { BatchDecimalExpressions = false }, _ => { });
+        var result = SumCount(options, x => metrics = x);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, result.Schema));
+        Assert.Equal(Read(reference), Read(result));
+        Assert.Equal(10, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
+    [Fact]
+    public void DenseThenSparseAndAllNullRunsKeepFullSignedKeyRange()
+    {
+        var rows = new (long? A, long? B, Int128? Value)[3 * 1024];
+        for (int i = 0; i < 1024; i++)
+        {
+            rows[i] = (i % 5, null, i);
+            rows[1024 + i] = (i % 2 == 0 ? long.MinValue : long.MaxValue, null, -i);
+            rows[2048 + i] = (null, null, i % 2 == 0 ? null : 1);
+        }
+        Write(true, false, rows);
+
+        var options = SpillOptions with { BatchSize = 41, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var reference = SumCount(options with { BatchDecimalExpressions = false }, _ => { }, countFirst: true);
+        var candidate = SumCount(options, x => metrics = x, countFirst: true);
+        Assert.Equal(Read(reference), Read(candidate));
+        Assert.Equal(3, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
+    [Theory]
     [InlineData("COUNT(*)")]
     [InlineData("COUNT(b)")]
     public void OtherCountsKeepTheirOwnValidity(string count)
