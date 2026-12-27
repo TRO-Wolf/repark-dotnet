@@ -86,7 +86,7 @@ internal static partial class RelationalOps
                         if (count == buffer.Length && !Grow())
                         {
                             if (count == 0) throw new StateLimitException($"{operation} exceeded maxMemoryBytes.");
-                            AddRun(WriteRun());
+                            if (Compact(allowRefill: true)) AddRun(WriteRun());
                         }
                         var key = new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
                         ref var item = ref buffer[count++];
@@ -101,10 +101,10 @@ internal static partial class RelationalOps
                 }
             }
 
+            if (count == 0) yield break;
+            Compact(allowRefill: false);
             if (levels.Count == 0)
             {
-                if (count == 0) yield break;
-                Compact();
                 foreach (var page in Pages(buffer, count, pageRows, output, memory)) yield return page.Batch;
                 yield break;
             }
@@ -138,13 +138,17 @@ internal static partial class RelationalOps
                 return true;
             }
 
-            void Compact()
+            // True means the prefix is sorted and ready for output. Only skip
+            // ordering when enough slots are free to amortize another pass.
+            bool Compact(bool allowRefill)
             {
                 token.ThrowIfCancellationRequested();
-                if (WithCount && count >= 1024 && TryCompactRange(buffer.AsSpan(0, count), memory, out int distinct))
+                int refillLimit = allowRefill ? count * 4 / 5 : 0;
+                if (WithCount && count >= 1024 &&
+                    TryCompactRange(buffer.AsSpan(0, count), memory, refillLimit, out int distinct))
                 {
                     count = distinct;
-                    return;
+                    return count > refillLimit;
                 }
                 try { buffer.AsSpan(0, count).Sort(new RowOrder(token)); }
                 catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
@@ -160,11 +164,11 @@ internal static partial class RelationalOps
                 }
                 if (!WithCount) resources.RecordPairDecimalCombined(count - used);
                 count = used;
+                return true;
             }
 
             DecimalRun WriteRun()
             {
-                Compact();
                 var bounds = MeasureBounds(buffer, count);
                 var schema = SpillSchema(bounds);
                 var run = files.Write(Pages(buffer, count, spillRows, schema, memory), token, schema);

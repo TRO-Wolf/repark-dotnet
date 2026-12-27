@@ -9,7 +9,8 @@ internal static partial class RelationalOps
     {
         // A dense integer range needs only a position per possible key.
         // The actual sums stay in the existing row buffer throughout.
-        private bool TryCompactRange(Span<GroupSum> rows, ResourceAccount memory, out int distinct)
+        private bool TryCompactRange(Span<GroupSum> rows, ResourceAccount memory, int refillLimit,
+            out int distinct)
         {
             distinct = 0;
             long min = long.MaxValue, max = long.MinValue;
@@ -43,6 +44,10 @@ internal static partial class RelationalOps
                         rows[slot] = rows[i];
                     }
                 }
+
+                // A refill will combine this prefix with fresh rows. Delay
+                // ordering until the actual spill or the end of the input.
+                if (distinct <= refillLimit) return true;
 
                 // The prefix now holds one total per key. Each swap fixes a
                 // final position and moves only one still-unplaced group.

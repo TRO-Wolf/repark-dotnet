@@ -82,6 +82,43 @@ public sealed partial class PairDecimalGroupTests
         AssertCleanSpill(metrics);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RefilledDenseBufferFinishesInOrderAndOnlySpillsWhenNeeded(bool extraKeys)
+    {
+        // Multiple full buffers collapse to the same keys. Both subtotal
+        // cancellation and null counts span refills and input batches.
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int pass = 0; pass < 8; pass++)
+            for (int i = 0; i < 512; i++)
+            {
+                int key = (i * 357 + pass) % 512;
+                rows.Add(key switch
+                {
+                    0 => (null, null, null),
+                    1 => (-1, null, pass < 4 ? Wide : -Wide),
+                    _ => (key, null, pass % 2 == 0 ? null : pass)
+                });
+            }
+        if (extraKeys)
+            for (int i = 0; i < 513; i++) rows.Add((512 + i, null, i));
+        Write(true, false, rows.ToArray());
+        var options = SpillOptions with { BatchSize = 73, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var reference = SumCount(options with { BatchDecimalExpressions = false }, _ => { });
+        var result = SumCount(options, m => metrics = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, result.Schema));
+        var actual = Read(result);
+        Assert.Equal(Read(reference), actual);
+        Assert.Equal("||0", actual[0]);
+        Assert.Equal("-1|0|8", actual[1]);
+        Assert.Equal("2|16|4", actual[2]);
+        Assert.Equal(extraKeys ? 2 : 0, metrics!.SpillRuns);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        AssertCleanSpill(metrics);
+    }
+
     [Fact]
     public void DenseThenSparseAndAllNullRunsKeepFullSignedKeyRange()
     {
