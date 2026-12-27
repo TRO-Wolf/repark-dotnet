@@ -10,6 +10,12 @@ The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-
 
 ## Current priorities
 
+Start local performance work with the [RAM-backed comparison and recovery plan](../tools/benchmarks/ram-backed-analytical-checks.md). On generated data at SF 0.1, the combined candidate cut the no-spill warm sum by 22.4% across 22 queries. First actions rose 6.0% and bounded timings changed direction. In a separate million-row check, writing integer groups directly to Arrow reduced worker allocation by 37.4% on 250,000 groups. Keep the current defaults and prioritize the following checks.
+
+1. Repeat first actions and bounded Q19 on quiet cores. Q19 slowed in both orders of the longer run. Q4 and Q20 changed direction. Record CPU, GC pauses, retained state, spill bytes and allocator settings with each result. Keep Q1, Q17 and the skewed grouping control in both run orders.
+2. Profile the remaining cost of integer grouping. Separate key lookup, group growth and building output before trying another change. Compare skewed and high-cardinality inputs against DuckDB and Polars and keep the typed-output checks.
+3. Continue Iceberg replay and streaming checkpoint tests on temporary catalogs. Schedule separate storage and physical recovery drills only for qualification. A RAM-backed process interruption cannot establish power-loss durability.
+
 The [analytical cycle checkpoint](analytical-work-plan.md#cycle-checkpoint) separates the PR comparison from the bitmap change. In the [controlled study](../tools/benchmarks/paired-pr-controls.md) the PR-wide sum of warm medians fell 13.1% at SF 0.25 and the bitmap-only comparison moved by +0.5%. None of the four suspected regressions persisted beyond the unchanged-wheel controls in the longer sessions. Keep Q21 bitmap selection, tiering and worker defaults unchanged.
 
 The [Q10 change](../tools/benchmarks/composite-admission-and-decoder.md) reduces worker allocation by 22.16 MiB at SF 0.25 and 30.02 MiB at SF 1. Peak process-tree RSS rose by 11.54 and 44.51 MiB, respectively, in the focused runs. Keep the improvement for reduced sorting and allocation. In the [SF 1 repeat](../tools/benchmarks/pinned-decode-and-counts.md#q10-memory-repeat-at-sf-1), the increase with four readers shrank to 5.7 MiB and the peak with one reader fell 16.2 MiB. Verify RSS and throughput under concurrent load before recommending a deployment setting. These shared-host measurements do not establish a release speedup.

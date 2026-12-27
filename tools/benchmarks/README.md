@@ -1,5 +1,7 @@
 # Local benchmark
 
+Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
+
 The [Wave 5 and Wave 5b in-memory and TA-Lib study](wave5-in-memory-and-ta.md) measures zero-GC `int`-handle hash joins, pooled direct ordered integer and pair probes, L2 bitset pre-filtering with clustered-key caching, unmanaged join match IDs, direct-buffer late Parquet materialization, branchless batch calendar projection, unboxed composite and integer `COUNT(DISTINCT)` grouping, and zero-copy/SIMD `RePark.Ta` windows across paired RAM-backed (`--no-spill`, `A1 → B1 → B2 → A2`) SF 0.1 and SF 0.25 runs on package `0.100.0`.
 
 The [spill partitioning, flat replay and composite admission study](spill-partitioning-and-replay.md) measures reusable fixed-width join partition staging buffers, buffered spill I/O, zero-clear lazy-validity and flat left-join replay, direct batch membership probing, expanded wide-composite admission and `IntegerPairSort` fallback for disordered `COUNT` partials across paired SF 1 (`A1/B1/B2/A2`) and full 22-query SF 0.25 matrices.
