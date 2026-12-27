@@ -128,15 +128,24 @@ internal static partial class RelationalOps
             var tail = WriteRun();
             memory.Release(32L + buffer.Length * RowBytes);
             buffer = [];
-            foreach (var level in levels)
+            // Merge all remaining runs directly once they fit within FanIn
+            // instead of rewriting a partial lower-level tail first.
+            int remaining = 1;
+            foreach (var level in levels) remaining += level.Count;
+            for (int depth = 0; depth < levels.Count; depth++)
             {
-                if (level.Count == 0) continue;
-                level.Add(tail);
-                if (level == levels[^1])
+                if (remaining <= FanIn)
                 {
-                    foreach (var page in Merge(level, pageRows, output, memory)) yield return page.Batch;
+                    var finalRuns = new List<DecimalRun>(remaining);
+                    for (int i = depth; i < levels.Count; i++) finalRuns.AddRange(levels[i]);
+                    finalRuns.Add(tail);
+                    foreach (var page in Merge(finalRuns, pageRows, output, memory)) yield return page.Batch;
                     yield break;
                 }
+                var level = levels[depth];
+                if (level.Count == 0) continue;
+                level.Add(tail);
+                remaining -= level.Count - 1;
                 tail = Consolidate(level);
             }
 

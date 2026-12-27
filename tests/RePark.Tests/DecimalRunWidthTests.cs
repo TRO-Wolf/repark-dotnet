@@ -140,4 +140,48 @@ public sealed partial class PairDecimalGroupTests
         Assert.Equal(10, metrics!.SpillRuns);
         AssertCleanSpill(metrics);
     }
+
+    [Theory]
+    [InlineData(true, 10, 11)]   // 1 carry + 1 level0 + tail = 3 <= 8 -> skips tail consolidation
+    [InlineData(false, 10, 11)]
+    [InlineData(true, 15, 16)]   // 1 carry + 6 level0 + tail = 8 == FanIn -> merges all 8 directly
+    [InlineData(true, 16, 18)]   // 1 carry + 7 level0 + tail = 9 > FanIn -> consolidates 8, then merges 2
+    [InlineData(false, 16, 18)]
+    public void DirectFinalMergeAvoidsRedundantTailConsolidationWithinFanIn(
+        bool withCount, int initialRuns, int expectedSpillRuns)
+    {
+        const int size = 64;
+        var rows = new (long? A, long? B, Int128? Value)[size * initialRuns];
+        for (int run = 0; run < initialRuns; run++)
+        {
+            for (int k = 0; k < size; k++)
+            {
+                rows[run * size + k] = k switch
+                {
+                    0 => (null, null, run % 2 == 0 ? null : 1),
+                    1 => (int.MinValue, int.MaxValue, run == 0 ? Wide : run == initialRuns - 1 ? -Wide : 3),
+                    2 when run == initialRuns - 1 => withCount
+                        ? ((long)int.MaxValue + 5, null, -9)
+                        : (2, (long)int.MinValue - 5, -9),
+                    _ => (k, -k, run % 3 == 0 ? null : (k - 32))
+                };
+            }
+        }
+        Write(true, true, rows);
+        QueryMetrics? metrics = null;
+        var ordinary = SpillOptions with { BatchDecimalExpressions = false };
+        var reference = withCount ? SumCount(ordinary, _ => { }, countFirst: true) : Bind(ordinary, _ => { });
+        var candidate = withCount ? SumCount(SpillOptions, m => metrics = m, countFirst: true)
+            : Bind(SpillOptions, m => metrics = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        Assert.Equal(Read(reference), Read(candidate));
+        Assert.Equal(expectedSpillRuns, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+
+        var tight = SpillOptions with { MaxSpillBytes = metrics.PeakSpillBytes - 1 };
+        Assert.Throws<StateLimitException>(() => Read(withCount
+            ? SumCount(tight, m => metrics = m, countFirst: true)
+            : Bind(tight, m => metrics = m)));
+        AssertCleanSpill(metrics);
+    }
 }
