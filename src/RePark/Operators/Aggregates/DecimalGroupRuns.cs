@@ -96,13 +96,8 @@ internal static partial class RelationalOps
                             slot = refill.Locate(buffer, key, count);
                             if (slot < 0)
                             {
-                                // A changing range or a short refill must not
-                                // force a spill before the original buffer fills.
-                                if (refill.Ready(count))
-                                {
-                                    refill.Order(buffer, count, token);
-                                    AddRun(WriteRun());
-                                }
+                                // Give the tail back to raw rows. Filling the
+                                // index alone must never trigger a spill.
                                 refill = default;
                                 slot = count;
                             }

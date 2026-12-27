@@ -150,13 +150,18 @@ public sealed partial class PairDecimalGroupTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(8192)]
-    public void DenseRefillHandsBackItsTailForNewKeysAndMergesFullRuns(int extra)
+    [InlineData(0, 0)]
+    [InlineData(0, 1)]
+    [InlineData(0, 8192)]
+    [InlineData(256, 0)]
+    [InlineData(1024, 0)]
+    public void DenseRefillHandsBackItsTailForNewKeysAndMergesFullRuns(int duplicates, int extra)
     {
         var rows = new List<(long? A, long? B, Int128? Value)>();
         for (int i = 0; i < 1024; i++) rows.Add((2 * (i % 768), null, i));
+        // Every 256 repeats the original buffer could compact to 768
+        // groups again, leaving room for another 256 distinct keys.
+        for (int i = 0; i < duplicates; i++) rows.Add((2 * (i % 768), null, i));
         // The map reaches its capacity before all 256 free slots have
         // been used. Give them back without prematurely writing a run.
         for (int i = 0; i < 256; i++) rows.Add((2 * i + 1, null, -i));
@@ -170,6 +175,7 @@ public sealed partial class PairDecimalGroupTests
         var options = SpillOptions with { MaxStateRows = 1024, BatchSize = 47 };
         QueryMetrics? metrics = null;
         var ordinary = SumCount(options with { BatchDecimalExpressions = false }, _ => { }, countFirst: true);
+        if (extra == 0) options = options with { MaxSpillBytes = 1 };
         var optimized = SumCount(options, m => metrics = m, countFirst: true);
         Assert.Equal(Read(ordinary), Read(optimized));
         Assert.Equal(extra > 0, metrics!.SpillRuns > 0);
@@ -195,7 +201,7 @@ public sealed partial class PairDecimalGroupTests
     }
 
     [Fact]
-    public void RefilledRangeFlushesAtCapacityAcrossCarriesAndHonorsSpillLimit()
+    public void RefilledRangeReleasesItsIndexAcrossCarriesAndHonorsSpillLimit()
     {
         var rows = new List<(long? A, long? B, Int128? Value)>();
         for (int pass = 0; pass < 12; pass++)

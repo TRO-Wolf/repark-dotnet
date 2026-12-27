@@ -13,12 +13,11 @@ internal static partial class RelationalOps
         private struct RefillIndex
         {
             private long minimum;
-            private int capacity, length, remaining;
+            private int capacity, length;
 
             internal readonly bool Active => length != 0;
-            internal readonly bool Ready(int count) => count == capacity && remaining == 0;
 
-            internal void Initialize(Span<GroupSum> rows, int distinct, int refillLimit,
+            internal void Initialize(Span<GroupSum> rows, int refillLimit,
                 long min, ReadOnlySpan<int> positions)
             {
                 // Allow a few unseen keys at either edge of the sampled range.
@@ -31,7 +30,6 @@ internal static partial class RelationalOps
                 minimum = Math.Max(long.MinValue + padding, min) - padding;
                 capacity = limit;
                 length = size;
-                remaining = rows.Length - distinct;
                 var map = Positions(rows);
                 map.Fill(-1);
                 map[0] = positions[0];
@@ -40,7 +38,7 @@ internal static partial class RelationalOps
 
             // Return an existing group, the next free slot, or -1 to fall
             // back to appending. Never write into the position map itself.
-            internal int Locate(Span<GroupSum> rows, DecimalPairKey key, int count)
+            internal readonly int Locate(Span<GroupSum> rows, DecimalPairKey key, int count)
             {
                 int bucket = 0;
                 if (key.First is long value)
@@ -57,7 +55,6 @@ internal static partial class RelationalOps
                     if (count == capacity) return -1;
                     slot = count;
                 }
-                if (remaining > 0) remaining--;
                 return slot;
             }
 
@@ -106,7 +103,7 @@ internal static partial class RelationalOps
                     }
                 }
 
-                if (distinct <= refillLimit) refill.Initialize(rows, distinct, refillLimit, min, positions);
+                if (distinct <= refillLimit) refill.Initialize(rows, refillLimit, min, positions);
                 else OrderRange(rows[..distinct], positions, min, token);
                 return true;
             }
