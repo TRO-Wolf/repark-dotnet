@@ -200,60 +200,100 @@ internal static partial class RelationalOps
             var readers = new List<SortCursor>(runs.Count);
             try
             {
-                // The fan-in is capped at eight. Each run has one row per key,
-                // so consume every matching head in a single pass and select
-                // the next key at the same time. No heap update per partial.
-                var heads = new DecimalPairKey[runs.Count];
-                int first = -1;
                 foreach (var run in runs)
                 {
-                    int index = readers.Count;
                     var reader = new SortCursor(run, memory);
                     readers.Add(reader);
                     reader.Load(token);
-                    if (reader.Batch is null) continue;
-                    heads[index] = ReadKey(reader);
-                    if (first < 0 || KeyOrder.Instance.Compare(heads[index], heads[first]) < 0)
-                        first = index;
                 }
-                var groups = new GroupSum[pageRows];
-                int used = 0;
-                while (first >= 0)
-                {
-                    if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
-                    var key = heads[first];
-                    var group = new GroupSum(key);
-                    first = -1;
-                    for (int i = 0; i < readers.Count; i++)
-                    {
-                        var cursor = readers[i];
-                        if (cursor.Batch is null) continue;
-                        if (heads[i] == key)
-                        {
-                            AddPartial(ref group, cursor.Batch, cursor.Index);
-                            if (++cursor.Index == cursor.Batch.Length) cursor.Load(token);
-                            if (cursor.Batch is null) continue;
-                            heads[i] = ReadKey(cursor);
-                        }
-                        if (first < 0 || KeyOrder.Instance.Compare(heads[i], heads[first]) < 0)
-                            first = i;
-                    }
-                    groups[used++] = group;
-                    if (used < groups.Length) continue;
-                    foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
-                    used = 0;
-                }
-                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                var outputPages = WithCount
+                    ? MergeCounts(readers, pageRows, schema, memory)
+                    : MergePairs(readers, pageRows, schema, memory);
+                foreach (var page in outputPages) yield return page;
             }
             finally
             {
                 foreach (var reader in readers) reader.Dispose();
                 memory.Release(scratch);
             }
+        }
 
-            DecimalPairKey ReadKey(SortCursor cursor) => new(
+        // Single-key sums often have one partial in nearly every run.
+        // Consume all matching heads and select the next key in one pass.
+        private IEnumerable<SortPage> MergeCounts(List<SortCursor> readers, int pageRows, Schema schema,
+            ResourceAccount memory)
+        {
+            var heads = new DecimalPairKey[readers.Count];
+            int first = -1;
+            for (int i = 0; i < readers.Count; i++)
+            {
+                if (readers[i].Batch is null) continue;
+                heads[i] = ReadKey(readers[i]);
+                if (first < 0 || KeyOrder.Instance.Compare(heads[i], heads[first]) < 0) first = i;
+            }
+            var groups = new GroupSum[pageRows];
+            int used = 0;
+            while (first >= 0)
+            {
+                if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
+                var key = heads[first];
+                var group = new GroupSum(key);
+                first = -1;
+                for (int i = 0; i < readers.Count; i++)
+                {
+                    var cursor = readers[i];
+                    if (cursor.Batch is null) continue;
+                    if (heads[i] == key)
+                    {
+                        AddPartial(ref group, cursor.Batch, cursor.Index);
+                        if (++cursor.Index == cursor.Batch.Length) cursor.Load(token);
+                        if (cursor.Batch is null) continue;
+                        heads[i] = ReadKey(cursor);
+                    }
+                    if (first < 0 || KeyOrder.Instance.Compare(heads[i], heads[first]) < 0) first = i;
+                }
+                groups[used++] = group;
+                if (used < groups.Length) continue;
+                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                used = 0;
+            }
+            foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+
+            static DecimalPairKey ReadKey(SortCursor cursor) =>
+                new(IntegerKey(cursor.Batch!.Column(0), cursor.Index), 0L);
+        }
+
+        // With two keys, a group may appear in only one run. Advance only
+        // those readers tied for the smallest key.
+        private IEnumerable<SortPage> MergePairs(List<SortCursor> readers, int pageRows, Schema schema,
+            ResourceAccount memory)
+        {
+            var queue = new PriorityQueue<SortCursor, DecimalPairKey>(readers.Count, KeyOrder.Instance);
+            foreach (var reader in readers)
+                if (reader.Batch is not null) queue.Enqueue(reader, ReadKey(reader));
+            var groups = new GroupSum[pageRows];
+            int used = 0;
+            while (queue.TryPeek(out var cursor, out var key))
+            {
+                if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
+                var group = new GroupSum(key);
+                do
+                {
+                    AddPartial(ref group, cursor.Batch!, cursor.Index);
+                    if (++cursor.Index == cursor.Batch!.Length) cursor.Load(token);
+                    if (cursor.Batch is null) queue.Dequeue();
+                    else queue.DequeueEnqueue(cursor, ReadKey(cursor));
+                } while (queue.TryPeek(out cursor, out var next) && next == key);
+                groups[used++] = group;
+                if (used < groups.Length) continue;
+                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                used = 0;
+            }
+            foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+
+            static DecimalPairKey ReadKey(SortCursor cursor) => new(
                 IntegerKey(cursor.Batch!.Column(0), cursor.Index),
-                WithCount ? 0L : IntegerKey(cursor.Batch.Column(1), cursor.Index));
+                IntegerKey(cursor.Batch.Column(1), cursor.Index));
         }
     }
 }

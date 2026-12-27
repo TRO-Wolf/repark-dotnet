@@ -64,10 +64,12 @@ internal static partial class RelationalOps
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
-            // Sequential replay can refill the link and payload arrays even
-            // when a smaller parallel build benefits from a fresh dictionary.
+            // Avoid repeatedly allocating large link arrays while preserving
+            // the fresh dictionaries used by smaller parallel builds.
+            long smallest = build.RowCounts.Min();
             bool reusePayloadIndex = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
-                build.RowCounts.Min() > StandardPayloadIndexLimit;
+                smallest > StandardPayloadIndexLimit;
+            bool reusePayloadArrays = reusePayloadIndex || smallest >= 85_000 / sizeof(int);
             using var replay = QueryResources.Current.MemoryAccount("Join partition replay");
             JoinReplayBuffers? buffers = null;
             bool canCount = !compact && mode == JoinMode.Inner && rightColumns.Length == 0 &&
@@ -79,6 +81,7 @@ internal static partial class RelationalOps
                 if (probe.Runs[part] is { } leftRun)
                 {
                     var rightRun = build.Runs[part];
+                    using var shared = QueryResources.Current.MemoryAccount("Join partition");
                     // Re-evaluate the original replay limits for each partition.
                     // Credit only the previous index, which can be dropped in full.
                     long headroom = replay.AvailableBytes + replay.HeldBytes;
@@ -116,9 +119,13 @@ internal static partial class RelationalOps
                         else if (indexed)
                         {
                             int count = (int)rows;
-                            replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
-                            buffers ??= JoinReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows,
-                                reusePayloadIndex);
+                            if (reusePayloadArrays)
+                            {
+                                replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                                buffers ??= JoinReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows,
+                                    reusePayloadIndex);
+                            }
+                            else shared.Reserve(IndexedPayloadBytes(rows));
                             foreach (var batch in ProbeIndexedPayload(leftRun, rightRun!, leftKeys, rightKeys,
                                 rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;

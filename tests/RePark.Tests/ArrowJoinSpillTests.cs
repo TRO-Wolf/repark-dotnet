@@ -543,13 +543,13 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(4)]
-    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns(int lanes)
+    [InlineData(1, 900)]
+    [InlineData(4, 900)]
+    [InlineData(4, 21_252)]
+    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns(int lanes, int rowsPerPart)
     {
-        // Exercise multiple flushes per partition in FixedPartitionBuffers and reused
-        // JoinReplayBuffers across non-null, mixed-null, all-null and non-null patterns.
-        const int rowsPerPart = 900;
+        // Cover full reuse, fresh storage and array-only reuse across
+        // non-null, mixed-null, all-null and non-null payloads.
         var buildKeys = new Int32Array.Builder();
         var buildVals = new Int64Array.Builder();
         for (int pass = 0; pass < 3; pass++)
@@ -581,7 +581,7 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
 
         var options = ReplayOptions with
         {
-            BatchSize = 256, MaxStateRows = 2048, MaxMemoryBytes = 32 << 20,
+            BatchSize = 256, MaxStateRows = Math.Max(2048, rowsPerPart), MaxMemoryBytes = 64 << 20,
             ExecutionParallelism = lanes, ParquetParallelism = lanes
         };
         QueryMetrics? scalar = null, arrow = null;
