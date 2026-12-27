@@ -19,6 +19,11 @@ var tables = new Dictionary<string, string>(StringComparer.Ordinal);
 var icebergCatalogs = new Dictionary<string, string>(StringComparer.Ordinal);
 var remoteIcebergCatalogs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
 var writableIcebergCatalogs = new HashSet<string>(StringComparer.Ordinal);
+IPAddress listenAddress = IPAddress.Loopback;
+string? tlsCertPath = null;
+string? tlsKeyPath = null;
+string? tlsPasswordEnv = null;
+string? tokenPolicyPath = null;
 int port = 15002;
 int batchSize = 2048;
 long maxMemoryBytes = 268_435_456;
@@ -31,6 +36,26 @@ for (int i = 0; i < args.Length; i += 2)
     if (i + 1 >= args.Length) throw new ArgumentException("Missing option value.");
     switch (args[i])
     {
+        case "--listen":
+            if (!IPAddress.TryParse(args[i + 1], out listenAddress!))
+                throw new ArgumentException($"Invalid --listen IP address '{args[i + 1]}'.");
+            break;
+        case "--tls-cert":
+            tlsCertPath = Path.GetFullPath(args[i + 1]);
+            break;
+        case "--tls-key":
+            tlsKeyPath = Path.GetFullPath(args[i + 1]);
+            break;
+        case "--tls-password-env":
+            tlsPasswordEnv = args[i + 1];
+            if (string.IsNullOrWhiteSpace(tlsPasswordEnv))
+                throw new ArgumentException("--tls-password-env must name a non-empty environment variable.");
+            break;
+        case "--token-policy":
+            tokenPolicyPath = Path.GetFullPath(args[i + 1]);
+            if (!File.Exists(tokenPolicyPath))
+                throw new ArgumentException($"--token-policy file not found: '{tokenPolicyPath}'.");
+            break;
         case "--port":
             port = int.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
             if (port is < 0 or > 65535)
@@ -106,6 +131,22 @@ foreach (var alias in writableIcebergCatalogs)
 if (icebergCacheBytesSet && icebergCacheDir is null)
     throw new ArgumentException("--iceberg-cache-bytes requires --iceberg-cache.");
 
+using var tlsCert = ConnectAccessPolicy.LoadTlsCertificate(listenAddress, tlsCertPath, tlsKeyPath, tlsPasswordEnv);
+var accessPolicy = tokenPolicyPath is not null
+    ? ConnectAccessPolicy.LoadFromJson(
+        File.ReadAllText(tokenPolicyPath),
+        tokens.Length,
+        tables,
+        icebergCatalogs,
+        remoteIcebergCatalogs,
+        writableIcebergCatalogs)
+    : ConnectAccessPolicy.CreateDefault(
+        tokens.Length,
+        tables,
+        icebergCatalogs,
+        remoteIcebergCatalogs,
+        writableIcebergCatalogs);
+
 using var remoteCache = icebergCacheDir is not null
     ? new IcebergRemoteCache(new IcebergRemoteCacheOptions(
         Enabled: true,
@@ -123,13 +164,17 @@ var engineOptions = new RePark.EngineOptions(
 var builder = WebApplication.CreateSlimBuilder();
 builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(server =>
-    server.Listen(IPAddress.Loopback, port, endpoint => endpoint.Protocols = HttpProtocols.Http2));
+    server.Listen(listenAddress, port, endpoint =>
+    {
+        endpoint.Protocols = HttpProtocols.Http2;
+        if (tlsCert is not null) endpoint.UseHttps(tlsCert);
+    }));
 builder.Services.AddGrpc(options =>
 {
     options.MaxReceiveMessageSize = 4 << 20;
     options.MaxSendMessageSize = 8 << 20;
 });
-builder.Services.AddSingleton(new ConnectService(tables, icebergCatalogs, remoteIcebergCatalogs, writableIcebergCatalogs, engineOptions));
+builder.Services.AddSingleton(new ConnectService(accessPolicy, engineOptions));
 var app = builder.Build();
 app.Use(async (context, next) =>
 {

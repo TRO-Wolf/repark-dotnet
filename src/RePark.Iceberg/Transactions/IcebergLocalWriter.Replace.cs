@@ -43,6 +43,7 @@ public sealed partial class IcebergLocalCatalog
             throw new IcebergConflictException("Iceberg target snapshot does not match expectedSnapshotId.");
 
         var plan = IcebergTableReplacement.Prepare(priorMeta, newSchemaJson, newPartition, formatVersion, tableProperties);
+        Files.ValidateTable(plan.NextBaseMetadata);
         if (stage is null && existingReceipt is not null)
         {
             string emptySha = Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(newSchemaJson)));

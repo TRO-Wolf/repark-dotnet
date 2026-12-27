@@ -32,9 +32,9 @@ internal sealed partial class ConnectPlan(
     internal sealed record SavedView(JsonObject Node, string[] ColumnNames, IReadOnlyDictionary<string, string> Sources);
 
     private sealed record Column(string Name, string Native, string? Qualifier = null,
-        long[]? Plans = null, bool Hidden = false)
+        long[]? Plans = null, bool Hidden = false, bool MatchAnyPlan = false)
     {
-        internal bool Matches(long id) => Plans?.Contains(id) == true;
+        internal bool Matches(long id) => MatchAnyPlan || Plans?.Contains(id) == true;
     }
 
     private sealed record Plan(JsonObject Node, Column[] Columns)
@@ -50,6 +50,32 @@ internal sealed partial class ConnectPlan(
     private readonly Dictionary<string, Column[]> tableColumns = new(StringComparer.Ordinal);
     private int steps;
     private int sequence;
+
+    internal JsonObject LowerPredicateForColumns(Spark.Connect.Expression expression, IReadOnlyList<string> columnNames)
+    {
+        var cols = columnNames.Select(name => new Column(name, name, MatchAnyPlan: true)).ToArray();
+        return Scalar(expression, new Plan(new JsonObject(), cols), 0);
+    }
+
+    internal Relation BindForWrite(SparkRelation input)
+    {
+        var plan = VisibleOnly(Lower(input, 0));
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var column in plan.Columns)
+        {
+            if (string.IsNullOrEmpty(column.Name))
+                throw Invalid("Write input column name cannot be empty.");
+            if (!seen.Add(column.Name))
+                throw Invalid($"Duplicate output column name '{column.Name}' in write input.");
+        }
+        var relation = BindNative(plan.Node);
+        var fields = relation.Schema.FieldsList;
+        if (fields.Count != plan.Columns.Length) throw new InvalidOperationException("Unexpected Connect plan schema.");
+        if (fields.Select(field => field.Name).SequenceEqual(plan.Columns.Select(column => column.Name)))
+            return relation;
+        var items = plan.Columns.Select(column => (new Column(column.Name, column.Name), Reference(column)));
+        return BindNative(Project(plan, items).Node);
+    }
 
     internal Query Bind(SparkRelation root)
     {
