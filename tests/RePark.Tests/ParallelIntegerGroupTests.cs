@@ -187,6 +187,28 @@ public sealed class ParallelIntegerGroupTests
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ConsecutiveGroupsKeepTheirSlotsAcrossPagesGapsAndNulls(bool wideKeys, bool countValues)
+    {
+        const int groups = 4099;
+        long start = wideKeys ? long.MaxValue - groups + 1 : -2051;
+        using var first = Input(wideKeys, false, i => start + i / 2, i => i % 2 == 0 ? null : i,
+            offset: 5, length: groups * 2);
+        long?[] tail = [start + 2048, null, start - 2, start + 2047, start - 1, start, null, start - 2];
+        using var second = Input(wideKeys, false, i => tail[i], i => i == 1 ? null : -i, length: tail.Length);
+        using var third = Input(wideKeys, false, i => start + groups - 1 - i, _ => 1, length: groups);
+        var options = new EngineOptions(BatchSize: 1031);
+        var expected = Run([first, second, third], options with { FuseMultiAggregate = false }, out _,
+            countValues: countValues);
+        Assert.Equal(groups + 3, expected.Length);
+        Assert.Equal(expected, Run([first, second, third], options, out var metrics, countValues: countValues));
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
     private static RecordBatch Input(bool wideKeys, bool narrowValues, Func<int, long?> key, Func<int, long?> value,
         int offset = 0, int length = Rows)
     {

@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -28,8 +27,8 @@ internal static partial class RelationalOps
     // state. Neither representation imposes an input-order or key-range promise.
     private sealed class IntegerReductionStates(ResourceAccount memory, EngineOptions options, int metrics, bool compact)
     {
-        internal readonly List<IntegerReductionGroup> Groups = [];
-        internal readonly List<IntegerReductionValues>? Values = compact ? null : [];
+        internal readonly GroupPages<IntegerReductionGroup> Groups = new();
+        internal readonly GroupPages<IntegerReductionValues>? Values = compact ? null : new();
         private readonly Dictionary<long, int> index = [];
         private int nullIndex = -1;
         private int[]? dense;
@@ -93,20 +92,18 @@ internal static partial class RelationalOps
         }
 
         // Within a fully selected batch, the index can cover entire runs.
-        // Never retain a span across insertion, which can move the backing array.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal int ReduceDense<TKey, TValue>(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values,
             CancellationToken ct) where TKey : struct, IBinaryInteger<TKey> where TValue : struct, IBinaryInteger<TValue>
         {
             if (dense is not { } slots) return 0;
-            var groups = CollectionsMarshal.AsSpan(Groups);
             long origin = denseBase;
             for (int row = 0; row < keys.Length; row++)
             {
                 if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
                 ulong offset = unchecked((ulong)(long.CreateChecked(keys[row]) - origin));
                 if (offset >= (ulong)slots.Length || slots[(int)offset] == 0) return row;
-                ref var group = ref groups[slots[(int)offset] - 1];
+                ref var group = ref Groups[slots[(int)offset] - 1];
                 group.Rows = checked(group.Rows + 1);
                 group.HasSum = true;
                 group.Sum = checked(group.Sum + long.CreateChecked(values[row]));
@@ -120,13 +117,13 @@ internal static partial class RelationalOps
             long bytes = GroupStateBytes(metrics) + (key.HasValue ? 24 : 0);
             if (dense is not null && memory.AvailableBytes < bytes) ReleaseDense();
             memory.Reserve(bytes);
-            Groups.Add(new()
+            int slot = Groups.Append(new()
             {
                 Key = key.GetValueOrDefault(),
                 IsNull = !key.HasValue
             });
-            Values?.Add(new(new long[metrics], new long[metrics]));
-            return Groups.Count - 1;
+            Values?.Append(new(new long[metrics], new long[metrics]));
+            return slot;
         }
     }
 
@@ -214,15 +211,15 @@ internal static partial class RelationalOps
     private static IArrowArray IntegerGroupColumn(IntegerReductionStates states, Schema schema, Metric[] metrics,
         int column, int start, int size, CancellationToken ct)
     {
-        var groups = CollectionsMarshal.AsSpan(states.Groups).Slice(start, size);
         if (column == 0 && schema[0].DataType is Int32Type)
         {
             var keys = new Int32Array.Builder().Reserve(size);
             for (int row = 0; row < size; row++)
             {
                 if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                if (groups[row].IsNull) keys.AppendNull();
-                else keys.Append(checked((int)groups[row].Key));
+                ref readonly var group = ref states.Groups[start + row];
+                if (group.IsNull) keys.AppendNull();
+                else keys.Append(checked((int)group.Key));
             }
             return keys.Build();
         }
@@ -233,7 +230,7 @@ internal static partial class RelationalOps
         for (int row = 0; row < size; row++)
         {
             if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-            ref readonly var group = ref groups[row];
+            ref readonly var group = ref states.Groups[start + row];
             if (column == 0)
             {
                 if (group.IsNull) output.AppendNull();
@@ -306,7 +303,7 @@ internal static partial class RelationalOps
             int row = positions is null ? n : positions[n];
             if (predicate is not null && predicate(batch, row) != true) continue;
             int slot = states.Find(long.CreateChecked(keyValues[row]), nullableKey && keys.IsNull(row));
-            ref var group = ref CollectionsMarshal.AsSpan(states.Groups)[slot];
+            ref var group = ref states.Groups[slot];
             group.Rows = checked(group.Rows + 1);
             if (values is null || nullableValue && values.IsNull(row)) continue;
             group.HasSum = true;

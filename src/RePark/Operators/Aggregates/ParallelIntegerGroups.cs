@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Apache.Arrow;
 
 namespace RePark;
@@ -126,7 +125,7 @@ internal static partial class RelationalOps
             {
                 ref var next = ref pending[order![i]];
                 int slot = next.Slot >= 0 ? next.Slot : states.Find(next.Group.Key, false);
-                CollectionsMarshal.AsSpan(states.Groups)[slot] = next.Group;
+                states.Groups[slot] = next.Group;
             }
             // Return optional scratch before pulling the next upstream batch.
             Dispose();
