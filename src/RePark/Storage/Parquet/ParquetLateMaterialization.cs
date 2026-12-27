@@ -110,8 +110,9 @@ internal static partial class ParquetScan
                                 int ordinal = value++;
                                 if (columns[ordinal] is null)
                                 {
+                                    int coalesceGap = info.NumRows >= 4096 ? 256 : 32;
                                     columns[ordinal] = ParquetSelectedColumn.Create(payload[ordinal],
-                                        group.Column(physical[payload[ordinal].Name]), capacity);
+                                        group.Column(physical[payload[ordinal].Name]), capacity, coalesceGap);
                                     resources.RecordParquetChunks(1);
                                 }
                                 return columns[ordinal]!.Read(offset, positions.AsSpan(0, selected), token);

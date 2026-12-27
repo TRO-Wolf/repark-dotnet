@@ -87,23 +87,41 @@ internal static partial class RelationalOps
     internal sealed class CountCondition
     {
         private const int MaxNodes = 64;
-        private readonly Func<long, bool> test;
+        private const byte OpDelegate = 0, OpEq = 1, OpNe = 2, OpLt = 3, OpLe = 4, OpGt = 5, OpGe = 6;
+        private readonly Func<long, bool>? test;
+        private readonly byte simpleOp;
+        private readonly long simpleTarget;
         private readonly int nodes;
 
         private CountCondition(Func<long, bool> test, int nodes) => (this.test, this.nodes) = (test, nodes);
+        private CountCondition(byte simpleOp, long simpleTarget, int nodes) =>
+            (this.simpleOp, this.simpleTarget, this.nodes) = (simpleOp, simpleTarget, nodes);
 
-        internal bool Matches(long count) => test(count);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal bool Matches(long count) => simpleOp switch
+        {
+            OpEq => count == simpleTarget,
+            OpNe => count != simpleTarget,
+            OpLt => count < simpleTarget,
+            OpLe => count <= simpleTarget,
+            OpGt => count > simpleTarget,
+            OpGe => count >= simpleTarget,
+            _ => test!(count)
+        };
 
         internal CountCondition? And(CountCondition other) => nodes + other.nodes + 1 > MaxNodes
-            ? null : new(count => test(count) && other.test(count), nodes + other.nodes + 1);
+            ? null : new(count => Matches(count) && other.Matches(count), nodes + other.nodes + 1);
 
         internal static CountCondition? TryBind(JsonElement predicate, Schema schema, int[] columns, int keys)
         {
             int nodes = 0;
-            var body = Parse(predicate);
-            return body is null ? null : new(body, nodes);
+            byte topOp = OpDelegate;
+            long topTarget = 0;
+            var body = Parse(predicate, isRoot: true);
+            if (body is null && topOp == OpDelegate) return null;
+            return topOp != OpDelegate ? new(topOp, topTarget, nodes) : new(body!, nodes);
 
-            Func<long, bool>? Parse(JsonElement node)
+            Func<long, bool>? Parse(JsonElement node, bool isRoot = false)
             {
                 if (++nodes > MaxNodes || node.ValueKind != JsonValueKind.Object ||
                     !node.TryGetProperty("op", out var operation) || operation.ValueKind != JsonValueKind.String)
@@ -127,13 +145,28 @@ internal static partial class RelationalOps
                 bool forward = IsCount(left) && IntegerLiteral(right, out _);
                 if (!forward && !(IntegerLiteral(left, out _) && IsCount(right))) return null;
                 IntegerLiteral(forward ? right : left, out long value);
-                return (op, forward) switch
+                byte kind = (op, forward) switch
                 {
-                    ("eq", _) => count => count == value,
-                    ("ne", _) => count => count != value,
-                    ("lt", true) or ("gt", false) => count => count < value,
-                    ("le", true) or ("ge", false) => count => count <= value,
-                    ("gt", true) or ("lt", false) => count => count > value,
+                    ("eq", _) => OpEq,
+                    ("ne", _) => OpNe,
+                    ("lt", true) or ("gt", false) => OpLt,
+                    ("le", true) or ("ge", false) => OpLe,
+                    ("gt", true) or ("lt", false) => OpGt,
+                    _ => OpGe
+                };
+                if (isRoot)
+                {
+                    topOp = kind;
+                    topTarget = value;
+                    return null;
+                }
+                return kind switch
+                {
+                    OpEq => count => count == value,
+                    OpNe => count => count != value,
+                    OpLt => count => count < value,
+                    OpLe => count => count <= value,
+                    OpGt => count => count > value,
                     _ => count => count >= value
                 };
             }

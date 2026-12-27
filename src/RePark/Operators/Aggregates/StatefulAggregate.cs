@@ -746,8 +746,13 @@ internal static partial class RelationalOps
             throw new ArgumentException("An aggregate needs grouping keys or metrics.");
         var schema = OutputSchema(keys.Select(i => input.Schema[i]).Concat(metrics.Select(m => m.Output)));
         if (metrics.Any(metric => metric.Kind == AggregateKind.CountDistinct))
+        {
+            if (CanUseCompositeCountDistinct(input.Schema, keys, metrics, options))
+                return CompositeGroupAggregate(input, keys, metrics, schema, options)
+                    with { UniqueKey = keys.Length == 1 ? 0 : null };
             return CountDistinctAggregate(input, keys, metrics, schema, options)
                 with { UniqueKey = keys.Length == 1 ? 0 : null };
+        }
         if (keys.Length > 0 && options.SpillDirectory is not null)
             return OrderedAggregate(input, keys, metrics, schema, options) with { UniqueKey = keys.Length == 1 ? 0 : null };
         if (options.BatchDecimalExpressions && keys.Length == 2 &&
@@ -758,7 +763,7 @@ internal static partial class RelationalOps
         if (options.BatchDecimalExpressions && keys.Length == 1 &&
             input.Schema[keys[0]].DataType is Int32Type or Int64Type)
         {
-            if (metrics is [{ Kind: AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max, DecimalInput: not null }])
+            if (metrics is [{ Kind: AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, DecimalInput: not null }])
                 return DecimalGroups(input, keys[0], metrics[0], schema, options);
             // SUM and COUNT of the same decimal have identical validity.
             // COUNT(*) and counts of other columns must keep their own state.
@@ -774,6 +779,8 @@ internal static partial class RelationalOps
             return IntegerGroups(input, keys[0], metrics, schema, options);
         if (CanUseStringGroupAggregate(input.Schema, keys, metrics))
             return StringGroupAggregate(input, keys, metrics, schema, options);
+        if (CanUseCompositeGroupAggregate(input.Schema, keys, metrics, options))
+            return CompositeGroupAggregate(input, keys, metrics, schema, options);
         return new Relation(schema, Read) { UniqueKey = keys.Length == 1 ? 0 : null };
 
         IEnumerable<RecordBatch> Read(CancellationToken ct)

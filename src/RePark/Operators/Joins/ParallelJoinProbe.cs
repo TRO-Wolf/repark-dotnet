@@ -57,9 +57,9 @@ internal static partial class RelationalOps
             {
                 int count = Math.Min(maxWorkers, candidate / ParallelJoinWorkerRows);
                 int width = (candidate + count - 1) / count;
-                // Includes row selections, match handles and bounded task/closure
-                // state, with the same output/frame headroom as direct probes.
-                long bytes = 256L + count * (long)width * (Unsafe.SizeOf<TMatch>() + sizeof(int)) + count * 8448L;
+                // Includes row selections, match handles, output expansion headroom
+                // and bounded task/closure state, matching direct-probe headroom.
+                long bytes = 256L + count * (long)width * (Math.Max(Unsafe.SizeOf<TMatch>(), 24) + sizeof(int)) + count * 8448L;
                 if (bytes <= memory.AvailableBytes / 16 && memory.TryReserve(bytes))
                 {
                     try

@@ -54,15 +54,16 @@ internal static partial class RelationalOps
         }
     }
 
-    private static void IndexJoinPrefix<TKey>(Dictionary<TKey, MatchBucket> lookup,
-        List<RecordBatch> batches, int[] keys, int rows, CancellationToken ct)
+    private static void IndexJoinPrefix<TKey>(Dictionary<TKey, int> lookup,
+        PooledPages<BuildRowEntry> buildEntries, List<RecordBatch> batches, int[] keys, int rows, CancellationToken ct)
         where TKey : struct, IEquatable<TKey>
     {
         if (rows == 0) return;
         ct.ThrowIfCancellationRequested();
         lookup.EnsureCapacity(rows);
-        foreach (var page in batches)
+        for (int b = 0; b < batches.Count; b++)
         {
+            var page = batches[b];
             if (lookup.Count == rows) break;
             var reader = new JoinKeyBatch<TKey>(page, keys, null);
             for (int row = 0; row < page.Length; row++)
@@ -70,7 +71,8 @@ internal static partial class RelationalOps
                 if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
                 if (!reader.TryRead(row, out var key))
                     throw new InvalidDataException("Unexpected null in a distinct join prefix.");
-                lookup.Add(key, new MatchBucket(new RowRef(page, row)));
+                int id = buildEntries.Append(new BuildRowEntry(b, row, -1));
+                lookup.Add(key, id);
             }
         }
     }

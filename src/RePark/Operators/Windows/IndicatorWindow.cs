@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Apache.Arrow;
@@ -175,13 +177,31 @@ internal static partial class RelationalOps
         }
     }
 
+    // Zero-copy read-only double view over a contiguous little-endian Arrow
+    // DoubleArray buffer so single-batch non-null partitions skip ArrayPool
+    // renting and memory copying entirely. Lifetime is bounded by Compute().
+    private sealed class ReadOnlyByteDoubleMemoryManager(ReadOnlyMemory<byte> source, int length) : MemoryManager<double>
+    {
+        public override Span<double> GetSpan()
+        {
+            var ro = MemoryMarshal.Cast<byte, double>(source.Span);
+            return MemoryMarshal.CreateSpan(ref MemoryMarshal.GetReference(ro), length);
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) =>
+            throw new NotSupportedException("ReadOnlyByteDoubleMemoryManager does not support pinning.");
+
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
+
     private static IEnumerable<RecordBatch> FlushIndicatorPartition(
         List<RecordBatch> batches, int totalRows, IndicatorSpec[] specs, Schema schema,
         ResourceAccount memory, int executionParallelism, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
 
-        var uniqueCols = new Dictionary<int, double[]>();
+        var uniqueCols = new Dictionary<int, ReadOnlyMemory<double>>();
         var rentedDoubles = new List<double[]>();
         var rentedInts = new List<int[]>();
         long rentedBytes = 0;
@@ -195,13 +215,23 @@ internal static partial class RelationalOps
                 {
                     if (!uniqueCols.ContainsKey(colIdx))
                     {
-                        long colBytes = (long)totalRows * sizeof(double);
-                        memory.Reserve(colBytes);
-                        rentedBytes += colBytes;
-                        double[] buf = ArrayPool<double>.Shared.Rent(totalRows);
-                        rentedDoubles.Add(buf);
-                        ExtractDoubleColumn(batches, colIdx, buf.AsSpan(0, totalRows), token);
-                        uniqueCols[colIdx] = buf;
+                        if (BitConverter.IsLittleEndian && batches.Count == 1 &&
+                            batches[0].Column(colIdx) is DoubleArray singleDa && singleDa.NullCount == 0)
+                        {
+                            var sliceMem = singleDa.Data.Buffers[1].Memory.Slice(
+                                singleDa.Offset * sizeof(double), totalRows * sizeof(double));
+                            uniqueCols[colIdx] = new ReadOnlyByteDoubleMemoryManager(sliceMem, totalRows).Memory;
+                        }
+                        else
+                        {
+                            long colBytes = (long)totalRows * sizeof(double);
+                            memory.Reserve(colBytes);
+                            rentedBytes += colBytes;
+                            double[] buf = ArrayPool<double>.Shared.Rent(totalRows);
+                            rentedDoubles.Add(buf);
+                            ExtractDoubleColumn(batches, colIdx, buf.AsSpan(0, totalRows), token);
+                            uniqueCols[colIdx] = buf.AsMemory(0, totalRows);
+                        }
                     }
                 }
             }
@@ -219,7 +249,7 @@ internal static partial class RelationalOps
                 var def = spec.Def;
                 var inputs = new ReadOnlyMemory<double>[spec.InputColumns.Length];
                 for (int k = 0; k < inputs.Length; k++)
-                    inputs[k] = uniqueCols[spec.InputColumns[k]].AsMemory(0, totalRows);
+                    inputs[k] = uniqueCols[spec.InputColumns[k]];
                 inputsPerSpec[s] = inputs;
 
                 int dCount = def.Outputs.Count(o => o.Kind == TaOutputKind.Double);
@@ -336,36 +366,51 @@ internal static partial class RelationalOps
                 case FloatArray fa:
                 {
                     var v = fa.Values;
-                    for (int i = 0; i < len; i++)
-                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    if (!hasNulls)
+                        for (int i = 0; i < len; i++) slice[i] = v[i];
+                    else
+                        for (int i = 0; i < len; i++)
+                            slice[i] = BitUtility.GetBit(bmp, arrOff + i) ? v[i] : double.NaN;
                     break;
                 }
                 case Int64Array la:
                 {
                     var v = la.Values;
-                    for (int i = 0; i < len; i++)
-                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    if (!hasNulls)
+                        for (int i = 0; i < len; i++) slice[i] = v[i];
+                    else
+                        for (int i = 0; i < len; i++)
+                            slice[i] = BitUtility.GetBit(bmp, arrOff + i) ? v[i] : double.NaN;
                     break;
                 }
                 case Int32Array ia:
                 {
                     var v = ia.Values;
-                    for (int i = 0; i < len; i++)
-                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    if (!hasNulls)
+                        for (int i = 0; i < len; i++) slice[i] = v[i];
+                    else
+                        for (int i = 0; i < len; i++)
+                            slice[i] = BitUtility.GetBit(bmp, arrOff + i) ? v[i] : double.NaN;
                     break;
                 }
                 case Int16Array sa:
                 {
                     var v = sa.Values;
-                    for (int i = 0; i < len; i++)
-                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    if (!hasNulls)
+                        for (int i = 0; i < len; i++) slice[i] = v[i];
+                    else
+                        for (int i = 0; i < len; i++)
+                            slice[i] = BitUtility.GetBit(bmp, arrOff + i) ? v[i] : double.NaN;
                     break;
                 }
                 case Int8Array ba:
                 {
                     var v = ba.Values;
-                    for (int i = 0; i < len; i++)
-                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    if (!hasNulls)
+                        for (int i = 0; i < len; i++) slice[i] = v[i];
+                    else
+                        for (int i = 0; i < len; i++)
+                            slice[i] = BitUtility.GetBit(bmp, arrOff + i) ? v[i] : double.NaN;
                     break;
                 }
                 case Decimal128Array dec:
@@ -415,36 +460,106 @@ internal static partial class RelationalOps
         return new StructArray(new StructType(fields), len, children, ArrowBuffer.Empty, 0);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool ContainsNaN(ReadOnlySpan<double> span)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && span.Length >= Vector<double>.Count)
+        {
+            int width = Vector<double>.Count;
+            ref double first = ref MemoryMarshal.GetReference(span);
+            for (; i <= span.Length - width; i += width)
+            {
+                var v = Vector.LoadUnsafe(ref first, (nuint)i);
+                if (!Vector.EqualsAll(v, v)) return true;
+            }
+        }
+        for (; i < span.Length; i++)
+            if (double.IsNaN(span[i])) return true;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool ContainsIntMin(ReadOnlySpan<int> span)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && span.Length >= Vector<int>.Count)
+        {
+            int width = Vector<int>.Count;
+            var sentinel = new Vector<int>(int.MinValue);
+            ref int first = ref MemoryMarshal.GetReference(span);
+            for (; i <= span.Length - width; i += width)
+            {
+                var v = Vector.LoadUnsafe(ref first, (nuint)i);
+                if (Vector.EqualsAny(v, sentinel)) return true;
+            }
+        }
+        for (; i < span.Length; i++)
+            if (span[i] == int.MinValue) return true;
+        return false;
+    }
+
+    private static void SetValidityRange(byte[] validity, int from, int to)
+    {
+        int i = from;
+        while (i < to && (i & 7) != 0)
+        {
+            validity[i >> 3] |= (byte)(1 << (i & 7));
+            i++;
+        }
+        int fullEnd = to & ~7;
+        if (fullEnd > i)
+        {
+            validity.AsSpan(i >> 3, (fullEnd - i) >> 3).Fill(byte.MaxValue);
+            i = fullEnd;
+        }
+        while (i < to)
+        {
+            validity[i >> 3] |= (byte)(1 << (i & 7));
+            i++;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static DoubleArray BuildDoubleSlice(double[] values, int begIdx, int start, int len)
     {
         byte[] dataBytes = new byte[checked(len * sizeof(double))];
         var dst = MemoryMarshal.Cast<byte, double>(dataBytes.AsSpan());
-        byte[]? validity = null;
-        int nulls = 0;
-        for (int i = 0; i < len; i++)
+        int leadNulls = start < begIdx ? Math.Min(len, begIdx - start) : 0;
+        int tailLen = len - leadNulls;
+        if (tailLen > 0)
+            values.AsSpan(start + leadNulls, tailLen).CopyTo(dst.Slice(leadNulls, tailLen));
+
+        if (leadNulls == 0 && !ContainsNaN(dst))
+            return new DoubleArray(new ArrowBuffer(dataBytes), ArrowBuffer.Empty, len, 0, 0);
+
+        byte[] validity = new byte[(len + 7) >> 3];
+        if (tailLen == 0)
+            return new DoubleArray(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, len, 0);
+
+        if (!ContainsNaN(dst.Slice(leadNulls, tailLen)))
         {
-            int idx = start + i;
-            double v = values[idx];
-            if (idx < begIdx || double.IsNaN(v))
+            SetValidityRange(validity, leadNulls, len);
+            return new DoubleArray(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, leadNulls, 0);
+        }
+
+        int nulls = leadNulls;
+        for (int i = leadNulls; i < len; i++)
+        {
+            if (double.IsNaN(dst[i]))
             {
-                if (validity is null)
-                {
-                    validity = new byte[(len + 7) >> 3];
-                    for (int j = 0; j < i; j++) validity[j >> 3] |= (byte)(1 << (j & 7));
-                }
-                nulls++;
                 dst[i] = 0.0;
+                nulls++;
             }
             else
             {
-                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
-                dst[i] = v;
+                validity[i >> 3] |= (byte)(1 << (i & 7));
             }
         }
-        return new DoubleArray(new ArrowBuffer(dataBytes),
-            validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), len, nulls, 0);
+        return new DoubleArray(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, nulls, 0);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static Int32Array BuildIntSlice(int[] values, int begIdx, int start, int len, bool nullable)
     {
         byte[] dataBytes = new byte[checked(len * sizeof(int))];
@@ -454,29 +569,37 @@ internal static partial class RelationalOps
             values.AsSpan(start, len).CopyTo(dst);
             return new Int32Array(new ArrowBuffer(dataBytes), ArrowBuffer.Empty, len, 0, 0);
         }
-        byte[]? validity = null;
-        int nulls = 0;
-        for (int i = 0; i < len; i++)
+        int leadNulls = start < begIdx ? Math.Min(len, begIdx - start) : 0;
+        int tailLen = len - leadNulls;
+        if (tailLen > 0)
+            values.AsSpan(start + leadNulls, tailLen).CopyTo(dst.Slice(leadNulls, tailLen));
+
+        if (leadNulls == 0 && !ContainsIntMin(dst))
+            return new Int32Array(new ArrowBuffer(dataBytes), ArrowBuffer.Empty, len, 0, 0);
+
+        byte[] validity = new byte[(len + 7) >> 3];
+        if (tailLen == 0)
+            return new Int32Array(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, len, 0);
+
+        if (!ContainsIntMin(dst.Slice(leadNulls, tailLen)))
         {
-            int idx = start + i;
-            int v = values[idx];
-            if (idx < begIdx || v == int.MinValue)
+            SetValidityRange(validity, leadNulls, len);
+            return new Int32Array(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, leadNulls, 0);
+        }
+
+        int nulls = leadNulls;
+        for (int i = leadNulls; i < len; i++)
+        {
+            if (dst[i] == int.MinValue)
             {
-                if (validity is null)
-                {
-                    validity = new byte[(len + 7) >> 3];
-                    for (int j = 0; j < i; j++) validity[j >> 3] |= (byte)(1 << (j & 7));
-                }
-                nulls++;
                 dst[i] = 0;
+                nulls++;
             }
             else
             {
-                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
-                dst[i] = v;
+                validity[i >> 3] |= (byte)(1 << (i & 7));
             }
         }
-        return new Int32Array(new ArrowBuffer(dataBytes),
-            validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), len, nulls, 0);
+        return new Int32Array(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, nulls, 0);
     }
 }

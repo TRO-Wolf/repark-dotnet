@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -5,6 +6,7 @@ namespace RePark;
 
 internal static partial class RelationalOps
 {
+    [StructLayout(LayoutKind.Sequential, Pack = 8)]
     private readonly record struct IntegerDecimalJoinPair(long Integer, Int128 Coefficient);
 
     private static bool IsIntegerDecimalPair(Schema schema, int[] keys) =>
