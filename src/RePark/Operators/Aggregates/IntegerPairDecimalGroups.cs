@@ -53,6 +53,52 @@ internal static partial class RelationalOps
         internal DecimalReduction.Total Total;
         internal bool Present;
         internal bool Widened;
+        internal int Next;
+    }
+
+    // The pooled pages already own each key. Index them with one-based
+    // slots so a zero-initialized bucket is empty. The existing per-group
+    // charge includes the index and both bucket arrays during growth.
+    private sealed class DecimalPairIndex(PooledPages<PairDecimalGroup> groups,
+        ResourceAccount memory, EngineOptions options, CancellationToken token)
+    {
+        private int[] heads = new int[16];
+
+        internal int GetOrAdd(DecimalPairKey key, long bytes)
+        {
+            int hash = key.GetHashCode();
+            int head = heads[hash & (heads.Length - 1)];
+            int probes = 0;
+            while (head != 0)
+            {
+                ref readonly var group = ref groups[head - 1];
+                if (group.Key == key) return head - 1;
+                if ((++probes & 1023) == 0) token.ThrowIfCancellationRequested();
+                head = group.Next;
+            }
+
+            GuardState("Hash aggregate", groups.Count + 1L, options);
+            memory.Reserve(bytes);
+            if (groups.Count == heads.Length && heads.Length <= System.Array.MaxLength / 2) Grow();
+            ref int bucket = ref heads[hash & (heads.Length - 1)];
+            int slot = groups.Append(new PairDecimalGroup(key) { Next = bucket });
+            bucket = slot + 1;
+            return slot;
+        }
+
+        private void Grow()
+        {
+            var next = new int[heads.Length * 2];
+            for (int i = 0; i < groups.Count; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                ref var group = ref groups[i];
+                ref int bucket = ref next[group.Key.GetHashCode() & (next.Length - 1)];
+                group.Next = bucket;
+                bucket = i + 1;
+            }
+            heads = next;
+        }
     }
 
     // Keep both nullable integers inline. Pooled pages preserve first occurrence
@@ -65,8 +111,8 @@ internal static partial class RelationalOps
         IEnumerable<RecordBatch> Read(CancellationToken ct)
         {
             using var memory = QueryResources.Current.MemoryAccount("Hash aggregate");
-            var index = new Dictionary<DecimalPairKey, int>();
             using var groups = new PooledPages<PairDecimalGroup>();
+            var index = new DecimalPairIndex(groups, memory, options, ct);
             long fixedBytes = GroupStateBytes(1);
             bool anyNullKeys = false, anyNullValues = false;
             foreach (var batch in input.Read(ct))
@@ -97,21 +143,8 @@ internal static partial class RelationalOps
                             long k0 = f32.IsEmpty ? f64[row] : f32[row];
                             long k1 = s32.IsEmpty ? s64[row] : s32[row];
                             var key = new DecimalPairKey(k0, k1, 3);
-                            ref int slotRef = ref CollectionsMarshal.GetValueRefOrAddDefault(index, key, out bool exists);
-                            if (!exists)
-                            {
-                                int nextSlot = groups.Count;
-                                if (nextSlot + 1L > options.MaxStateRows)
-                                {
-                                    index.Remove(key);
-                                    GuardState("Hash aggregate", nextSlot + 1L, options);
-                                }
-                                try { memory.Reserve(perGroupBytes); }
-                                catch { index.Remove(key); throw; }
-                                slotRef = nextSlot;
-                                groups.Append(new PairDecimalGroup(key));
-                            }
-                            AddPairCoefficient(ref groups[slotRef], coeffs[row], memory);
+                            int slot = index.GetOrAdd(key, perGroupBytes);
+                            AddPairCoefficient(ref groups[slot], coeffs[row], memory);
                         }
                     }
                     else
@@ -123,14 +156,7 @@ internal static partial class RelationalOps
                         {
                             if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
                             var key = new DecimalPairKey(IntegerKey(first, row), IntegerKey(second, row));
-                            if (!index.TryGetValue(key, out int slot))
-                            {
-                                slot = groups.Count;
-                                GuardState("Hash aggregate", slot + 1L, options);
-                                memory.Reserve(fixedBytes + key.PayloadBytes);
-                                index.Add(key, slot);
-                                groups.Append(new PairDecimalGroup(key));
-                            }
+                            int slot = index.GetOrAdd(key, fixedBytes + key.PayloadBytes);
                             if (coefficients.IsEmpty)
                             {
                                 if (DecimalMath.Read(values, row) is { } coeff)
