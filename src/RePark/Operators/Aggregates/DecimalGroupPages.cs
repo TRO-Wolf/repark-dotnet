@@ -10,18 +10,21 @@ internal static partial class RelationalOps
         // Private IPC stores exact unscaled coefficients. A null low limb
         // denotes an all-null group. Avoid declaring an intermediate as a
         // Decimal128: even valid sums can exceed 38 digits before cancellation.
+        private readonly Schema? compact = countColumn == 0 ? null :
+            PhysicalSchema(input.Schema, withCount: true, wide: false, compact: true);
         private readonly Schema narrow = PhysicalSchema(input.Schema, countColumn != 0, wide: false);
         private readonly Schema wide = PhysicalSchema(input.Schema, countColumn != 0, wide: true);
 
-        private static Schema PhysicalSchema(Schema input, bool withCount, bool wide)
+        private static Schema PhysicalSchema(Schema input, bool withCount, bool wide, bool compact = false)
         {
+            IArrowType limb = compact ? Int32Type.Default : Int64Type.Default;
             var fields = new List<Field>
             {
                 new("left", input[0].DataType, true),
                 // Single-key runs use the second IPC column for the number of
                 // non-null amounts, leaving the coefficient layout unchanged.
-                withCount ? new("count", Int64Type.Default, false) : new("right", input[1].DataType, true),
-                new("low", Int64Type.Default, true)
+                withCount ? new("count", limb, false) : new("right", input[1].DataType, true),
+                new("low", limb, true)
             };
             if (wide)
             {
@@ -31,19 +34,56 @@ internal static partial class RelationalOps
             return new Schema(fields, null);
         }
 
-        private Schema SpillSchema(GroupSum[] rows, int count)
+        private readonly record struct DecimalRun(SortRun File, Bounds? Range);
+        private readonly record struct Bounds(long Minimum, long Maximum);
+
+        // One range bounds both the unscaled sum and its non-null count.
+        // Include zero for keys absent from a run. No bound means a wide run.
+        private Bounds? MeasureBounds(GroupSum[] rows, int count)
         {
+            long min = 0, max = 0;
             for (int i = 0; i < count; i++)
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                 ref var total = ref rows[i].Total;
-                if (!total.IsInt128 || total.Low < long.MinValue || total.Low > long.MaxValue) return wide;
+                if (!total.IsInt128 || total.Low < long.MinValue || total.Low > long.MaxValue) return null;
+                min = Math.Min(min, (long)total.Low);
+                max = Math.Max(max, Math.Max((long)total.Low, rows[i].Present));
             }
-            return narrow;
+            return new(min, max);
         }
+
+        // A sorted run contributes at most one partial for any given key.
+        // Sum its extrema before opening the writer, without rereading any page.
+        private static Bounds? MergeBounds(List<DecimalRun> runs)
+        {
+            Int128 min = 0, max = 0;
+            foreach (var run in runs)
+            {
+                if (run.Range is not { } bounds) return null;
+                min += bounds.Minimum;
+                max += bounds.Maximum;
+            }
+            if (min < long.MinValue || max > long.MaxValue) return null;
+            return new((long)min, (long)max);
+        }
+
+        private Schema SpillSchema(Bounds? bounds) => bounds switch
+        {
+            null => wide,
+            { Minimum: >= int.MinValue, Maximum: <= int.MaxValue } when compact is not null => compact,
+            _ => narrow
+        };
 
         private void AddPartial(ref GroupSum group, RecordBatch batch, int index)
         {
+            if (batch.Column(2) is Int32Array amounts)
+            {
+                if (amounts.GetValue(index) is not int amount) return;
+                group.Present = checked(group.Present + ((Int32Array)batch.Column(1)).Values[index]);
+                group.Total.Add(amount);
+                return;
+            }
             if (((Int64Array)batch.Column(2)).GetValue(index) is not long low) return;
             if (WithCount) group.Present = checked(group.Present + ((Int64Array)batch.Column(1)).Values[index]);
             else group.Present = 1;

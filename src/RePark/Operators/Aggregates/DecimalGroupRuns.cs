@@ -65,7 +65,7 @@ internal static partial class RelationalOps
             var operation = WithCount ? "Decimal sum and count" : "Decimal pair sum";
             using var memory = resources.MemoryAccount(operation);
             using var files = new SpillWorkspace(options.SpillDirectory!, wide, resources);
-            var levels = new List<List<SortRun>>();
+            var levels = new List<List<DecimalRun>>();
             // Keep at most eight reader frames, one output frame and the
             // merge buffer live alongside a generation buffer during carries.
             int pageRows = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows),
@@ -162,16 +162,17 @@ internal static partial class RelationalOps
                 count = used;
             }
 
-            SortRun WriteRun()
+            DecimalRun WriteRun()
             {
                 Compact();
-                var schema = SpillSchema(buffer, count);
+                var bounds = MeasureBounds(buffer, count);
+                var schema = SpillSchema(bounds);
                 var run = files.Write(Pages(buffer, count, spillRows, schema, memory), token, schema);
                 count = 0;
-                return run;
+                return new(run, bounds);
             }
 
-            void AddRun(SortRun run)
+            void AddRun(DecimalRun run)
             {
                 for (int depth = 0; ; depth++)
                 {
@@ -183,17 +184,18 @@ internal static partial class RelationalOps
                 }
             }
 
-            SortRun Consolidate(List<SortRun> runs)
+            DecimalRun Consolidate(List<DecimalRun> runs)
             {
-                // Merging narrow inputs can still produce a wide subtotal.
-                var result = files.Write(Merge(runs, spillRows, wide, memory), token);
-                foreach (var run in runs) files.Delete(run);
+                var bounds = MergeBounds(runs);
+                var schema = SpillSchema(bounds);
+                var result = files.Write(Merge(runs, spillRows, schema, memory), token, schema);
+                foreach (var run in runs) files.Delete(run.File);
                 runs.Clear();
-                return result;
+                return new(result, bounds);
             }
         }
 
-        private IEnumerable<SortPage> Merge(List<SortRun> runs, int pageRows, Schema schema, ResourceAccount memory)
+        private IEnumerable<SortPage> Merge(List<DecimalRun> runs, int pageRows, Schema schema, ResourceAccount memory)
         {
             long scratch = 1024L + runs.Count * 512L + pageRows * (long)RowBytes;
             memory.Reserve(scratch);
@@ -202,7 +204,7 @@ internal static partial class RelationalOps
             {
                 foreach (var run in runs)
                 {
-                    var reader = new SortCursor(run, memory);
+                    var reader = new SortCursor(run.File, memory);
                     readers.Add(reader);
                     reader.Load(token);
                 }

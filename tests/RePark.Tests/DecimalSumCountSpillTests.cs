@@ -104,6 +104,57 @@ public sealed partial class PairDecimalGroupTests
     }
 
     [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, -1)]
+    public void CompactPartialsWidenBeforeAddingAndPreserveMissingKeys(bool countFirst, int sign)
+    {
+        // Eight runs of Int32 partials overflow that width in the first carry.
+        // A separate Int64 run forces the next carry past Int64, then cancels.
+        const int size = 64;
+        var rows = new (long? A, long? B, Int128? Value)[64 * size + 3];
+        long edge = sign > 0 ? int.MaxValue : int.MinValue;
+        for (int run = 0; run < 64; run++)
+        {
+            int offset = run * size;
+            rows[offset] = (1, null, run < 8 ? edge : run == 8 ? sign * long.MaxValue : null);
+            rows[offset + 1] = (2 + run, null, -sign * 11);
+            rows[offset + 2] = (100, null, null);
+        }
+        rows[^3] = (1, null, -sign * long.MaxValue);
+        rows[^2] = (null, null, 42);
+        rows[^1] = (100, null, null);
+        Write(true, false, rows);
+        QueryMetrics? metrics = null;
+        var expected = SumCount(SpillOptions with { BatchDecimalExpressions = false }, _ => { }, countFirst);
+        var actual = SumCount(SpillOptions, m => metrics = m, countFirst);
+        Assert.True(QueryEngine.SchemaMatches(expected.Schema, actual.Schema));
+        Assert.Equal(Read(expected), Read(actual));
+        Assert.True(metrics!.SpillRuns > 64);
+        AssertCleanSpill(metrics);
+    }
+
+    [Fact]
+    public void CompactCountsReduceSpillEvenAcrossConsolidation()
+    {
+        const int size = 2048;
+        var options = SpillOptions with { BatchSize = size, MaxStateRows = size, MaxMemoryBytes = 32 << 20 };
+        long Run(long value)
+        {
+            var rows = Enumerable.Range(0, size * 9)
+                .Select(i => ((long?)(i % size), (long?)null, (Int128?)value)).ToArray();
+            Write(false, false, rows);
+            QueryMetrics? metrics = null;
+            var result = Read(SumCount(options, m => metrics = m));
+            Assert.Equal(size, result.Count);
+            Assert.Equal($"0|{9 * value}|9", result[0]);
+            Assert.Equal(10, metrics!.SpillRuns);
+            AssertCleanSpill(metrics);
+            return metrics.SpillBytesWritten;
+        }
+        Assert.True(Run(1) < Run((long)int.MaxValue + 1));
+    }
+
+    [Theory]
     [InlineData("COUNT(*)")]
     [InlineData("COUNT(b)")]
     public void OtherCountsKeepTheirOwnValidity(string count)
