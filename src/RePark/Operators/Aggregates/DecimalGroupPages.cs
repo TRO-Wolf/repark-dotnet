@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -86,25 +88,169 @@ internal static partial class RelationalOps
             _ => narrow
         };
 
-        private void AddPartial(ref GroupSum group, RecordBatch batch, int index)
+        // Select typed column readers once per 2,048-row spill page instead of
+        // repeating interface lookups and type checks on every merged row.
+        private sealed class RunCursor : IDisposable
         {
-            if (batch.Column(2) is Int32Array amounts)
+            private readonly SortCursor cursor;
+            private readonly bool withCount;
+            internal int Index;
+            internal int Length;
+            internal bool HasBatch => Length > 0;
+
+            private Int32Array? left32;
+            private Int64Array? left64;
+            private bool leftNoNulls;
+
+            private Int32Array? right32;
+            private Int64Array? right64;
+            private bool rightNoNulls;
+
+            private Int32Array? count32;
+            private Int64Array? count64;
+
+            private Int32Array? low32;
+            private Int64Array? low64;
+            private bool lowNoNulls;
+
+            private Int64Array? mid64;
+            private Int64Array? high64;
+
+            internal RunCursor(SortRun run, ResourceAccount memory, bool withCount)
             {
-                if (amounts.GetValue(index) is not int amount) return;
-                if (WithCount) group.Present = checked(group.Present + ((Int32Array)batch.Column(1)).Values[index]);
-                else group.Present = 1;
-                group.Total.Add(amount);
-                return;
+                cursor = new SortCursor(run, memory);
+                this.withCount = withCount;
             }
-            if (((Int64Array)batch.Column(2)).GetValue(index) is not long low) return;
-            if (WithCount) group.Present = checked(group.Present + ((Int64Array)batch.Column(1)).Values[index]);
-            else group.Present = 1;
-            if (batch.ColumnCount == 3) group.Total.Add(low);
-            else
+
+            internal void Load(CancellationToken ct)
             {
-                long middle = ((Int64Array)batch.Column(3)).Values[index];
-                long high = ((Int64Array)batch.Column(4)).Values[index];
-                group.Total.Add(new DecimalReduction.Total(((Int128)middle << 64) | unchecked((ulong)low), high));
+                ClearColumns();
+                do
+                {
+                    cursor.Load(ct);
+                } while (cursor.Batch is { Length: 0 });
+                if (cursor.Batch is not { } batch) return;
+
+                Index = 0;
+                Length = batch.Length;
+                var col0 = batch.Column(0);
+                left32 = col0 as Int32Array;
+                left64 = left32 is null ? (Int64Array)col0 : null;
+                leftNoNulls = col0.NullCount == 0;
+
+                var col1 = batch.Column(1);
+                if (withCount)
+                {
+                    count32 = col1 as Int32Array;
+                    count64 = count32 is null ? (Int64Array)col1 : null;
+                }
+                else
+                {
+                    right32 = col1 as Int32Array;
+                    right64 = right32 is null ? (Int64Array)col1 : null;
+                    rightNoNulls = col1.NullCount == 0;
+                }
+
+                var col2 = batch.Column(2);
+                low32 = col2 as Int32Array;
+                low64 = low32 is null ? (Int64Array)col2 : null;
+                lowNoNulls = col2.NullCount == 0;
+
+                if (batch.ColumnCount > 3)
+                {
+                    mid64 = (Int64Array)batch.Column(3);
+                    high64 = (Int64Array)batch.Column(4);
+                }
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal byte ReadSingleKey(out long key)
+            {
+                int idx = Index;
+                if (leftNoNulls)
+                {
+                    key = left32 is not null ? left32.Values[idx] : left64!.Values[idx];
+                    return 2;
+                }
+                long? value = left32 is not null ? left32.GetValue(idx) : left64!.GetValue(idx);
+                if (value is long present)
+                {
+                    key = present;
+                    return 2;
+                }
+                key = 0;
+                return 1;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal DecimalPairKey ReadPairKey()
+            {
+                int idx = Index;
+                if (leftNoNulls && rightNoNulls)
+                {
+                    long l = left32 is not null ? left32.Values[idx] : left64!.Values[idx];
+                    long r = right32 is not null ? right32.Values[idx] : right64!.Values[idx];
+                    return new DecimalPairKey(l, r, 3);
+                }
+                long? left = leftNoNulls
+                    ? (left32 is not null ? left32.Values[idx] : left64!.Values[idx])
+                    : (left32 is not null ? left32.GetValue(idx) : left64!.GetValue(idx));
+                long? right = rightNoNulls
+                    ? (right32 is not null ? right32.Values[idx] : right64!.Values[idx])
+                    : (right32 is not null ? right32.GetValue(idx) : right64!.GetValue(idx));
+                return new DecimalPairKey(left, right);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal void AddPartial(ref GroupSum group, ref long fastSum, ref bool usedTotal)
+            {
+                int idx = Index;
+                if (low32 is not null)
+                {
+                    int amount;
+                    if (lowNoNulls) amount = low32.Values[idx];
+                    else if (low32.GetValue(idx) is int present) amount = present;
+                    else return;
+                    if (withCount) group.Present = checked(group.Present + count32!.Values[idx]);
+                    else group.Present = 1;
+                    fastSum += amount;
+                    return;
+                }
+                long low;
+                if (lowNoNulls) low = low64!.Values[idx];
+                else if (low64!.GetValue(idx) is long present) low = present;
+                else return;
+                if (withCount) group.Present = checked(group.Present + count64!.Values[idx]);
+                else group.Present = 1;
+                usedTotal = true;
+                if (mid64 is null) group.Total.Add(low);
+                else group.Total.Add(new DecimalReduction.Total(
+                    ((Int128)mid64.Values[idx] << 64) | unchecked((ulong)low), high64!.Values[idx]));
+            }
+
+            private void ClearColumns()
+            {
+                Index = 0;
+                Length = 0;
+                left32 = null;
+                left64 = null;
+                leftNoNulls = false;
+                right32 = null;
+                right64 = null;
+                rightNoNulls = false;
+                count32 = null;
+                count64 = null;
+                low32 = null;
+                low64 = null;
+                lowNoNulls = false;
+                mid64 = null;
+                high64 = null;
+            }
+
+            public void Dispose()
+            {
+                ClearColumns();
+                cursor.Dispose();
             }
         }
 
@@ -131,44 +277,193 @@ internal static partial class RelationalOps
         private IArrowArray BuildColumn(GroupSum[] rows, int start, int length, Schema schema, int column)
         {
             if (schema[column].DataType is Decimal128Type target)
-            {
-                int scale = ((Decimal128Type)input.Schema[AmountColumn].DataType).Scale;
-                var sums = new Decimal128Array.Builder(target);
-                sums.Reserve(length);
-                for (int i = start; i < start + length; i++)
-                {
-                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                    ref var group = ref rows[i];
-                    if (group.Present == 0) sums.AppendNull();
-                    else DecimalMath.Append(sums, group.Total.IsInt128
-                        ? DecimalMath.FinishInt128(group.Total.Low, scale, target, 1)
-                        : DecimalMath.Finish(group.Total.ToBigInteger(), scale, target, 1));
-                }
-                return sums.Build();
-            }
+                return BuildDecimalColumn(rows, start, length, target);
 
             bool count = WithCount && column == (ReferenceEquals(schema, output) ? countColumn : 1);
-            bool small = schema[column].DataType is Int32Type;
-            var ints = small ? new Int32Array.Builder() : null;
-            var longs = small ? null : new Int64Array.Builder();
-            ints?.Reserve(length);
-            longs?.Reserve(length);
+            int kind = count ? 5 : column;
+            return schema[column].DataType is Int32Type
+                ? BuildInt32Column(rows, start, length, kind)
+                : BuildInt64Column(rows, start, length, kind);
+        }
+
+        private IArrowArray BuildDecimalColumn(GroupSum[] rows, int start, int length, Decimal128Type target)
+        {
+            int scale = ((Decimal128Type)input.Schema[AmountColumn].DataType).Scale;
+            if (BitConverter.IsLittleEndian)
+            {
+                byte[] values = new byte[checked(length * 16)];
+                var dst = MemoryMarshal.Cast<byte, Int128>(values.AsSpan());
+                Int128 limit = scale == target.Scale ? DecimalMath.PowerOfTen(target.Precision) : 0;
+                byte[]? validity = null;
+                int nullCount = 0;
+                for (int i = 0; i < length; i++)
+                {
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                    ref readonly var group = ref rows[start + i];
+                    if (group.Present == 0)
+                    {
+                        validity ??= InitValidity(length, i);
+                        nullCount++;
+                    }
+                    else
+                    {
+                        if (validity is not null) SetBit(validity, i);
+                        dst[i] = limit != 0 && group.Total.IsInt128 &&
+                            group.Total.Low > -limit && group.Total.Low < limit
+                            ? group.Total.Low
+                            : group.Total.IsInt128
+                                ? DecimalMath.FinishInt128(group.Total.Low, scale, target, 1)
+                                : DecimalMath.Finish(group.Total.ToBigInteger(), scale, target, 1);
+                    }
+                }
+                return new Decimal128Array(new ArrayData(target, length, nullCount, 0,
+                    [validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), new ArrowBuffer(values)]));
+            }
+
+            var sums = new Decimal128Array.Builder(target);
+            sums.Reserve(length);
             for (int i = start; i < start + length; i++)
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                 ref var group = ref rows[i];
-                long? value = count ? group.Present : column switch
-                {
-                    0 => group.Key.First,
-                    1 => group.Key.Second,
-                    2 => group.Present != 0 ? unchecked((long)group.Total.Low) : null,
-                    3 => unchecked((long)(group.Total.Low >> 64)),
-                    _ => group.Total.High
-                };
-                if (small) ints!.Append(checked((int?)value));
-                else longs!.Append(value);
+                if (group.Present == 0) sums.AppendNull();
+                else DecimalMath.Append(sums, group.Total.IsInt128
+                    ? DecimalMath.FinishInt128(group.Total.Low, scale, target, 1)
+                    : DecimalMath.Finish(group.Total.ToBigInteger(), scale, target, 1));
             }
-            return small ? ints!.Build() : longs!.Build();
+            return sums.Build();
         }
+
+        private IArrowArray BuildInt32Column(GroupSum[] rows, int start, int length, int kind)
+        {
+            byte[] data = new byte[checked(length * sizeof(int))];
+            var dst = MemoryMarshal.Cast<byte, int>(data.AsSpan());
+            byte[]? validity = null;
+            int nullCount = 0;
+            switch (kind)
+            {
+                case 0:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        ref readonly var key = ref rows[start + i].Key;
+                        if ((key.Valid & 1) == 0) { validity ??= InitValidity(length, i); nullCount++; }
+                        else { if (validity is not null) SetBit(validity, i); dst[i] = checked((int)key.Left); }
+                    }
+                    break;
+                case 1:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        ref readonly var key = ref rows[start + i].Key;
+                        if ((key.Valid & 2) == 0) { validity ??= InitValidity(length, i); nullCount++; }
+                        else { if (validity is not null) SetBit(validity, i); dst[i] = checked((int)key.Right); }
+                    }
+                    break;
+                case 2:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        ref readonly var group = ref rows[start + i];
+                        if (group.Present == 0) { validity ??= InitValidity(length, i); nullCount++; }
+                        else
+                        {
+                            if (validity is not null) SetBit(validity, i);
+                            dst[i] = checked((int)unchecked((long)group.Total.Low));
+                        }
+                    }
+                    break;
+                case 5:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        dst[i] = checked((int)rows[start + i].Present);
+                    }
+                    break;
+                default:
+                    throw new InvalidOperationException($"Unexpected Int32 decimal spill column {kind}.");
+            }
+            return new Int32Array(new ArrowBuffer(data),
+                validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), length, nullCount, 0);
+        }
+
+        private IArrowArray BuildInt64Column(GroupSum[] rows, int start, int length, int kind)
+        {
+            byte[] data = new byte[checked(length * sizeof(long))];
+            var dst = MemoryMarshal.Cast<byte, long>(data.AsSpan());
+            byte[]? validity = null;
+            int nullCount = 0;
+            switch (kind)
+            {
+                case 0:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        ref readonly var key = ref rows[start + i].Key;
+                        if ((key.Valid & 1) == 0) { validity ??= InitValidity(length, i); nullCount++; }
+                        else { if (validity is not null) SetBit(validity, i); dst[i] = key.Left; }
+                    }
+                    break;
+                case 1:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        ref readonly var key = ref rows[start + i].Key;
+                        if ((key.Valid & 2) == 0) { validity ??= InitValidity(length, i); nullCount++; }
+                        else { if (validity is not null) SetBit(validity, i); dst[i] = key.Right; }
+                    }
+                    break;
+                case 2:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        ref readonly var group = ref rows[start + i];
+                        if (group.Present == 0) { validity ??= InitValidity(length, i); nullCount++; }
+                        else
+                        {
+                            if (validity is not null) SetBit(validity, i);
+                            dst[i] = unchecked((long)group.Total.Low);
+                        }
+                    }
+                    break;
+                case 3:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        dst[i] = unchecked((long)(rows[start + i].Total.Low >> 64));
+                    }
+                    break;
+                case 4:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        dst[i] = rows[start + i].Total.High;
+                    }
+                    break;
+                default:
+                    for (int i = 0; i < length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        dst[i] = rows[start + i].Present;
+                    }
+                    break;
+            }
+            return new Int64Array(new ArrowBuffer(data),
+                validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), length, nullCount, 0);
+        }
+
+        private static byte[] InitValidity(int length, int validPrefix)
+        {
+            var bitmap = new byte[(length + 7) >> 3];
+            int fullBytes = validPrefix >> 3;
+            if (fullBytes > 0) bitmap.AsSpan(0, fullBytes).Fill(0xFF);
+            int remainder = validPrefix & 7;
+            if (remainder > 0) bitmap[fullBytes] = (byte)((1 << remainder) - 1);
+            return bitmap;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void SetBit(byte[] bitmap, int index) =>
+            bitmap[index >> 3] |= (byte)(1 << (index & 7));
     }
 }

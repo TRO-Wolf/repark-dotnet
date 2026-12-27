@@ -76,4 +76,68 @@ public sealed partial class PairDecimalGroupTests
         Assert.Equal(19, metrics!.SpillRuns);
         AssertCleanSpill(metrics);
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BatchCachedMergeAndDirectPageBuilderPreserveBitBoundariesAndMixedSignSums(bool withCount)
+    {
+        // Exercise InitValidity byte boundaries (indices 0, 7, 8, 9, 15, 16, last),
+        // multi-page cursor reloads (> 2048 rows/run transitioning between null-free and nullable pages),
+        // and compact Int32 runs merging with narrow Int64 and wide >Int128 runs for the same keys.
+        const int size = 2100;
+        var options = SpillOptions with { MaxStateRows = size, BatchSize = 257, MaxMemoryBytes = 16 << 20 };
+        var rows = new (long? A, long? B, Int128? Value)[size * 9];
+        for (int run = 0; run < 9; run++)
+        {
+            int baseIdx = run * size;
+            for (int k = 0; k < size; k++)
+            {
+                long? a = k switch
+                {
+                    0 => null,
+                    7 => -7,
+                    8 => null,
+                    9 => 9,
+                    15 => int.MinValue,
+                    16 => int.MaxValue,
+                    2099 => run == 8 ? (long)int.MaxValue + 1 : 2099,
+                    _ => k
+                };
+                long? b = withCount ? null : k switch
+                {
+                    0 => null,
+                    7 => null,
+                    8 => 8,
+                    9 => null,
+                    15 => int.MaxValue,
+                    16 => int.MinValue,
+                    2099 => run == 8 ? (long)int.MinValue - 1 : -2099,
+                    _ => -k
+                };
+                Int128? v = k switch
+                {
+                    0 => run % 2 == 0 ? null : -1,
+                    7 => null, // all-null group across every run
+                    8 => run < 4 ? int.MinValue : (run == 8 ? (Int128)long.MinValue : -1),
+                    9 => run < 4 ? int.MaxValue : (run == 8 ? Wide : (run == 7 ? -Wide : 5)),
+                    15 => -3, // negative sum only from compact runs
+                    16 => run == 8 ? (long)int.MaxValue + 100 : int.MaxValue,
+                    2050 => run == 0 ? null : 11, // null only in second spill page (> 2048)
+                    2099 => run == 8 ? -42 : 42,
+                    _ => (k + run) % 31 == 0 ? null : (run % 2 == 0 ? k : -k)
+                };
+                rows[baseIdx + k] = (a, b, v);
+            }
+        }
+        Write(true, true, rows);
+        QueryMetrics? metrics = null;
+        var ordinary = options with { BatchDecimalExpressions = false };
+        var reference = withCount ? SumCount(ordinary, _ => { }) : Bind(ordinary, _ => { });
+        var candidate = withCount ? SumCount(options, m => metrics = m) : Bind(options, m => metrics = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        Assert.Equal(Read(reference), Read(candidate));
+        Assert.Equal(10, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
 }

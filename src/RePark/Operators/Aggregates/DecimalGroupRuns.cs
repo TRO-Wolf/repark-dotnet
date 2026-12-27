@@ -33,20 +33,16 @@ internal static partial class RelationalOps
             }
         }
 
-        private sealed class KeyOrder : IComparer<DecimalPairKey>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int CompareKeys(in DecimalPairKey x, in DecimalPairKey y)
         {
-            internal static readonly KeyOrder Instance = new();
-
-            public int Compare(DecimalPairKey x, DecimalPairKey y)
+            if ((x.Valid & y.Valid) == 3)
             {
-                if (x.Valid == 3 && y.Valid == 3)
-                {
-                    int left = x.Left.CompareTo(y.Left);
-                    return left != 0 ? left : x.Right.CompareTo(y.Right);
-                }
-                int order = Nullable.Compare(x.First, y.First);
-                return order != 0 ? order : Nullable.Compare(x.Second, y.Second);
+                int left = x.Left.CompareTo(y.Left);
+                return left != 0 ? left : x.Right.CompareTo(y.Right);
             }
+            int order = Nullable.Compare(x.First, y.First);
+            return order != 0 ? order : Nullable.Compare(x.Second, y.Second);
         }
 
         private struct RowOrder(CancellationToken ct) : IComparer<GroupSum>
@@ -55,7 +51,7 @@ internal static partial class RelationalOps
             public int Compare(GroupSum x, GroupSum y)
             {
                 if ((++comparisons & 4095) == 0) ct.ThrowIfCancellationRequested();
-                return KeyOrder.Instance.Compare(x.Key, y.Key);
+                return CompareKeys(in x.Key, in y.Key);
             }
         }
 
@@ -221,13 +217,14 @@ internal static partial class RelationalOps
         {
             long scratch = 1024L + runs.Count * 512L + pageRows * (long)RowBytes;
             memory.Reserve(scratch);
-            var readers = new List<SortCursor>(runs.Count);
+            var readers = new RunCursor[runs.Count];
+            int opened = 0;
             try
             {
-                foreach (var run in runs)
+                for (int i = 0; i < runs.Count; i++)
                 {
-                    var reader = new SortCursor(run.File, memory);
-                    readers.Add(reader);
+                    var reader = new RunCursor(runs[i].File, memory, WithCount);
+                    readers[opened++] = reader;
                     reader.Load(token);
                 }
                 var outputPages = WithCount
@@ -237,87 +234,170 @@ internal static partial class RelationalOps
             }
             finally
             {
-                foreach (var reader in readers) reader.Dispose();
+                for (int i = 0; i < opened; i++) readers[i].Dispose();
                 memory.Release(scratch);
             }
         }
 
         // Single-key sums often have one partial in nearly every run.
         // Consume all matching heads and select the next key in one pass.
-        private IEnumerable<SortPage> MergeCounts(List<SortCursor> readers, int pageRows, Schema schema,
+        private IEnumerable<SortPage> MergeCounts(RunCursor[] readers, int pageRows, Schema schema,
             ResourceAccount memory)
         {
-            var heads = new DecimalPairKey[readers.Count];
-            int first = -1;
-            for (int i = 0; i < readers.Count; i++)
+            int n = readers.Length;
+            var states = new byte[n]; // 0 = exhausted, 1 = null key, 2 = non-null key
+            var keys = new long[n];
+            byte bestState = 0;
+            long bestKey = 0;
+            for (int i = 0; i < n; i++)
             {
-                if (readers[i].Batch is null) continue;
-                heads[i] = ReadKey(readers[i]);
-                if (first < 0 || KeyOrder.Instance.Compare(heads[i], heads[first]) < 0) first = i;
+                if (!readers[i].HasBatch) continue;
+                byte st = readers[i].ReadSingleKey(out long k);
+                states[i] = st;
+                keys[i] = k;
+                if (bestState == 0 || st < bestState || (st == bestState && k < bestKey))
+                {
+                    bestState = st;
+                    bestKey = k;
+                }
             }
             var groups = new GroupSum[pageRows];
             int used = 0;
-            while (first >= 0)
+            while (bestState != 0)
             {
                 if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
-                var key = heads[first];
-                var group = new GroupSum(key);
-                first = -1;
-                for (int i = 0; i < readers.Count; i++)
+                byte curState = bestState;
+                long curKey = bestKey;
+                var group = new GroupSum(new DecimalPairKey(curKey, 0L, curState == 2 ? (byte)3 : (byte)2));
+                long fastSum = 0;
+                bool usedTotal = false;
+                bestState = 0;
+                bestKey = 0;
+                for (int i = 0; i < n; i++)
                 {
-                    var cursor = readers[i];
-                    if (cursor.Batch is null) continue;
-                    if (heads[i] == key)
+                    byte st = states[i];
+                    if (st == 0) continue;
+                    long k = keys[i];
+                    if (st == curState && k == curKey)
                     {
-                        AddPartial(ref group, cursor.Batch, cursor.Index);
-                        if (++cursor.Index == cursor.Batch.Length) cursor.Load(token);
-                        if (cursor.Batch is null) continue;
-                        heads[i] = ReadKey(cursor);
+                        var cursor = readers[i];
+                        cursor.AddPartial(ref group, ref fastSum, ref usedTotal);
+                        if (++cursor.Index == cursor.Length) cursor.Load(token);
+                        if (!cursor.HasBatch)
+                        {
+                            states[i] = 0;
+                            continue;
+                        }
+                        st = cursor.ReadSingleKey(out k);
+                        states[i] = st;
+                        keys[i] = k;
                     }
-                    if (first < 0 || KeyOrder.Instance.Compare(heads[i], heads[first]) < 0) first = i;
+                    if (bestState == 0 || st < bestState || (st == bestState && k < bestKey))
+                    {
+                        bestState = st;
+                        bestKey = k;
+                    }
                 }
+                if (!usedTotal) group.Total = new DecimalReduction.Total(fastSum, fastSum < 0 ? -1L : 0L);
+                else if (fastSum != 0) group.Total.Add(fastSum);
                 groups[used++] = group;
                 if (used < groups.Length) continue;
                 foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
                 used = 0;
             }
-            foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
-
-            static DecimalPairKey ReadKey(SortCursor cursor) =>
-                new(IntegerKey(cursor.Batch!.Column(0), cursor.Index), 0L);
+            if (used > 0)
+                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
         }
 
         // With two keys, a group may appear in only one run. Advance only
-        // those readers tied for the smallest key.
-        private IEnumerable<SortPage> MergePairs(List<SortCursor> readers, int pageRows, Schema schema,
+        // those readers tied for the smallest key using a small inline min-heap.
+        private IEnumerable<SortPage> MergePairs(RunCursor[] readers, int pageRows, Schema schema,
             ResourceAccount memory)
         {
-            var queue = new PriorityQueue<SortCursor, DecimalPairKey>(readers.Count, KeyOrder.Instance);
-            foreach (var reader in readers)
-                if (reader.Batch is not null) queue.Enqueue(reader, ReadKey(reader));
+            int n = readers.Length;
+            var keys = new DecimalPairKey[n];
+            var heap = new int[n];
+            int heapCount = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (!readers[i].HasBatch) continue;
+                keys[i] = readers[i].ReadPairKey();
+                heap[heapCount] = i;
+                SiftUp(heap, heapCount, keys);
+                heapCount++;
+            }
             var groups = new GroupSum[pageRows];
             int used = 0;
-            while (queue.TryPeek(out var cursor, out var key))
+            while (heapCount > 0)
             {
                 if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
+                int top = heap[0];
+                var key = keys[top];
                 var group = new GroupSum(key);
+                long fastSum = 0;
+                bool usedTotal = false;
                 do
                 {
-                    AddPartial(ref group, cursor.Batch!, cursor.Index);
-                    if (++cursor.Index == cursor.Batch!.Length) cursor.Load(token);
-                    if (cursor.Batch is null) queue.Dequeue();
-                    else queue.DequeueEnqueue(cursor, ReadKey(cursor));
-                } while (queue.TryPeek(out cursor, out var next) && next == key);
+                    var cursor = readers[top];
+                    cursor.AddPartial(ref group, ref fastSum, ref usedTotal);
+                    if (++cursor.Index == cursor.Length) cursor.Load(token);
+                    if (cursor.HasBatch)
+                    {
+                        keys[top] = cursor.ReadPairKey();
+                        SiftDown(heap, heapCount, 0, keys);
+                    }
+                    else
+                    {
+                        heap[0] = heap[--heapCount];
+                        if (heapCount > 0) SiftDown(heap, heapCount, 0, keys);
+                    }
+                } while (heapCount > 0 && keys[top = heap[0]] == key);
+                if (!usedTotal) group.Total = new DecimalReduction.Total(fastSum, fastSum < 0 ? -1L : 0L);
+                else if (fastSum != 0) group.Total.Add(fastSum);
                 groups[used++] = group;
                 if (used < groups.Length) continue;
                 foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
                 used = 0;
             }
-            foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+            if (used > 0)
+                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+        }
 
-            static DecimalPairKey ReadKey(SortCursor cursor) => new(
-                IntegerKey(cursor.Batch!.Column(0), cursor.Index),
-                IntegerKey(cursor.Batch.Column(1), cursor.Index));
+        private static void SiftUp(int[] heap, int index, DecimalPairKey[] keys)
+        {
+            int item = heap[index];
+            ref readonly var itemKey = ref keys[item];
+            while (index > 0)
+            {
+                int parent = (index - 1) >> 1;
+                int parentItem = heap[parent];
+                if (CompareKeys(in itemKey, in keys[parentItem]) >= 0) break;
+                heap[index] = parentItem;
+                index = parent;
+            }
+            heap[index] = item;
+        }
+
+        private static void SiftDown(int[] heap, int count, int index, DecimalPairKey[] keys)
+        {
+            int item = heap[index];
+            ref readonly var itemKey = ref keys[item];
+            int half = count >> 1;
+            while (index < half)
+            {
+                int child = (index << 1) + 1;
+                int right = child + 1;
+                int bestItem = heap[child];
+                if (right < count && CompareKeys(in keys[heap[right]], in keys[bestItem]) < 0)
+                {
+                    child = right;
+                    bestItem = heap[right];
+                }
+                if (CompareKeys(in itemKey, in keys[bestItem]) <= 0) break;
+                heap[index] = bestItem;
+                index = child;
+            }
+            heap[index] = item;
         }
     }
 }
