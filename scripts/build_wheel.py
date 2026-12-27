@@ -115,6 +115,11 @@ def write_inventory(wheel: Path, components: list[dict[str, Any]], rid: str, req
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
+    parser.add_argument(
+        "--no-isolation",
+        action="store_true",
+        help="Build the wheel in the active Python environment without creating an isolated build venv.",
+    )
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -166,8 +171,12 @@ def main() -> None:
         built = stage / "dist"
         env = os.environ.copy()
         env.setdefault("SOURCE_DATE_EPOCH", "315532800")
+        build_cmd = [sys.executable, "-m", "build", "--wheel", "--outdir", str(built)]
+        if args.no_isolation:
+            build_cmd.append("--no-isolation")
+        build_cmd.append(str(stage / "python"))
         subprocess.run(
-            [sys.executable, "-m", "build", "--wheel", "--outdir", str(built), str(stage / "python")],
+            build_cmd,
             check=True,
             env=env,
         )
