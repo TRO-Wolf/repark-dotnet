@@ -209,6 +209,59 @@ public sealed class ParallelIntegerGroupTests
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(19)]
+    public void NullSlotCannotBecomePartOfAConsecutiveRun(int beforeNull)
+    {
+        using var first = Input(false, false, i => i == beforeNull ? null : i < beforeNull ? i : i - 1,
+            _ => 1, length: 65);
+        using var second = Input(false, false, i => i % 64, i => i, length: 256);
+        var options = new EngineOptions(BatchSize: 7);
+        var expected = Run([first, second], options with { FuseMultiAggregate = false }, out _);
+        Assert.Equal("null|1|1", expected[beforeNull]);
+        Assert.Equal(expected, Run([first, second], options, out var metrics));
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void ParallelPreflightSeesBothConsecutiveAndScatteredSlots()
+    {
+        using var first = Input(true, false, i => i < 64 ? i : i + 1, i => i + 7, length: 128);
+        using var second = Input(true, false, i => i * 17 % 129, i => i % 7);
+        var options = new EngineOptions(MaxStateRows: 129) { ExecutionParallelism = 4 };
+        var expected = Run([first, second], options with { FuseMultiAggregate = false }, out _);
+        Assert.Equal(expected, Run([first, second], options, out var metrics));
+        Assert.StartsWith("64|", expected[^1]);
+        Assert.Equal(Rows, metrics.ParallelAggregateRows);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void ConsecutiveKeysAtSignedWrapRemainDistinctAndRespectAdmission()
+    {
+        const int groups = 2050;
+        using var input = Input(true, false, i => unchecked(long.MaxValue - 1023 + i % groups), _ => 1,
+            length: groups * 2);
+        var options = new EngineOptions(MaxStateRows: groups);
+        var expected = Run([input], options with { FuseMultiAggregate = false }, out _);
+        Assert.Equal(expected, Run([input], options, out var measured));
+        Assert.Equal($"{long.MaxValue}|2|2", expected[1023]);
+        Assert.Equal($"{long.MinValue}|2|2", expected[1024]);
+        Assert.Equal(0, measured.CurrentMemoryBytes);
+        var limits = new[]
+        {
+            options with { MaxStateRows = groups - 1 },
+            options with { MaxMemoryBytes = measured.PeakMemoryBytes - 1 }
+        };
+        foreach (var limited in limits)
+        {
+            QueryMetrics? metrics = null;
+            Assert.Throws<StateLimitException>(() => Run([input], limited, out metrics));
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+        }
+    }
+
     private static RecordBatch Input(bool wideKeys, bool narrowValues, Func<int, long?> key, Func<int, long?> value,
         int offset = 0, int length = Rows)
     {

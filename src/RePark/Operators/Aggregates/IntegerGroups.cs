@@ -23,19 +23,40 @@ internal static partial class RelationalOps
         metrics.All(m => m.Order < 0 && (m.Kind == AggregateKind.Count ||
             m.Kind == AggregateKind.Sum && schema[m.Input].DataType is Int32Type or Int64Type));
 
-    // Dictionary values and the optional dense table are indexes into first-seen
-    // state. Neither representation imposes an input-order or key-range promise.
+    // For an initial run of consecutive distinct keys, key - firstKey is the
+    // first-seen slot. A gap or null freezes that prefix. Later keys use the
+    // dictionary without copying or rehashing any part of the prefix.
     private sealed class IntegerReductionStates(ResourceAccount memory, EngineOptions options, int metrics, bool compact)
     {
         internal readonly GroupPages<IntegerReductionGroup> Groups = new();
         internal readonly GroupPages<IntegerReductionValues>? Values = compact ? null : new();
         private readonly Dictionary<long, int> index = [];
+        private long firstKey;
+        private int prefixLength;
         private int nullIndex = -1;
         private int[]? dense;
         private long denseBase;
         private const int DenseLength = 1024;
 
-        internal bool TryFind(long key, out int slot) => index.TryGetValue(key, out slot);
+        // Shared by serial reduction, batch replay and the parallel preflight.
+        // Unsigned offsets keep the full Int64 domain distinct at both extremes.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryDirect(long key, out int slot)
+        {
+            ulong offset = unchecked((ulong)(key - firstKey));
+            if (offset < (uint)prefixLength)
+            {
+                slot = (int)offset;
+                return true;
+            }
+
+            offset = unchecked((ulong)(key - denseBase));
+            slot = dense is not null && offset < DenseLength ? dense[(int)offset] - 1 : -1;
+            return slot >= 0;
+        }
+
+        internal bool TryFind(long key, out int slot) =>
+            TryDirect(key, out slot) || index.TryGetValue(key, out slot);
 
         // A staged parallel batch must be able to admit all new keys before
         // changing any totals. Leave room for Find's optional dense cache too.
@@ -47,12 +68,7 @@ internal static partial class RelationalOps
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal int Find(long key, bool isNull)
         {
-            if (!isNull)
-            {
-                ulong offset = unchecked((ulong)(key - denseBase));
-                if (dense is not null && offset < DenseLength && dense[(int)offset] != 0)
-                    return dense[(int)offset] - 1;
-            }
+            if (!isNull && TryDirect(key, out int slot)) return slot;
             return FindUncached(key, isNull);
         }
 
@@ -63,6 +79,14 @@ internal static partial class RelationalOps
                 if (nullIndex >= 0) return nullIndex;
                 return nullIndex = Add(null);
             }
+            if (prefixLength == Groups.Count && (prefixLength == 0 || key == unchecked(firstKey + prefixLength)))
+            {
+                if (prefixLength == 0) firstKey = key;
+                int next = Add(key);
+                prefixLength++;
+                return next;
+            }
+
             ulong offset = unchecked((ulong)(key - denseBase));
             if (!index.TryGetValue(key, out int slot))
             {
@@ -96,14 +120,11 @@ internal static partial class RelationalOps
         internal int ReduceDense<TKey, TValue>(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values,
             CancellationToken ct) where TKey : struct, IBinaryInteger<TKey> where TValue : struct, IBinaryInteger<TValue>
         {
-            if (dense is not { } slots) return 0;
-            long origin = denseBase;
             for (int row = 0; row < keys.Length; row++)
             {
                 if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                ulong offset = unchecked((ulong)(long.CreateChecked(keys[row]) - origin));
-                if (offset >= (ulong)slots.Length || slots[(int)offset] == 0) return row;
-                ref var group = ref Groups[slots[(int)offset] - 1];
+                if (!TryDirect(long.CreateChecked(keys[row]), out int slot)) return row;
+                ref var group = ref Groups[slot];
                 group.Rows = checked(group.Rows + 1);
                 group.HasSum = true;
                 group.Sum = checked(group.Sum + long.CreateChecked(values[row]));
@@ -132,7 +153,7 @@ internal static partial class RelationalOps
         Func<RecordBatch, CancellationToken, bool>? allMatch = null)
     {
         // Keep compact keys and reductions together without per-group references.
-        // Other count/sum combinations use a separate list of typed arrays.
+        // Other count/sum combinations keep typed arrays at the same slot in Values.
         int sumIndex = System.Array.FindIndex(metrics, m => m.Kind == AggregateKind.Sum);
         bool compact = metrics.All(m => m.Kind == AggregateKind.Count && m.Input < 0 || m.Kind == AggregateKind.Sum) &&
             metrics.Count(m => m.Kind == AggregateKind.Sum) <= 1;
