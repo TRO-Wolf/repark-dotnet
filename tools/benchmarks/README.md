@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [Q17, Q16 and startup study](decimal-spill-sort-startup.md) measures typed decimal spill runs, in-memory sorting and first SQL actions. It includes both 22-query checks and repeats the individual bounded slowdowns.
+
 The [integer grouping study](integer-group-pages.md) compares paged state and direct lookup with the typed Arrow baseline. It includes skewed and sparse controls, first actions, GC and a bounded Q17 spill profile.
 
 The [Wave 5 and Wave 5b in-memory and TA-Lib study](wave5-in-memory-and-ta.md) measures zero-GC `int`-handle hash joins, pooled direct ordered integer and pair probes, L2 bitset pre-filtering with clustered-key caching, unmanaged join match IDs, direct-buffer late Parquet materialization, branchless batch calendar projection, unboxed composite and integer `COUNT(DISTINCT)` grouping, and zero-copy/SIMD `RePark.Ta` windows across paired RAM-backed (`--no-spill`, `A1 → B1 → B2 → A2`) SF 0.1 and SF 0.25 runs on package `0.100.0`.
