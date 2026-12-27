@@ -62,6 +62,34 @@ public sealed class JoinKernelPerfTests : IDisposable
     }
 
     [Theory]
+    [InlineData("left_semi", 10)]
+    [InlineData("left_anti", 20)]
+    public void ExistenceProjectionKeepsEscapedCompositeKeysAndNestedInput(string how, int expected)
+    {
+        string[] keys = ["café \"id\"", "a\\b"];
+        Field Key(string name) => new(name, Int32Type.Default, true);
+        Write("probe", [Key(keys[0]), Key(keys[1]), Key("id")],
+            [Keys(false, [1, 1]), Keys(false, [2, 3]), Keys(false, [10, 20])]);
+        Write("build", [Key(keys[1]), Key("extra"), Key(keys[0])],
+            [Keys(false, [2, 3]), Keys(false, [9, 8]), Keys(false, [1, 1])]);
+        var join = JsonSerializer.SerializeToElement(new
+        {
+            op = "join", how, keys,
+            left = new { op = "scan", name = "p" },
+            right = new { op = "limit", count = 1, input = new { op = "scan", name = "b" } }
+        });
+        var relation = QueryEngine.Bind(join, new Dictionary<string, string>
+        {
+            ["p"] = Path.Combine(root.FullName, "probe"),
+            ["b"] = Path.Combine(root.FullName, "build")
+        }, new EngineOptions());
+        using var result = Assert.Single(relation.Read(default));
+        Assert.Equal(3, result.ColumnCount);
+        Assert.Equal(1, result.Length);
+        Assert.Equal(expected, ((Int32Array)result.Column(2)).GetValue(0));
+    }
+
+    [Theory]
     [InlineData(false, "left_semi")]
     [InlineData(false, "left_anti")]
     [InlineData(true, "left_semi")]

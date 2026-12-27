@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -40,16 +41,41 @@ internal static partial class RelationalOps
         // path never serializes unused payloads from the build side.
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         var input = node.GetProperty("right");
-        var right = existence ? bind(JsonSerializer.SerializeToElement(new
-        {
-            op = "project", input,
-            columns = keyNames.EnumerateArray().Select(RequiredText).Select(name => new { name, expr = new { col = name } })
-        })) : bind(input);
+        var right = bind(existence ? ProjectJoinKeys(input, keyNames) : input);
         var rightKeys = KeyColumns(right.Schema, keyNames);
         if (mode == JoinMode.Right) return RightOuterJoin(left, right, leftKeys, rightKeys, options);
         if (mode == JoinMode.Full) return FullOuterJoin(left, right, leftKeys, rightKeys, options);
         var result = BoundJoin(left, right, leftKeys, rightKeys, mode, options, probeOutput);
         return existence ? result.WithSubsetEstimate(left, mode == JoinMode.Semi ? "left-semi" : "left-anti") : result;
+    }
+
+    // Both the input plan and the validated names are already JSON. Construct
+    // the projection directly to avoid serializer metadata on the first join.
+    private static JsonElement ProjectJoinKeys(JsonElement input, JsonElement names)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { MaxDepth = 64 }))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("op", "project");
+            writer.WritePropertyName("input");
+            input.WriteTo(writer);
+            writer.WriteStartArray("columns");
+            foreach (var name in names.EnumerateArray())
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName("name");
+                name.WriteTo(writer);
+                writer.WriteStartObject("expr");
+                writer.WritePropertyName("col");
+                name.WriteTo(writer);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return JsonElement.Parse(buffer.WrittenSpan);
     }
 
     internal static Relation JoinPrepared(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
