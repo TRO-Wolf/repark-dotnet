@@ -72,6 +72,7 @@ internal static partial class RelationalOps
                 Math.Min(8192, memory.AvailableBytes / 4096));
             int spillRows = Math.Min(pageRows, MaxSpillPageRows);
             GroupSum[] buffer = [];
+            RefillIndex refill = default;
             int count = 0;
             foreach (var batch in input.Read(token))
             {
@@ -89,12 +90,33 @@ internal static partial class RelationalOps
                             if (Compact(allowRefill: true)) AddRun(WriteRun());
                         }
                         var key = new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
-                        ref var item = ref buffer[count++];
-                        item = new GroupSum(key);
+                        int slot = count;
+                        if (refill.Active)
+                        {
+                            slot = refill.Locate(buffer, key, count);
+                            if (slot < 0)
+                            {
+                                // A changing range or a short refill must not
+                                // force a spill before the original buffer fills.
+                                if (refill.Ready(count))
+                                {
+                                    refill.Order(buffer, count, token);
+                                    AddRun(WriteRun());
+                                }
+                                refill = default;
+                                slot = count;
+                            }
+                        }
+                        ref var item = ref buffer[slot];
+                        if (slot == count)
+                        {
+                            item = new GroupSum(key);
+                            count++;
+                        }
                         if (DecimalMath.Read(amounts, row) is { } value)
                         {
                             item.Total.Add(value);
-                            item.Present = 1;
+                            item.Present = checked(item.Present + 1);
                         }
                     }
                     if (!WithCount) resources.RecordOrderedPairDecimal(batch.Length);
@@ -102,7 +124,8 @@ internal static partial class RelationalOps
             }
 
             if (count == 0) yield break;
-            Compact(allowRefill: false);
+            if (refill.Active) refill.Order(buffer, count, token);
+            else Compact(allowRefill: false);
             if (levels.Count == 0)
             {
                 foreach (var page in Pages(buffer, count, pageRows, output, memory)) yield return page.Batch;
@@ -145,7 +168,7 @@ internal static partial class RelationalOps
                 token.ThrowIfCancellationRequested();
                 int refillLimit = allowRefill ? count * 4 / 5 : 0;
                 if (WithCount && count >= 1024 &&
-                    TryCompactRange(buffer.AsSpan(0, count), memory, refillLimit, out int distinct))
+                    TryCompactRange(buffer.AsSpan(0, count), memory, refillLimit, ref refill, out int distinct))
                 {
                     count = distinct;
                     return count > refillLimit;

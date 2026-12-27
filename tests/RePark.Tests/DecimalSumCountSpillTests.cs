@@ -119,6 +119,104 @@ public sealed partial class PairDecimalGroupTests
         AssertCleanSpill(metrics);
     }
 
+    [Theory]
+    [InlineData(long.MinValue)]
+    [InlineData(-750L)]
+    [InlineData(long.MaxValue - 1534)]
+    public void DenseRefillReusesPositionsForLateKeysAndDuplicates(long start)
+    {
+        // A full 1,024-row buffer shrinks to 768 groups. Adding 96 more
+        // distinct keys exceeds the refill threshold on a second raw pass,
+        // but the position map can keep updating the same 864 groups.
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int i = 0; i < 1024; i++)
+            rows.Add((i % 768 == 0 ? null : start + 2 * (i % 768), null, i % 5 == 0 ? null : i));
+        for (int i = 0; i < 4096; i++)
+            rows.Add((start + 2 * (i % 96) + 1, null, i % 7 == 0 ? null : -i));
+        rows.Add((null, null, 33));
+        rows.Add((start, null, 42)); // Just below the first observed key.
+        Write(true, false, rows.ToArray());
+
+        var options = SpillOptions with { BatchSize = 61, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var ordinary = SumCount(options with { BatchDecimalExpressions = false }, _ => { });
+        var optimized = SumCount(options with { MaxSpillBytes = 1 }, m => metrics = m);
+        Assert.True(QueryEngine.SchemaMatches(ordinary.Schema, optimized.Schema));
+        var result = Read(optimized);
+        Assert.Equal(Read(ordinary), result);
+        Assert.Equal(865, result.Count);
+        Assert.Equal(0, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(8192)]
+    public void DenseRefillHandsBackItsTailForNewKeysAndMergesFullRuns(int extra)
+    {
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int i = 0; i < 1024; i++) rows.Add((2 * (i % 768), null, i));
+        // The map reaches its capacity before all 256 free slots have
+        // been used. Give them back without prematurely writing a run.
+        for (int i = 0; i < 256; i++) rows.Add((2 * i + 1, null, -i));
+        for (int i = 0; i < extra; i++)
+        {
+            int row = i % 1536;
+            int key = row < 1024 ? 2 * (row % 768) : 2 * ((row - 1024) % 256) + 1;
+            rows.Add((key, null, i % 5 == 0 ? null : i));
+        }
+        Write(false, false, rows.ToArray());
+        var options = SpillOptions with { MaxStateRows = 1024, BatchSize = 47 };
+        QueryMetrics? metrics = null;
+        var ordinary = SumCount(options with { BatchDecimalExpressions = false }, _ => { }, countFirst: true);
+        var optimized = SumCount(options, m => metrics = m, countFirst: true);
+        Assert.Equal(Read(ordinary), Read(optimized));
+        Assert.Equal(extra > 0, metrics!.SpillRuns > 0);
+        AssertCleanSpill(metrics);
+    }
+
+    [Fact]
+    public void RefilledRangeCannotWrapFromMaximumToMinimumKey()
+    {
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int i = 0; i < 1500; i++) rows.Add((long.MaxValue - i % 700, null, i));
+        rows.Add((long.MinValue, null, 1));
+        rows.Add((long.MinValue + 1, null, null));
+        rows.Add((long.MaxValue, null, -10));
+        Write(true, false, rows.ToArray());
+        var options = SpillOptions with { BatchSize = 39, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var result = Read(SumCount(options, m => metrics = m));
+        Assert.Equal(Read(SumCount(options with { BatchDecimalExpressions = false }, _ => { })), result);
+        Assert.Equal($"{long.MinValue}|1|1", result[0]);
+        Assert.Equal(0, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
+    [Fact]
+    public void RefilledRangeFlushesAtCapacityAcrossCarriesAndHonorsSpillLimit()
+    {
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int pass = 0; pass < 12; pass++)
+        {
+            for (int i = 0; i < 2048; i++) rows.Add((2 * (i % 701), null, i));
+            for (int i = 0; i < 701; i++) rows.Add((2 * i + 1, null, i % 7 == 0 ? null : -i));
+        }
+        Write(false, false, rows.ToArray());
+        var options = SpillOptions with { BatchSize = 113, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var result = Read(SumCount(options, m => metrics = m));
+        Assert.Equal(Read(SumCount(options with { BatchDecimalExpressions = false }, _ => { })), result);
+        Assert.Equal(1402, result.Count);
+        Assert.True(metrics!.SpillRuns > 8);
+        AssertCleanSpill(metrics);
+
+        var tight = options with { MaxSpillBytes = metrics.PeakSpillBytes - 1 };
+        Assert.Throws<StateLimitException>(() => Read(SumCount(tight, m => metrics = m)));
+        AssertCleanSpill(metrics);
+    }
+
     [Fact]
     public void DenseThenSparseAndAllNullRunsKeepFullSignedKeyRange()
     {
