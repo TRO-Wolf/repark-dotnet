@@ -2334,6 +2334,21 @@ class NativeCatalog:
         if metadata_table is not None:
             metadata["metadataTable"] = metadata_table
         frame = session._scan(source, "iceberg", metadata=metadata)
+        if (
+            snapshot_id is None
+            and as_of_ms is None
+            and append_range is None
+            and reference_type != "tag"
+            and isinstance(frame._plan, dict)
+            and isinstance(frame._plan.get("name"), str)
+        ):
+            session._iceberg_live_refs[frame._plan["name"]] = (
+                self,
+                tuple(identifier),
+                ref,
+                reference_type,
+                metadata_table,
+            )
         if predicate is not None:
             frame = frame.filter(predicate)
         return frame if columns is None else frame.select(*columns)

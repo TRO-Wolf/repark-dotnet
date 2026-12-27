@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
 import pyarrow as pa
@@ -31,17 +31,24 @@ from ._fs import sync_directory
 from ._job_checkpoint import arrow_rows, digest, durable_mkdir, encoded, private_json, sync_dir
 from ._streaming_state import (
     StatefulAggPlan,
+    StatefulDedupPlan,
     WatermarkSpec,
     _apply_post_agg_ops,
     build_merge_clause,
+    can_observe_watermark_inline,
     compute_max_event_time_us,
     execute_algebraic_stateful_batch,
+    execute_native_streaming_dedup_step,
+    execute_native_streaming_state_step,
     execute_raw_stateful_batch,
     extract_stateful_agg,
+    extract_stateful_dedup,
     extract_watermark,
     filter_windowed_pre_agg,
     plan_has_aggregate,
+    plan_has_dedup,
     pre_watermark_plan,
+    refresh_static_iceberg_plan,
     replace_watermark,
     stage_and_count,
     substitute_watermark,
@@ -71,7 +78,23 @@ _ALLOWED_SOURCE_OPTIONS: dict[str, frozenset[str]] = {
     "arrow": frozenset({"path", "maxfilespertrigger", "latestfirst"}),
     "json": frozenset({"path", "maxfilespertrigger", "latestfirst"}),
     "csv": frozenset({"path", "maxfilespertrigger", "latestfirst", "header", "sep", "delimiter", "inferschema"}),
-    "iceberg": frozenset({"path", "ref", "startingsnapshotid", "start-snapshot-id", "maxsnapshotspertrigger"}),
+    "iceberg": frozenset(
+        {
+            "path",
+            "ref",
+            "startingsnapshotid",
+            "start-snapshot-id",
+            "startingtimestamp",
+            "starting-timestamp",
+            "maxsnapshotspertrigger",
+            "maxbytespertrigger",
+            "max-bytes-per-trigger",
+            "skipdeletesnapshots",
+            "skip-delete-snapshots",
+            "skipoverwritesnapshots",
+            "skip-overwrite-snapshots",
+        }
+    ),
     "rate": frozenset({"rowspersecond", "rowsperbatch", "numrows"}),
 }
 _ALLOWED_SINK_OPTIONS: dict[str, frozenset[str]] = {
@@ -436,6 +459,49 @@ def _parse_positive_int(value: object, name: str) -> int:
     return value
 
 
+_OptT = TypeVar("_OptT")
+
+
+def _resolve_iceberg_opt(
+    opts: Mapping[str, Any],
+    primary: str,
+    alias: str,
+    parser: Callable[[object, str], _OptT],
+    label: str,
+) -> _OptT | None:
+    has_p = primary in opts
+    has_a = alias in opts
+    if not has_p and not has_a:
+        return None
+    val_p = parser(opts[primary], label) if has_p else None
+    val_a = parser(opts[alias], label) if has_a else None
+    if has_p and has_a and val_p != val_a:
+        raise ValueError(f"Conflicting values for {label} options ({primary!r} vs {alias!r})")
+    return val_p if has_p else val_a
+
+
+def _parse_timestamp_ms(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Expected epoch milliseconds or ISO-8601 timestamp for option {name!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return int(round(dt.timestamp() * 1000))
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"Expected nonempty timestamp for option {name!r}")
+        if text.lstrip("-").isdigit():
+            return int(text)
+        normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(round(dt.timestamp() * 1000))
+    raise ValueError(f"Expected epoch milliseconds or ISO-8601 timestamp for option {name!r}, got {value!r}")
+
+
 def _parse_positive_float(value: object, name: str) -> float:
     if isinstance(value, bool):
         raise ValueError(f"Expected a positive number for option {name!r}")
@@ -729,6 +795,35 @@ def _is_strict_append_snapshot(snap: Mapping[str, Any]) -> bool:
     return True
 
 
+def _snapshot_added_bytes(snap: Mapping[str, Any]) -> int:
+    summary = snap.get("summary")
+    if isinstance(summary, Mapping):
+        raw = summary.get("added-files-size")
+        if raw is not None:
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def _classify_iceberg_snapshot(
+    snap: Mapping[str, Any], *, skip_deletes: bool, skip_overwrites: bool
+) -> Literal["append", "skip"]:
+    if _is_strict_append_snapshot(snap):
+        return "append"
+    op = str(snap.get("operation") or "").lower()
+    if op == "delete" and skip_deletes:
+        return "skip"
+    if op == "overwrite" and skip_overwrites:
+        return "skip"
+    from .iceberg import IcebergConflict
+
+    raise IcebergConflict(
+        f"Streaming Iceberg source does not support non-append snapshot {snap['snapshot_id']} ({snap.get('operation')})"
+    )
+
+
 def _validate_iceberg_remote_journal(catalog: NativeCatalog) -> None:
     if catalog._remote_json is None:
         return
@@ -827,11 +922,25 @@ class DataStreamReader:
                 raise ValueError("Iceberg streaming source schema is defined by the catalog table")
             resolved_path = _canonical_iceberg_identifier(self._session, path.strip())
             ref = str(opts.get("ref", "main"))
-            if "startingsnapshotid" in opts or "start-snapshot-id" in opts:
-                raw_start = opts.get("startingsnapshotid", opts.get("start-snapshot-id"))
-                _parse_positive_int(raw_start, "startingSnapshotId")
+            start_snap = _resolve_iceberg_opt(
+                opts, "startingsnapshotid", "start-snapshot-id", _parse_positive_int, "startingSnapshotId"
+            )
+            start_ts = _resolve_iceberg_opt(
+                opts, "startingtimestamp", "starting-timestamp", _parse_timestamp_ms, "startingTimestamp"
+            )
+            if start_snap is not None and start_ts is not None:
+                raise ValueError("startingSnapshotId and startingTimestamp cannot both be specified")
             if "maxsnapshotspertrigger" in opts:
                 _parse_positive_int(opts["maxsnapshotspertrigger"], "maxSnapshotsPerTrigger")
+            _resolve_iceberg_opt(
+                opts, "maxbytespertrigger", "max-bytes-per-trigger", _parse_positive_int, "maxBytesPerTrigger"
+            )
+            _resolve_iceberg_opt(
+                opts, "skipdeletesnapshots", "skip-delete-snapshots", _parse_bool, "skipDeleteSnapshots"
+            )
+            _resolve_iceberg_opt(
+                opts, "skipoverwritesnapshots", "skip-overwrite-snapshots", _parse_bool, "skipOverwriteSnapshots"
+            )
             resolved_schema = self._session.read.iceberg(resolved_path, ref=None if ref == "main" else ref).schema
         elif fmt in _FILE_FORMATS:
             if path is None:
@@ -1082,7 +1191,21 @@ class DataStreamWriter:
 
         watermark = extract_watermark(self._frame._plan)
         stateful_agg = extract_stateful_agg(self._frame._plan, session, watermark)
+        stateful_dedup = extract_stateful_dedup(self._frame._plan, session, watermark)
         has_agg = stateful_agg is not None or plan_has_aggregate(self._frame._plan, session)
+        has_dedup = stateful_dedup is not None or plan_has_dedup(self._frame._plan)
+        if has_agg and has_dedup:
+            raise NotImplementedError(
+                "Combining streaming aggregation and streaming deduplication in one query is not supported"
+            )
+        if has_dedup and stateful_dedup is None:
+            raise NotImplementedError(
+                "Streaming deduplication must be a top-level operator (with optional stateless post-ops)"
+            )
+        if stateful_dedup is not None and self._output_mode == "complete":
+            raise ValueError(
+                "Complete output mode is not supported for streaming dropDuplicates; use 'append' or 'update'"
+            )
         if self._output_mode == "append" and has_agg:
             if watermark is None or stateful_agg is None or stateful_agg.window_col is None:
                 raise ValueError(
@@ -1167,6 +1290,7 @@ class DataStreamWriter:
             default_csv_header=self._default_csv_header,
             watermark=watermark,
             stateful_agg=stateful_agg,
+            stateful_dedup=stateful_dedup,
             merge_keys=merge_keys,
         )
         query._start()
@@ -1197,6 +1321,7 @@ class StreamingQuery:
         default_csv_header: bool = True,
         watermark: WatermarkSpec | None = None,
         stateful_agg: StatefulAggPlan | None = None,
+        stateful_dedup: StatefulDedupPlan | None = None,
         merge_keys: tuple[str, ...] = (),
     ) -> None:
         self._session = session
@@ -1217,6 +1342,7 @@ class StreamingQuery:
         self._default_csv_header = default_csv_header
         self._watermark = watermark
         self._stateful_agg = stateful_agg
+        self._stateful_dedup = stateful_dedup
         self._merge_keys = merge_keys
         self._watermark_us: int | None = None
         self._watermark_field_type: pa.DataType | None = None
@@ -1383,7 +1509,10 @@ class StreamingQuery:
 
     @property
     def _uses_incremental_state(self) -> bool:
-        return self._stateful_agg is not None and self._output_mode in ("update", "append")
+        return (self._stateful_agg is not None or self._stateful_dedup is not None) and self._output_mode in (
+            "update",
+            "append",
+        )
 
     @property
     def _uses_state_dir(self) -> bool:
@@ -1400,11 +1529,42 @@ class StreamingQuery:
         }
         if self._source_spec.format == "iceberg":
             source_meta["ref"] = str(self._source_spec.options.get("ref", "main"))
-            raw_start = self._source_spec.options.get(
-                "startingsnapshotid", self._source_spec.options.get("start-snapshot-id")
+            start_snap = _resolve_iceberg_opt(
+                self._source_spec.options,
+                "startingsnapshotid",
+                "start-snapshot-id",
+                _parse_positive_int,
+                "startingSnapshotId",
             )
-            if raw_start is not None:
-                source_meta["startingSnapshotId"] = _parse_positive_int(raw_start, "startingSnapshotId")
+            if start_snap is not None:
+                source_meta["startingSnapshotId"] = start_snap
+            start_ts = _resolve_iceberg_opt(
+                self._source_spec.options,
+                "startingtimestamp",
+                "starting-timestamp",
+                _parse_timestamp_ms,
+                "startingTimestamp",
+            )
+            if start_ts is not None:
+                source_meta["startingTimestampMs"] = start_ts
+            skip_del = _resolve_iceberg_opt(
+                self._source_spec.options,
+                "skipdeletesnapshots",
+                "skip-delete-snapshots",
+                _parse_bool,
+                "skipDeleteSnapshots",
+            )
+            if skip_del is True:
+                source_meta["skipDeleteSnapshots"] = True
+            skip_ow = _resolve_iceberg_opt(
+                self._source_spec.options,
+                "skipoverwritesnapshots",
+                "skip-overwrite-snapshots",
+                _parse_bool,
+                "skipOverwriteSnapshots",
+            )
+            if skip_ow is True:
+                source_meta["skipOverwriteSnapshots"] = True
         sink_meta: dict[str, Any] = {
             "format": self._sink_format,
             "target": self._sink_target,
@@ -1434,6 +1594,15 @@ class StreamingQuery:
                 "algebraic": agg.algebraic,
                 "preAggSchema": [
                     {"name": f.name, "type": str(f.type), "nullable": f.nullable} for f in agg.pre_agg_schema
+                ],
+            }
+        if self._stateful_dedup is not None and self._uses_incremental_state:
+            dedup = self._stateful_dedup
+            meta["statefulDedup"] = {
+                "keys": list(dedup.keys),
+                "withinWatermark": dedup.within_watermark,
+                "preDedupSchema": [
+                    {"name": f.name, "type": str(f.type), "nullable": f.nullable} for f in dedup.pre_dedup_schema
                 ],
             }
         return meta
@@ -1871,8 +2040,79 @@ class StreamingQuery:
                 if "maxsnapshotspertrigger" in opts
                 else None
             )
-            if self._last_iceberg_snapshot is None:
-                if max_snaps is None:
+            max_bytes = _resolve_iceberg_opt(
+                opts, "maxbytespertrigger", "max-bytes-per-trigger", _parse_positive_int, "maxBytesPerTrigger"
+            )
+            skip_deletes = bool(
+                _resolve_iceberg_opt(
+                    opts, "skipdeletesnapshots", "skip-delete-snapshots", _parse_bool, "skipDeleteSnapshots"
+                )
+                or False
+            )
+            skip_overwrites = bool(
+                _resolve_iceberg_opt(
+                    opts, "skipoverwritesnapshots", "skip-overwrite-snapshots", _parse_bool, "skipOverwriteSnapshots"
+                )
+                or False
+            )
+            start_ts_ms = _resolve_iceberg_opt(
+                opts, "startingtimestamp", "starting-timestamp", _parse_timestamp_ms, "startingTimestamp"
+            )
+
+            anchor_snap: int | None = self._last_iceberg_snapshot
+            if anchor_snap is None and start_ts_ms is not None:
+                first_idx: int | None = None
+                for idx, snap in enumerate(chain):
+                    ts_val = snap.get("timestamp_ms")
+                    if ts_val is not None and int(ts_val) >= start_ts_ms:
+                        first_idx = idx
+                        break
+                if first_idx is None:
+                    return None
+                if first_idx > 0:
+                    anchor_snap = int(chain[first_idx - 1]["snapshot_id"])
+                else:
+                    # Validate chain[0] and subsequent snapshots through _classify_iceberg_snapshot so
+                    # fail-closed skipDeleteSnapshots/skipOverwriteSnapshots and trigger caps are never bypassed.
+                    first_kind = _classify_iceberg_snapshot(
+                        chain[0], skip_deletes=skip_deletes, skip_overwrites=skip_overwrites
+                    )
+                    if first_kind != "append":
+                        return {
+                            "kind": "iceberg",
+                            "tableUuid": table_uuid,
+                            "ref": ref,
+                            "startSnapshotId": None,
+                            "endSnapshotId": int(chain[0]["snapshot_id"]),
+                            "appendRanges": [],
+                        }
+                    cap_idx = len(chain) - 1
+                    if max_snaps is not None:
+                        cap_idx = min(cap_idx, max_snaps - 1)
+                    target_idx = 0
+                    acc_bytes = _snapshot_added_bytes(chain[0])
+                    for i in range(1, cap_idx + 1):
+                        nxt_bytes = _snapshot_added_bytes(chain[i])
+                        if max_bytes is not None and acc_bytes + nxt_bytes > max_bytes:
+                            break
+                        nxt_kind = _classify_iceberg_snapshot(
+                            chain[i], skip_deletes=skip_deletes, skip_overwrites=skip_overwrites
+                        )
+                        if nxt_kind != "append":
+                            # Stop initial bootstrap before the skipped snapshot so the next trigger skips it via appendRanges.
+                            break
+                        acc_bytes += nxt_bytes
+                        target_idx = i
+                    return {
+                        "kind": "iceberg",
+                        "tableUuid": table_uuid,
+                        "ref": ref,
+                        "startSnapshotId": None,
+                        "endSnapshotId": int(chain[target_idx]["snapshot_id"]),
+                    }
+
+            if anchor_snap is None:
+                if max_snaps is None and max_bytes is None:
                     target_snap = head
                 else:
                     # Never chunk initial bootstrap across historical non-append commits.
@@ -1880,7 +2120,20 @@ class StreamingQuery:
                     for idx, snap in enumerate(chain):
                         if not _is_strict_append_snapshot(snap):
                             last_non_append = idx
-                    target_idx = max(last_non_append, min(max_snaps, len(chain)) - 1)
+                    cap_idx = len(chain) - 1
+                    if max_snaps is not None:
+                        cap_idx = min(cap_idx, max_snaps - 1)
+                    if max_bytes is not None:
+                        byte_idx = 0
+                        acc_bytes = _snapshot_added_bytes(chain[0])
+                        for i in range(1, cap_idx + 1):
+                            nxt_bytes = _snapshot_added_bytes(chain[i])
+                            if acc_bytes + nxt_bytes > max_bytes:
+                                break
+                            acc_bytes += nxt_bytes
+                            byte_idx = i
+                        cap_idx = min(cap_idx, byte_idx)
+                    target_idx = max(last_non_append, cap_idx)
                     target_snap = int(chain[target_idx]["snapshot_id"])
                 return {
                     "kind": "iceberg",
@@ -1891,29 +2144,59 @@ class StreamingQuery:
                 }
             anchor_idx: int | None = None
             for idx, snap in enumerate(chain):
-                if int(snap["snapshot_id"]) == self._last_iceberg_snapshot:
+                if int(snap["snapshot_id"]) == anchor_snap:
                     anchor_idx = idx
                     break
             if anchor_idx is None:
                 raise IcebergConflict(
-                    f"Streaming Iceberg source snapshot {self._last_iceberg_snapshot} is no longer in {ref!r} lineage"
+                    f"Streaming Iceberg source snapshot {anchor_snap} is no longer in {ref!r} lineage"
                 )
             pending = chain[anchor_idx + 1 :]
             if not pending:
                 return None
-            selected = pending[:max_snaps] if max_snaps is not None else pending
+            if max_snaps is not None:
+                pending = pending[:max_snaps]
+            selected: list[dict[str, Any]] = []
+            acc_bytes = 0
+            for snap in pending:
+                snap_bytes = _snapshot_added_bytes(snap)
+                if max_bytes is not None and selected and acc_bytes + snap_bytes > max_bytes:
+                    break
+                selected.append(snap)
+                acc_bytes += snap_bytes
+
+            append_ranges: list[list[int]] = []
+            prev_snap_id = anchor_snap
+            seg_start: int | None = None
+            seg_end: int | None = None
+            had_skipped = False
             for snap in selected:
-                if not _is_strict_append_snapshot(snap):
-                    raise IcebergConflict(
-                        f"Streaming Iceberg source does not support non-append snapshot {snap['snapshot_id']} ({snap.get('operation')})"
-                    )
-            return {
+                snap_id = int(snap["snapshot_id"])
+                kind_snap = _classify_iceberg_snapshot(snap, skip_deletes=skip_deletes, skip_overwrites=skip_overwrites)
+                if kind_snap == "append":
+                    if seg_start is None:
+                        seg_start = prev_snap_id
+                    seg_end = snap_id
+                else:
+                    had_skipped = True
+                    if seg_start is not None and seg_end is not None:
+                        append_ranges.append([seg_start, seg_end])
+                        seg_start = None
+                        seg_end = None
+                prev_snap_id = snap_id
+            if seg_start is not None and seg_end is not None:
+                append_ranges.append([seg_start, seg_end])
+
+            offset_payload: dict[str, Any] = {
                 "kind": "iceberg",
                 "tableUuid": table_uuid,
                 "ref": ref,
-                "startSnapshotId": self._last_iceberg_snapshot,
+                "startSnapshotId": anchor_snap,
                 "endSnapshotId": int(selected[-1]["snapshot_id"]),
             }
+            if had_skipped:
+                offset_payload["appendRanges"] = append_ranges
+            return offset_payload
 
         if fmt == "rate":
             if "rowsperbatch" in opts:
@@ -1952,6 +2235,22 @@ class StreamingQuery:
             start_snap = source_offset["startSnapshotId"]
             end_snap = int(source_offset["endSnapshotId"])
             ref = str(source_offset["ref"])
+            if "appendRanges" in source_offset:
+                ranges = source_offset["appendRanges"]
+                if not ranges:
+                    empty_tbl = pa.Table.from_batches([], schema=self._source_spec.schema)
+                    return self._session.createDataFrame(empty_tbl)
+                frames = [
+                    self._session.read.iceberg_appends(
+                        self._source_spec.path,
+                        table_uuid=str(source_offset["tableUuid"]),
+                        after_snapshot_id=int(rng[0]),
+                        through_snapshot_id=int(rng[1]),
+                        ref=ref,
+                    )
+                    for rng in ranges
+                ]
+                return _balanced_union(frames)
             if start_snap is None:
                 return self._session.read.iceberg(self._source_spec.path, snapshot_id=end_snap)
             return self._session.read.iceberg_appends(
@@ -2013,6 +2312,106 @@ class StreamingQuery:
 
     def _incremental_state_file(self, batch_id: int) -> Path:
         return self._checkpoint_dir / "state" / f"state_{batch_id:020d}.arrows"
+
+    def _resolve_wm_field_type(self) -> pa.DataType | None:
+        if self._watermark is None:
+            return None
+        if self._watermark_field_type is None:
+            assert self._frame is not None
+            pre_wm_schema = DataFrame(self._session, pre_watermark_plan(self._frame._plan)).schema
+            self._watermark_field_type = pre_wm_schema.field(self._watermark.event_time).type
+        return self._watermark_field_type
+
+    def _run_native_incremental_state_batch(
+        self,
+        raw_source_frame: DataFrame,
+        *,
+        active_frame_plan: dict[str, Any],
+        active_pre_agg_plan: dict[str, Any],
+        state_path: Path,
+        effective_wm_us: int | None,
+    ) -> tuple[DataFrame, int | None, int | None, int, int, str]:
+        assert self._stateful_agg is not None
+        pre_agg = substitute_stream_source(active_pre_agg_plan, {self._source_spec.source_id: raw_source_frame._plan})
+        pre_wm_concrete: dict[str, Any] | None = None
+        filter_ev_in_step = False
+        if self._watermark is not None:
+            inline_wm = can_observe_watermark_inline(
+                self._stateful_agg.pre_agg_plan,
+                self._watermark.event_time,
+                self._stateful_agg.pre_agg_schema,
+            )
+            if inline_wm:
+                pre_agg = substitute_watermark(pre_agg, None, None, drop_null_event_time=False)
+                filter_ev_in_step = self._stateful_agg.window_col is None
+            else:
+                wm_field_type = self._resolve_wm_field_type()
+                pre_wm_concrete = substitute_stream_source(
+                    pre_watermark_plan(active_frame_plan),
+                    {self._source_spec.source_id: raw_source_frame._plan},
+                )
+                if self._stateful_agg.window_col is not None:
+                    pre_agg = substitute_watermark(pre_agg, None, wm_field_type, drop_null_event_time=True)
+                else:
+                    pre_agg = substitute_watermark(pre_agg, effective_wm_us, wm_field_type, drop_null_event_time=True)
+        prev_state_path = self._state_paths[-1] if self._state_paths else None
+        return execute_native_streaming_state_step(
+            self._session,
+            self._stateful_agg,
+            pre_agg,
+            prev_state_path=prev_state_path,
+            next_state_path=state_path,
+            output_mode=self._output_mode,
+            watermark=self._watermark,
+            effective_watermark_us=effective_wm_us,
+            pre_watermark_concrete_plan=pre_wm_concrete,
+            filter_event_time_in_step=filter_ev_in_step,
+        )
+
+    def _run_native_incremental_dedup_batch(
+        self,
+        raw_source_frame: DataFrame,
+        *,
+        active_frame_plan: dict[str, Any],
+        active_pre_dedup_plan: dict[str, Any],
+        state_path: Path,
+        effective_wm_us: int | None,
+    ) -> tuple[DataFrame, int | None, int | None, int, int, str]:
+        assert self._stateful_dedup is not None
+        pre_dedup = substitute_stream_source(
+            active_pre_dedup_plan, {self._source_spec.source_id: raw_source_frame._plan}
+        )
+        pre_wm_concrete: dict[str, Any] | None = None
+        filter_ev_in_step = False
+        if self._watermark is not None:
+            inline_wm = can_observe_watermark_inline(
+                self._stateful_dedup.pre_dedup_plan,
+                self._watermark.event_time,
+                self._stateful_dedup.pre_dedup_schema,
+            )
+            if inline_wm:
+                pre_dedup = substitute_watermark(pre_dedup, None, None, drop_null_event_time=False)
+                filter_ev_in_step = True
+            else:
+                wm_field_type = self._resolve_wm_field_type()
+                pre_wm_concrete = substitute_stream_source(
+                    pre_watermark_plan(active_frame_plan),
+                    {self._source_spec.source_id: raw_source_frame._plan},
+                )
+                pre_dedup = substitute_watermark(pre_dedup, effective_wm_us, wm_field_type, drop_null_event_time=True)
+        prev_state_path = self._state_paths[-1] if self._state_paths else None
+        return execute_native_streaming_dedup_step(
+            self._session,
+            self._stateful_dedup,
+            pre_dedup,
+            prev_state_path=prev_state_path,
+            next_state_path=state_path,
+            output_mode=self._output_mode,
+            watermark=self._watermark,
+            effective_watermark_us=effective_wm_us,
+            pre_watermark_concrete_plan=pre_wm_concrete,
+            filter_event_time_in_step=filter_ev_in_step,
+        )
 
     def _run_incremental_state_batch(
         self,
@@ -2098,114 +2497,164 @@ class StreamingQuery:
                     "sourceOffset": source_offset,
                     "target": target_info,
                 }
+                assert self._frame is not None
+                active_frame_plan, static_snaps = refresh_static_iceberg_plan(self._session, self._frame._plan)
+                if static_snaps:
+                    offset_doc["staticSnapshots"] = static_snaps
+
                 raw_source_frame: DataFrame | None = None
                 wm_field_type = self._watermark_field_type
                 next_wm_us = self._watermark_us
-                if self._watermark is not None:
-                    assert self._frame is not None
-                    raw_source_frame = self._build_source_frame(source_offset)
-                    pre_wm = substitute_stream_source(
-                        pre_watermark_plan(self._frame._plan),
-                        {self._source_spec.source_id: raw_source_frame._plan},
-                    )
-                    max_ev_us, wm_field_type = compute_max_event_time_us(
-                        self._session, pre_wm, self._watermark.event_time
-                    )
-                    self._watermark_field_type = wm_field_type
-                    if max_ev_us is not None:
-                        cand_wm = max_ev_us - self._watermark.delay_us
-                        next_wm_us = cand_wm if self._watermark_us is None else max(self._watermark_us, cand_wm)
-                    offset_doc["watermarkUs"] = self._watermark_us
-                    offset_doc["nextWatermarkUs"] = next_wm_us
-                    offset_doc["maxEventTimeUs"] = max_ev_us
-
                 verified_state_path: Path | None = None
                 precomputed_emit: DataFrame | None = None
+
                 if self._uses_incremental_state:
-                    if raw_source_frame is None:
-                        raw_source_frame = self._build_source_frame(source_offset)
-                    next_state_frame, emit_frame, pre_agg_rows = self._run_incremental_state_batch(
-                        raw_source_frame,
-                        effective_wm_us=self._watermark_us,
-                        next_wm_us=next_wm_us,
-                        wm_field_type=wm_field_type,
-                    )
+                    raw_source_frame = self._build_source_frame(source_offset)
                     state_path = self._incremental_state_file(batch_id)
-                    state_rows, state_sha = _write_arrow_state_file(state_path, next_state_frame)
+                    if self._stateful_dedup is not None:
+                        active_pre_dedup, _ = refresh_static_iceberg_plan(
+                            self._session,
+                            self._stateful_dedup.pre_dedup_plan,
+                            pinned_snapshots=static_snaps if static_snaps else None,
+                        )
+                        (
+                            emit_frame,
+                            max_ev_us,
+                            next_wm_us,
+                            pre_agg_rows,
+                            state_rows,
+                            state_sha,
+                        ) = self._run_native_incremental_dedup_batch(
+                            raw_source_frame,
+                            active_frame_plan=active_frame_plan,
+                            active_pre_dedup_plan=active_pre_dedup,
+                            state_path=state_path,
+                            effective_wm_us=self._watermark_us,
+                        )
+                        state_kind = "dedup"
+                    else:
+                        assert self._stateful_agg is not None
+                        active_pre_agg, _ = refresh_static_iceberg_plan(
+                            self._session,
+                            self._stateful_agg.pre_agg_plan,
+                            pinned_snapshots=static_snaps if static_snaps else None,
+                        )
+                        (
+                            emit_frame,
+                            max_ev_us,
+                            next_wm_us,
+                            pre_agg_rows,
+                            state_rows,
+                            state_sha,
+                        ) = self._run_native_incremental_state_batch(
+                            raw_source_frame,
+                            active_frame_plan=active_frame_plan,
+                            active_pre_agg_plan=active_pre_agg,
+                            state_path=state_path,
+                            effective_wm_us=self._watermark_us,
+                        )
+                        state_kind = "algebraic" if self._stateful_agg.algebraic else "raw"
+                    if self._watermark is not None:
+                        offset_doc["watermarkUs"] = self._watermark_us
+                        offset_doc["nextWatermarkUs"] = next_wm_us
+                        offset_doc["maxEventTimeUs"] = max_ev_us
                     offset_doc["state"] = {
                         "file": state_path.name,
                         "rows": state_rows,
                         "sha256": state_sha,
                         "compacted": True,
-                        "kind": "algebraic" if self._stateful_agg and self._stateful_agg.algebraic else "raw",
+                        "kind": state_kind,
                     }
                     offset_doc["numInputRows"] = pre_agg_rows
                     verified_state_path = state_path
                     precomputed_emit = emit_frame
-                elif self._output_mode == "complete":
-                    raw_frame = (
-                        raw_source_frame if raw_source_frame is not None else self._build_source_frame(source_offset)
-                    )
-                    complete_state_kind: str | None = None
-                    incoming_frame = raw_frame
+                else:
                     if self._watermark is not None:
-                        assert self._frame is not None
-                        if self._stateful_agg is not None and self._stateful_agg.window_col is not None:
-                            pre_agg = substitute_stream_source(
-                                self._stateful_agg.pre_agg_plan, {self._source_spec.source_id: raw_frame._plan}
-                            )
-                            pre_agg = substitute_watermark(pre_agg, None, wm_field_type, drop_null_event_time=True)
-                            pre_agg = filter_windowed_pre_agg(
-                                pre_agg, self._stateful_agg, self._watermark_us, has_watermark=True
-                            )
-                            incoming_frame = DataFrame(self._session, pre_agg)
-                            complete_state_kind = "windowedPreAgg"
-                        else:
-                            pre_wm_node = substitute_stream_source(
-                                pre_watermark_plan(self._frame._plan),
-                                {self._source_spec.source_id: raw_frame._plan},
-                            )
-                            wm_wrapped: dict[str, Any] = {
-                                "op": "withWatermark",
-                                "input": pre_wm_node,
-                                "eventTime": self._watermark.event_time,
-                                "delayThresholdUs": self._watermark.delay_us,
-                            }
-                            post_wm = substitute_watermark(
-                                wm_wrapped, self._watermark_us, wm_field_type, drop_null_event_time=True
-                            )
-                            incoming_frame = DataFrame(self._session, post_wm)
-                            complete_state_kind = "postWatermark"
-                    compact = len(self._state_paths) >= _STATE_COMPACT_THRESHOLD
-                    state_path = self._state_file(batch_id, compacted=compact)
-                    if compact:
-                        combined = _balanced_union(
-                            [*(self._session.read.arrow(p) for p in self._state_paths), incoming_frame]
+                        raw_source_frame = self._build_source_frame(source_offset)
+                        pre_wm = substitute_stream_source(
+                            pre_watermark_plan(active_frame_plan),
+                            {self._source_spec.source_id: raw_source_frame._plan},
                         )
-                        total_rows, state_sha = _write_arrow_state_file(state_path, combined)
-                        state_meta: dict[str, Any] = {
-                            "file": state_path.name,
-                            "rows": total_rows,
-                            "sha256": state_sha,
-                            "compacted": True,
-                        }
-                        if complete_state_kind is not None:
-                            state_meta["completeStateKind"] = complete_state_kind
-                        offset_doc["state"] = state_meta
-                        offset_doc["numInputRows"] = total_rows
-                    else:
-                        input_rows, state_sha = _write_arrow_state_file(state_path, incoming_frame)
-                        state_meta = {
-                            "file": state_path.name,
-                            "rows": input_rows,
-                            "sha256": state_sha,
-                            "compacted": False,
-                        }
-                        if complete_state_kind is not None:
-                            state_meta["completeStateKind"] = complete_state_kind
-                        offset_doc["state"] = state_meta
-                        offset_doc["numInputRows"] = input_rows
-                    verified_state_path = state_path
+                        max_ev_us, wm_field_type = compute_max_event_time_us(
+                            self._session, pre_wm, self._watermark.event_time
+                        )
+                        self._watermark_field_type = wm_field_type
+                        if max_ev_us is not None:
+                            cand_wm = max_ev_us - self._watermark.delay_us
+                            next_wm_us = cand_wm if self._watermark_us is None else max(self._watermark_us, cand_wm)
+                        offset_doc["watermarkUs"] = self._watermark_us
+                        offset_doc["nextWatermarkUs"] = next_wm_us
+                        offset_doc["maxEventTimeUs"] = max_ev_us
+                    if self._output_mode == "complete":
+                        raw_frame = (
+                            raw_source_frame
+                            if raw_source_frame is not None
+                            else self._build_source_frame(source_offset)
+                        )
+                        complete_state_kind: str | None = None
+                        incoming_frame = raw_frame
+                        if self._watermark is not None:
+                            if self._stateful_agg is not None and self._stateful_agg.window_col is not None:
+                                active_pre_agg, _ = refresh_static_iceberg_plan(
+                                    self._session,
+                                    self._stateful_agg.pre_agg_plan,
+                                    pinned_snapshots=static_snaps if static_snaps else None,
+                                )
+                                pre_agg = substitute_stream_source(
+                                    active_pre_agg, {self._source_spec.source_id: raw_frame._plan}
+                                )
+                                pre_agg = substitute_watermark(pre_agg, None, wm_field_type, drop_null_event_time=True)
+                                pre_agg = filter_windowed_pre_agg(
+                                    pre_agg, self._stateful_agg, self._watermark_us, has_watermark=True
+                                )
+                                incoming_frame = DataFrame(self._session, pre_agg)
+                                complete_state_kind = "windowedPreAgg"
+                            else:
+                                pre_wm_node = substitute_stream_source(
+                                    pre_watermark_plan(active_frame_plan),
+                                    {self._source_spec.source_id: raw_frame._plan},
+                                )
+                                wm_wrapped: dict[str, Any] = {
+                                    "op": "withWatermark",
+                                    "input": pre_wm_node,
+                                    "eventTime": self._watermark.event_time,
+                                    "delayThresholdUs": self._watermark.delay_us,
+                                }
+                                post_wm = substitute_watermark(
+                                    wm_wrapped, self._watermark_us, wm_field_type, drop_null_event_time=True
+                                )
+                                incoming_frame = DataFrame(self._session, post_wm)
+                                complete_state_kind = "postWatermark"
+                        compact = len(self._state_paths) >= _STATE_COMPACT_THRESHOLD
+                        state_path = self._state_file(batch_id, compacted=compact)
+                        if compact:
+                            combined = _balanced_union(
+                                [*(self._session.read.arrow(p) for p in self._state_paths), incoming_frame]
+                            )
+                            total_rows, state_sha = _write_arrow_state_file(state_path, combined)
+                            state_meta: dict[str, Any] = {
+                                "file": state_path.name,
+                                "rows": total_rows,
+                                "sha256": state_sha,
+                                "compacted": True,
+                            }
+                            if complete_state_kind is not None:
+                                state_meta["completeStateKind"] = complete_state_kind
+                            offset_doc["state"] = state_meta
+                            offset_doc["numInputRows"] = total_rows
+                        else:
+                            input_rows, state_sha = _write_arrow_state_file(state_path, incoming_frame)
+                            state_meta = {
+                                "file": state_path.name,
+                                "rows": input_rows,
+                                "sha256": state_sha,
+                                "compacted": False,
+                            }
+                            if complete_state_kind is not None:
+                                state_meta["completeStateKind"] = complete_state_kind
+                            offset_doc["state"] = state_meta
+                            offset_doc["numInputRows"] = input_rows
+                        verified_state_path = state_path
 
                 # Write-ahead offset log is durably committed before any sink write runs.
                 _replace_json(offset_path, _signed_document(offset_doc))
@@ -2217,6 +2666,7 @@ class StreamingQuery:
                     verified_state_path=verified_state_path,
                     precomputed_emit=precomputed_emit,
                     raw_source_frame=raw_source_frame,
+                    active_frame_plan=active_frame_plan,
                 )
                 return True
             finally:
@@ -2233,19 +2683,25 @@ class StreamingQuery:
         verified_state_path: Path | None = None,
         precomputed_emit: DataFrame | None = None,
         raw_source_frame: DataFrame | None = None,
+        active_frame_plan: dict[str, Any] | None = None,
     ) -> None:
         assert self._frame is not None
         source_offset = cast(dict[str, Any], offset_doc["sourceOffset"])
         commit_id = str(offset_doc["commitId"])
         state_dir = self._checkpoint_dir / "state"
+        raw_static_snaps = offset_doc.get("staticSnapshots")
+        pinned_static_snaps: dict[str, int | None] | None = (
+            {str(k): (None if v is None else int(v)) for k, v in raw_static_snaps.items()}
+            if isinstance(raw_static_snaps, Mapping)
+            else ({} if recovering else None)
+        )
+        if active_frame_plan is None:
+            active_frame_plan, _ = refresh_static_iceberg_plan(
+                self._session, self._frame._plan, pinned_snapshots=pinned_static_snaps
+            )
 
         effective_wm_us = cast(int | None, offset_doc.get("watermarkUs"))
-        next_wm_us = cast(int | None, offset_doc.get("nextWatermarkUs"))
-        wm_field_type = self._watermark_field_type
-        if self._watermark is not None and wm_field_type is None:
-            pre_wm_schema = DataFrame(self._session, pre_watermark_plan(self._frame._plan)).schema
-            wm_field_type = pre_wm_schema.field(self._watermark.event_time).type
-            self._watermark_field_type = wm_field_type
+        wm_field_type = self._resolve_wm_field_type()
 
         if self._uses_incremental_state:
             current_state_path = self._verify_offset_state(
@@ -2263,24 +2719,59 @@ class StreamingQuery:
                     if raw_source_frame is not None
                     else self._build_source_frame(source_offset, verify_sizes=recovering)
                 )
-                next_state_frame, batch_result_frame, num_input_rows = self._run_incremental_state_batch(
-                    src,
-                    effective_wm_us=effective_wm_us,
-                    next_wm_us=next_wm_us,
-                    wm_field_type=wm_field_type,
-                )
-                state_rows, state_sha = _write_arrow_state_file(current_state_path, next_state_frame)
-                if (
-                    state_rows != state_info["rows"]
-                    or state_sha != state_info["sha256"]
-                    or num_input_rows != offset_doc.get("numInputRows")
-                ):
-                    offset_doc = {
-                        **offset_doc,
-                        "state": {**state_info, "rows": state_rows, "sha256": state_sha},
-                        "numInputRows": num_input_rows,
-                    }
-                    _replace_json(self._batch_file("offsets", batch_id), _signed_document(offset_doc))
+                # Write recovery's recomputed state to a disposable scratch path so the already-verified
+                # committed state_N.arrows and offsets/N.json SHA-256 are never overwritten in place.
+                recovery_state_path = Path(self._session._temp.name) / f"stream-rec-state-{uuid4().hex}.arrows"
+                try:
+                    if self._stateful_dedup is not None:
+                        active_pre_dedup, _ = refresh_static_iceberg_plan(
+                            self._session,
+                            self._stateful_dedup.pre_dedup_plan,
+                            pinned_snapshots=pinned_static_snaps,
+                        )
+                        (
+                            batch_result_frame,
+                            _rec_max_ev,
+                            _rec_next_wm,
+                            num_input_rows,
+                            state_rows,
+                            _state_sha,
+                        ) = self._run_native_incremental_dedup_batch(
+                            src,
+                            active_frame_plan=active_frame_plan,
+                            active_pre_dedup_plan=active_pre_dedup,
+                            state_path=recovery_state_path,
+                            effective_wm_us=effective_wm_us,
+                        )
+                    else:
+                        assert self._stateful_agg is not None
+                        active_pre_agg, _ = refresh_static_iceberg_plan(
+                            self._session,
+                            self._stateful_agg.pre_agg_plan,
+                            pinned_snapshots=pinned_static_snaps,
+                        )
+                        (
+                            batch_result_frame,
+                            _rec_max_ev,
+                            _rec_next_wm,
+                            num_input_rows,
+                            state_rows,
+                            _state_sha,
+                        ) = self._run_native_incremental_state_batch(
+                            src,
+                            active_frame_plan=active_frame_plan,
+                            active_pre_agg_plan=active_pre_agg,
+                            state_path=recovery_state_path,
+                            effective_wm_us=effective_wm_us,
+                        )
+                finally:
+                    recovery_state_path.unlink(missing_ok=True)
+                if state_rows != state_info["rows"] or num_input_rows != offset_doc.get("numInputRows"):
+                    raise ValueError(
+                        f"Streaming recovery state mismatch at batch {batch_id}: "
+                        f"expected state_rows={state_info['rows']} input_rows={offset_doc.get('numInputRows')}, "
+                        f"got state_rows={state_rows} input_rows={num_input_rows}"
+                    )
                 verified_state_path = current_state_path
         elif self._output_mode == "complete":
             current_state_path = self._verify_offset_state(
@@ -2308,11 +2799,11 @@ class StreamingQuery:
                 )
                 batch_result_frame = _apply_post_agg_ops(agg_df, self._stateful_agg.post_agg_ops)
             elif complete_kind == "postWatermark":
-                concrete_plan = replace_watermark(self._frame._plan, batch_source_frame._plan)
+                concrete_plan = replace_watermark(active_frame_plan, batch_source_frame._plan)
                 batch_result_frame = DataFrame(self._session, concrete_plan)
             else:
                 concrete_plan = substitute_stream_source(
-                    self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
+                    active_frame_plan, {self._source_spec.source_id: batch_source_frame._plan}
                 )
                 if self._watermark is not None:
                     concrete_plan = substitute_watermark(concrete_plan, None, wm_field_type, drop_null_event_time=False)
@@ -2325,7 +2816,7 @@ class StreamingQuery:
             )
             num_input_rows = -1
             concrete_plan = substitute_stream_source(
-                self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
+                active_frame_plan, {self._source_spec.source_id: batch_source_frame._plan}
             )
             if self._watermark is not None:
                 concrete_plan = substitute_watermark(

@@ -61,11 +61,11 @@ internal static partial class RequestDispatch
             await WriteText(output, WorkerMemory(request), token);
             return;
         }
-        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "sqlStatement" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
+        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "sqlStatement" or "streamingStateStep" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "sqlStatement" or "icebergInspect" or "icebergPin" or "icebergCacheControl" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergInitJournal" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "sqlStatement" or "streamingStateStep" or "icebergInspect" or "icebergPin" or "icebergCacheControl" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergInitJournal" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
         if (action == "icebergCacheControl")
@@ -172,7 +172,7 @@ internal static partial class RequestDispatch
             await WriteText(output, SqlPlanner.ParseCatalogQuery(text).ToJsonString(), token);
             return;
         }
-        if (action is not ("execute" or "explain" or "profile" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergReplaceTable" or "icebergDelete" or "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream"))
+        if (action is not ("execute" or "explain" or "profile" or "streamingStateStep" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergReplaceTable" or "icebergDelete" or "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream"))
             throw new ArgumentException($"Unknown action '{action}'.");
         var options = ReadOptions(request["options"]);
         if (action != "icebergRowMutation" && IcebergRequests.HasMergeFields(request))
@@ -242,6 +242,26 @@ internal static partial class RequestDispatch
             compiled = plans is not null && action != "explain"
                 ? plans.Prepare(request, parquetSources, out reused)
                 : JsonSerializer.SerializeToElement(plan = PlanPreparation.Prepare(request, parquetSources));
+        if (action == "streamingStateStep")
+        {
+            var streamingObj = request["streaming"] as JsonObject
+                ?? throw new ArgumentException("streamingStateStep requires a 'streaming' object.");
+            var preparedStreaming = (JsonObject)streamingObj.DeepClone();
+            if (preparedStreaming["watermark"] is JsonObject wmObj && wmObj["preWatermarkPlan"] is JsonObject preWmNode)
+            {
+                var preWmReq = new JsonObject { ["plan"] = preWmNode.DeepClone() };
+                if (request["bindings"] is JsonObject b) preWmReq["bindings"] = b.DeepClone();
+                wmObj["preWatermarkPlan"] = PlanPreparation.Prepare(preWmReq, parquetSources);
+            }
+            var stepResult = QueryEngine.ExecuteStreamingStateStep(
+                compiled,
+                JsonSerializer.SerializeToElement(preparedStreaming),
+                catalog,
+                options,
+                token);
+            await WriteText(output, JsonSerializer.Serialize(stepResult, JsonSerializerOptions.Web), token);
+            return;
+        }
         if (mutation is not null)
         {
             var pins = mutation.IsMerge ? IcebergRequests.MergePins(compiled).ToArray() : null;

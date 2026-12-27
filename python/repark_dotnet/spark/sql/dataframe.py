@@ -328,6 +328,13 @@ class DataFrame:
         return self._wrap(self._frame.distinct())
 
     def dropDuplicates(self, subset: Iterable[str] | None = None) -> DataFrame:
+        if self.isStreaming:
+            if subset is None:
+                return self._wrap(self._frame.drop_duplicates(None))
+            if isinstance(subset, str):
+                raise TypeError("dropDuplicates expects an iterable of column names")
+            keys = list(dict.fromkeys(_core._name(name) for name in subset))
+            return self._wrap(self._frame.drop_duplicates(keys))
         if subset is None:
             return self.distinct()
         if isinstance(subset, str):
@@ -347,6 +354,16 @@ class DataFrame:
         window = Window.partitionBy(*keys).orderBy(keys[0])
         ranked = self.withColumn(rank_name, F.row_number().over(window))
         return ranked.filter(_core.col(rank_name) == 1).drop(rank_name)
+
+    def dropDuplicatesWithinWatermark(self, subset: Iterable[str] | None = None) -> DataFrame:
+        if subset is None:
+            return self._wrap(self._frame.dropDuplicatesWithinWatermark(None))
+        if isinstance(subset, str):
+            raise TypeError("dropDuplicatesWithinWatermark expects an iterable of column names")
+        keys = list(dict.fromkeys(_core._name(name) for name in subset))
+        return self._wrap(self._frame.dropDuplicatesWithinWatermark(keys))
+
+    drop_duplicates_within_watermark = dropDuplicatesWithinWatermark
 
     def orderBy(
         self,

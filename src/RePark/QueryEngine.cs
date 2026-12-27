@@ -179,7 +179,7 @@ public static partial class QueryEngine
         Action<QueryMetrics>? onCompleted) =>
         Bind(plan, sources, options, onCompleted, null);
 
-    private static Relation Bind(JsonElement plan, IReadOnlyDictionary<string, string> sources, EngineOptions options,
+    internal static Relation Bind(JsonElement plan, IReadOnlyDictionary<string, string> sources, EngineOptions options,
         Action<QueryMetrics>? onCompleted, Relation? partitionInput)
     {
         ArgumentNullException.ThrowIfNull(sources);
@@ -316,6 +316,7 @@ public static partial class QueryEngine
                 "slice" => BindSlice(node),
                 "withRowIndex" => BindWithRowIndex(node),
                 "withWatermark" => BindWatermark(node, BindNode(node.GetProperty("input"))),
+                "streamingDeduplicate" => BindStreamingDeduplicate(node, BindNode(node.GetProperty("input"))),
                 "aggregate" or "maskedAggregate" or "sort" or "union" or "intersect" or "except" => RelationalOps.Bind(node, BindNode, options),
                 _ => throw new NotSupportedException($"Unknown plan operator '{op}'.")
             };
@@ -332,6 +333,31 @@ public static partial class QueryEngine
             if (fieldType is not (Apache.Arrow.Types.TimestampType or Apache.Arrow.Types.Date32Type))
                 throw new ArgumentException($"withWatermark eventTime column '{eventTime}' must be a timestamp or date, got '{fieldType.Name}'.");
             return input;
+        }
+
+        Relation BindStreamingDeduplicate(JsonElement node, Relation input)
+        {
+            var keyCols = node.GetProperty("keys").EnumerateArray()
+                .Select(e => e.GetString() ?? throw new ArgumentException("streamingDeduplicate key name cannot be null."))
+                .ToArray();
+            if (keyCols.Length == 0)
+            {
+                foreach (var field in input.Schema.FieldsList)
+                    if (!ArrowValues.IsKeySupported(field.DataType))
+                        throw new NotSupportedException($"Unsupported deduplication key type '{field.DataType.Name}' on column '{field.Name}'.");
+            }
+            else
+            {
+                foreach (string key in keyCols)
+                {
+                    int idx = input.Schema.GetFieldIndex(key, StringComparer.Ordinal);
+                    if (idx < 0) throw new ArgumentException($"Unknown deduplication column '{key}'.");
+                    if (!ArrowValues.IsKeySupported(input.Schema[idx].DataType))
+                        throw new NotSupportedException($"Unsupported deduplication key type '{input.Schema[idx].DataType.Name}' on column '{key}'.");
+                }
+            }
+            return new Relation(input.Schema, _ =>
+                throw new InvalidOperationException("streamingDeduplicate must execute via ExecuteStreamingStateStep."));
         }
 
         Relation BindLimit(JsonElement node) =>
