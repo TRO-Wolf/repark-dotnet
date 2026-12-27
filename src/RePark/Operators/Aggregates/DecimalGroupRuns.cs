@@ -6,27 +6,30 @@ namespace RePark;
 
 internal static partial class RelationalOps
 {
-    // The projected input is exactly (integer, integer, decimal). SUM is
-    // associative in the 192-bit state, so equal keys need no row ordinal.
-    private sealed partial class DecimalPairRuns(Relation input, Schema output, EngineOptions options,
-        CancellationToken token)
+    // The projected input is either (key, key, decimal) or (key, decimal)
+    // for SUM(v) and COUNT(v). CountColumn is the final output ordinal, or
+    // zero for two-key SUM. Exact totals make equal-key merge order immaterial.
+    private sealed partial class DecimalGroupRuns(Relation input, Schema output, EngineOptions options,
+        CancellationToken token, int countColumn = 0)
     {
+        private bool WithCount => countColumn != 0;
+        private int AmountColumn => WithCount ? 1 : 2;
         private const int FanIn = 8;
         // Each reader reserves its run's largest page for the entire merge.
         // Limit the eight simultaneous reader frames without shrinking output batches.
         private const int MaxSpillPageRows = 2048;
-        private static readonly int RowBytes = Unsafe.SizeOf<PairSum>();
+        private static readonly int RowBytes = Unsafe.SizeOf<GroupSum>();
 
-        private struct PairSum(DecimalPairKey key)
+        private struct GroupSum(DecimalPairKey key)
         {
             internal readonly DecimalPairKey Key = key;
             internal DecimalReduction.Total Total;
-            internal bool Present;
+            internal long Present;
 
-            internal void Combine(in PairSum other)
+            internal void Combine(in GroupSum other)
             {
                 Total.Add(other.Total);
-                Present |= other.Present;
+                Present = checked(Present + other.Present);
             }
         }
 
@@ -46,10 +49,10 @@ internal static partial class RelationalOps
             }
         }
 
-        private struct RowOrder(CancellationToken ct) : IComparer<PairSum>
+        private struct RowOrder(CancellationToken ct) : IComparer<GroupSum>
         {
             private int comparisons;
-            public int Compare(PairSum x, PairSum y)
+            public int Compare(GroupSum x, GroupSum y)
             {
                 if ((++comparisons & 4095) == 0) ct.ThrowIfCancellationRequested();
                 return KeyOrder.Instance.Compare(x.Key, y.Key);
@@ -67,15 +70,15 @@ internal static partial class RelationalOps
             int pageRows = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows),
                 Math.Min(8192, memory.AvailableBytes / 4096));
             int spillRows = Math.Min(pageRows, MaxSpillPageRows);
-            PairSum[] buffer = [];
+            GroupSum[] buffer = [];
             int count = 0;
             foreach (var batch in input.Read(token))
             {
                 using (batch)
                 {
                     var left = batch.Column(0);
-                    var right = batch.Column(1);
-                    var amounts = (Decimal128Array)batch.Column(2);
+                    var right = WithCount ? null : batch.Column(1);
+                    var amounts = (Decimal128Array)batch.Column(AmountColumn);
                     for (int row = 0; row < batch.Length; row++)
                     {
                         if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
@@ -84,16 +87,16 @@ internal static partial class RelationalOps
                             if (count == 0) throw new StateLimitException("Decimal pair sum exceeded maxMemoryBytes.");
                             AddRun(WriteRun());
                         }
-                        var key = new DecimalPairKey(IntegerKey(left, row), IntegerKey(right, row));
+                        var key = new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
                         ref var item = ref buffer[count++];
-                        item = new PairSum(key);
+                        item = new GroupSum(key);
                         if (DecimalMath.Read(amounts, row) is { } value)
                         {
                             item.Total.Add(value);
-                            item.Present = true;
+                            item.Present = 1;
                         }
                     }
-                    resources.RecordOrderedPairDecimal(batch.Length);
+                    if (!WithCount) resources.RecordOrderedPairDecimal(batch.Length);
                 }
             }
 
@@ -149,7 +152,7 @@ internal static partial class RelationalOps
                     if (buffer[i].Key == buffer[used - 1].Key) buffer[used - 1].Combine(buffer[i]);
                     else buffer[used++] = buffer[i];
                 }
-                resources.RecordPairDecimalCombined(count - used);
+                if (!WithCount) resources.RecordPairDecimalCombined(count - used);
                 count = used;
             }
 
@@ -199,12 +202,12 @@ internal static partial class RelationalOps
                     reader.Load(token);
                     if (reader.Batch is not null) queue.Enqueue(reader, ReadKey(reader));
                 }
-                var groups = new PairSum[pageRows];
+                var groups = new GroupSum[pageRows];
                 int used = 0;
                 while (queue.TryPeek(out var cursor, out var key))
                 {
                     if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
-                    var group = new PairSum(key);
+                    var group = new GroupSum(key);
                     // Each source run has just one entry per key, including
                     // after consolidation. Consume every tie before emitting.
                     do
@@ -227,8 +230,9 @@ internal static partial class RelationalOps
                 memory.Release(scratch);
             }
 
-            static DecimalPairKey ReadKey(SortCursor cursor) => new(
-                IntegerKey(cursor.Batch!.Column(0), cursor.Index), IntegerKey(cursor.Batch.Column(1), cursor.Index));
+            DecimalPairKey ReadKey(SortCursor cursor) => new(
+                IntegerKey(cursor.Batch!.Column(0), cursor.Index),
+                WithCount ? 0L : IntegerKey(cursor.Batch.Column(1), cursor.Index));
         }
     }
 }

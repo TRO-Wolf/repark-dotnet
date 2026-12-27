@@ -49,7 +49,7 @@ internal static partial class RelationalOps
                 source.Schema[0].DataType is Int32Type or Int64Type &&
                 source.Schema[1].DataType is Int32Type or Int64Type)
             {
-                var runs = new DecimalPairRuns(source, outputSchema, limits, ct);
+                var runs = new DecimalGroupRuns(source, outputSchema, limits, ct);
                 foreach (var batch in runs.Read()) yield return batch;
                 yield break;
             }
@@ -73,6 +73,24 @@ internal static partial class RelationalOps
                     ordering = reductionKeys.Select(i => new SortKey(i, false)).ToArray();
                 }
             }
+            // Preserve run-rich partial aggregation. For scattered keys, reduce
+            // matching decimal SUM/COUNT directly in typed runs instead of
+            // boxing every input row for the general external sort.
+            if (limits.BatchDecimalExpressions && limits.PartialAggregation && limits.FuseMultiAggregate &&
+                limits.MaxStateRows >= 64 && memory.AvailableBytes >= 1 << 20 &&
+                groupKeys is [0] && source.Schema[0].DataType is Int32Type or Int64Type &&
+                reductions is [{ Input: 1, Order: < 0 }, { Input: 1, Order: < 0 }] &&
+                source.Schema[1].DataType is Decimal128Type)
+            {
+                int count = reductions[0].Kind == AggregateKind.Count ? 0 : 1;
+                if (reductions[count].Kind == AggregateKind.Count && reductions[1 - count].Kind == AggregateKind.Sum)
+                {
+                    var runs = new DecimalGroupRuns(source, outputSchema, limits, ct, count + 1);
+                    foreach (var batch in runs.Read()) yield return batch;
+                    yield break;
+                }
+            }
+
             var completed = new List<FinishedGroup>();
             long completedBytes = 0;
             GroupKey current = default;
