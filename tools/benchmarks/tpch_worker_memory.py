@@ -1,4 +1,4 @@
-"""Paired Q18 worker residency diagnostic. The release arm uses its own disposable process."""
+"""Paired TPC-H worker residency diagnostic. The release arm uses its own disposable process."""
 
 from __future__ import annotations
 
@@ -145,6 +145,7 @@ class Trial:
     index: int
     directory: Path | None = None
     client: int | None = None
+    query: int = 18
 
     @property
     def release(self) -> bool:
@@ -153,7 +154,7 @@ class Trial:
 
     def wait(self, stage: str) -> None:
         if self.directory is not None and self.client is not None:
-            tpch.query_barrier(self.directory, f"q18.{self.index}.{stage}", self.client, 2, 120)
+            tpch.query_barrier(self.directory, f"q{self.query}.{self.index}.{stage}", self.client, 2, 120)
 
 
 def sample(
@@ -163,13 +164,14 @@ def sample(
     schema: list[dict[str, object]] | None,
     *,
     trial: Trial,
+    settings: _Settings | None = None,
     warm_repeats: int,
     track_warm_memory: bool,
     memory_mappings: bool = False,
     idle_seconds: float = 0.2,
     pre_release_idle_seconds: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, object]]]:
-    workload = tpch.QUERIES[18]
+    workload = tpch.QUERIES[trial.query]
     spill = root / "spill"
     spill.mkdir(exist_ok=True)
     actions: list[dict[str, object]] = []
@@ -191,7 +193,7 @@ def sample(
             process_start_ticks = counter(reading["memory_mappings"], "expected_process_start_ticks")
         return reading
 
-    with Session(**_SETTINGS, spill_directory=spill, reuse_worker=True) as session:
+    with Session(**(_SETTINGS if settings is None else settings), spill_directory=spill, reuse_worker=True) as session:
         for name in workload.tables:
             session.read.parquet(root / f"{name}.parquet").createOrReplaceTempView(name)
         if cold.worker_pid(session) is not None:
@@ -202,7 +204,9 @@ def sample(
             table, rows, action = cold.query_action(session, workload.sql, ticks)
             schema = tpch.output_schema(table.schema, schema)
             names = table.column_names
-            normalized = tpch.normalize((tuple(row[name] for name in names) for row in rows), names, (), oracle=False)
+            normalized = tpch.normalize(
+                (tuple(row[name] for name in names) for row in rows), names, workload.six_place_results, oracle=False
+            )
             tpch.check(names, normalized, columns, expected)
             actions.append({"kind": "revisit" if revisit else "warm" if index else "first", **action})
             current = cold.worker_pid(session)
@@ -261,6 +265,9 @@ def pre_release_idle_seconds(value: str) -> float:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--query", type=int, choices=sorted(tpch.QUERIES), default=18)
+    parser.add_argument("--max-memory-bytes", type=int, default=tpch.MEMORY_BYTES)
+    parser.add_argument("--max-state-rows", type=int, default=tpch.STATE_ROWS)
     parser.add_argument("--scale-factor", type=float, default=0.01)
     parser.add_argument("--warm-repeats", type=int, default=3)
     parser.add_argument("--track-warm-memory", action="store_true", help="Also sample between intermediate warm calls")
@@ -284,29 +291,35 @@ def main() -> None:
         parser.error("Use the installed wheel on Linux with REPARK_CLI and QENGINE_CLI unset")
     if not 0.001 <= args.scale_factor <= 1 or args.warm_repeats < 1:
         parser.error("Expected SF0.001 through SF1 and at least one warm action")
+    if min(args.max_memory_bytes, args.max_state_rows) < 1:
+        parser.error("Memory and state row limits must be positive")
+    settings = _SETTINGS.copy()
+    settings["max_memory_bytes"] = args.max_memory_bytes
+    settings["max_state_rows"] = args.max_state_rows
     if args.output.exists():
         parser.error("Choose a new output file")
     directory: Path | None = args.synchronize_directory
     if (args.client is None) != (directory is None) or (directory is not None and not directory.is_dir()):
         parser.error("For paired workers supply both --client and an existing --synchronize-directory")
     identity = json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10))
-    workload = tpch.QUERIES[18]
+    workload = tpch.QUERIES[args.query]
     samples = []
     schema = None
     with tempfile.TemporaryDirectory(prefix="repark-dotnet-tpch-memory-") as scratch:
         root = Path(scratch)
         inputs, canonical, generator = tpch.generate(root, args.scale_factor, workload.tables)
-        reference = tpch.oracle_sql(canonical[18], workload)
+        reference = tpch.oracle_sql(canonical[args.query], workload)
         columns, expected = cold.oracle(root, workload, reference)
         try:
             for index in range(4):
-                trial = Trial(index, directory, args.client)
+                trial = Trial(index, directory, args.client, args.query)
                 result, schema = sample(
                     root,
                     columns,
                     expected,
                     schema,
                     trial=trial,
+                    settings=settings,
                     warm_repeats=args.warm_repeats,
                     track_warm_memory=args.track_warm_memory,
                     memory_mappings=args.memory_mappings,
@@ -321,7 +334,7 @@ def main() -> None:
     evidence = {
         "workload": "tpch-worker-memory-v1",
         "verified": True,
-        "query": 18,
+        "query": args.query,
         "synchronized_client": args.client,
         "repark_dotnet": {"package": version("repark-dotnet"), "native_identity": identity},
         "generator": generator,
@@ -332,7 +345,7 @@ def main() -> None:
         "repark_dotnet_sql": workload.sql.strip(),
         "reference_sql": reference,
         "configuration": {
-            **_SETTINGS,
+            **settings,
             "scale_factor": args.scale_factor,
             "warm_repeats": args.warm_repeats,
             "track_warm_memory": args.track_warm_memory,

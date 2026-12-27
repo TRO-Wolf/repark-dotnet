@@ -134,6 +134,14 @@ def test_trials_counterbalance_release_across_orders_and_clients(tmp_path: Path)
             trial.wait("action0")
 
 
+def test_trial_uses_selected_query_for_synchronization(tmp_path: Path) -> None:
+    trial = memory.Trial(0, tmp_path, 1, query=7)
+    (tmp_path / "q7.0.action0.0.ready").touch()
+    trial.wait("action0")
+    assert (tmp_path / "q7.0.action0.1.ready").is_file()
+    assert not (tmp_path / "q18.0.action0.1.ready").exists()
+
+
 def test_mapping_opt_in_orders_identity_rpc_and_mapping_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
 
@@ -216,18 +224,22 @@ def test_idle_bounds_accept_endpoints_and_require_positive_extra_idle() -> None:
         memory.pre_release_idle_seconds("0")
 
 
+@pytest.mark.parametrize("number", [7, 18])
 @pytest.mark.parametrize("extra_idle", [None, 7.0])
 @pytest.mark.parametrize("release", [False, True])
 def test_idle_snapshot_precedes_the_event_and_settled_follows_configured_delay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_idle: float | None, release: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_idle: float | None, release: bool, number: int
 ) -> None:
     events: list[str | tuple[str, float]] = []
+    workload = memory.tpch.QUERIES[number]
     worker = SimpleNamespace(_process=None)
     clean = dict.fromkeys((*memory._CURRENT, *memory._PEAKS), 0)
     view = SimpleNamespace(createOrReplaceTempView=lambda name: None)
 
     class FakeSession:
         def __init__(self, **settings: object) -> None:
+            assert settings["max_memory_bytes"] == 64 << 20
+            assert settings["max_state_rows"] == 32768
             self._worker = worker
             self.read = SimpleNamespace(parquet=lambda path: view)
 
@@ -238,12 +250,14 @@ def test_idle_snapshot_precedes_the_event_and_settled_follows_configured_delay(
             return None
 
         def sql(self, sql: str) -> SimpleNamespace:
+            assert sql == workload.sql
             events.append("profile")
             return SimpleNamespace(profile=lambda: clean)
 
     def query(
         session: Session, sql: str, ticks: int
     ) -> tuple[SimpleNamespace, list[dict[str, object]], dict[str, int]]:
+        assert sql == workload.sql
         worker._process = SimpleNamespace(pid=123)
         events.append("query")
         return SimpleNamespace(column_names=["value"], schema=object()), [], {"start_ns": 1, "end_ns": 2}
@@ -274,7 +288,8 @@ def test_idle_snapshot_precedes_the_event_and_settled_follows_configured_delay(
         ["value"],
         [],
         None,
-        trial=memory.Trial(1 if release else 0),
+        trial=memory.Trial(1 if release else 0, query=number),
+        settings={**memory._SETTINGS, "max_memory_bytes": 64 << 20, "max_state_rows": 32768},
         warm_repeats=1,
         track_warm_memory=False,
         idle_seconds=2,
