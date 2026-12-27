@@ -203,35 +203,6 @@ internal sealed class ParquetParallelScan : IDisposable
         return (int)(bytes / ExtraSlots);
     }
 
-    internal readonly record struct ReadAhead(int Slots, int SlotBytes);
-
-    // Wide fixed-width projections can spend most of a scan waiting for
-    // decimal decoding. Admit only complete batches that fit the same budget
-    // as filtered scans. A native batch is checked again before publication.
-    internal static ReadAhead PlanReadAhead(Schema schema, int batchSize, int parallelism, long available, bool filtered)
-    {
-        if (filtered && FilterSlotBytes(schema, batchSize, parallelism, available) is > 0 and var bytes)
-            return new(ExtraSlots, bytes);
-        if (parallelism < 2 || batchSize is < 4096 or > 16384 || schema.FieldsList.Count is < 4 or > 8)
-            return default;
-        int width = 0;
-        bool decimalColumn = false;
-        foreach (var field in schema.FieldsList)
-        {
-            switch (field.DataType)
-            {
-                case Int32Type or Date32Type: width += 5; break;
-                case Int64Type: width += 9; break;
-                case Decimal128Type: width += 17; decimalColumn = true; break;
-                default: return default;
-            }
-        }
-        if (!decimalColumn) return default;
-        int slot = width * batchSize;
-        long budget = Math.Min(2L << 20, available / 32 / parallelism);
-        return budget < slot ? default : new((int)Math.Min(ExtraSlots, budget / slot), slot);
-    }
-
     internal static bool FitsSlot(RecordBatch batch, int remaining)
     {
         for (int i = 0; i < batch.ColumnCount; i++)
@@ -246,7 +217,7 @@ internal sealed class ParquetParallelScan : IDisposable
     // The driver consumes each job completely before yielding from the next.
     // Workers never access thread-local resources.
     internal IEnumerable<RecordBatch> Read(IEnumerator<ParquetGroup> groups, int[] columns,
-        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, ReadAhead ahead = default)
+        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, int slotBytes = 0)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = new Queue<Job>(parallelism);
@@ -330,7 +301,7 @@ internal sealed class ParquetParallelScan : IDisposable
 
         void Start(FileReader reader)
         {
-            var job = new Job(reader, runs.Current, columns, ahead, resources.ParquetDecoder is not null,
+            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null,
                 resources.ParquetQueue, cancel.Token);
             pending.Enqueue(job);
         }
@@ -345,12 +316,12 @@ internal sealed class ParquetParallelScan : IDisposable
         private readonly ParquetDecoderProfile? profile;
         private readonly ParquetQueueProfile? queueProfile;
 
-        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, ReadAhead ahead, bool profiling,
+        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, bool profiling,
             ParquetQueueProfile? queueProfile, CancellationToken token)
         {
             profile = profiling ? new() : null;
             this.queueProfile = queueProfile;
-            int capacity = 1 + ahead.Slots;
+            int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
             Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
                 new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
             Reader = reader;
@@ -374,7 +345,7 @@ internal sealed class ParquetParallelScan : IDisposable
                             TaskCompletionSource? consumed = null;
                             try
                             {
-                                if (ahead.Slots > 0 && !FitsSlot(batch, ahead.SlotBytes))
+                                if (slotBytes > 0 && !FitsSlot(batch, slotBytes))
                                     consumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
                                 bool written = queueProfile is null
                                     ? Batches.Writer.TryWrite((batch, consumed))

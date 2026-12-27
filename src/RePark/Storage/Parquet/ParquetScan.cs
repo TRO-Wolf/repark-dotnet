@@ -247,12 +247,11 @@ internal static partial class ParquetScan
                             parallelism, decodeSize, snapshot, resources.BufferParquetInput))
                     : null;
                 var readers = sharedReaders ?? localReaders!;
-                var ahead = iceberg is null && grouped == GroupRead.None &&
+                int slotBytes = predicate is not null && iceberg is null && grouped == GroupRead.None &&
                     sharedReaders is null && !coalesce
-                    ? ParquetParallelScan.PlanReadAhead(schema, batchSize, parallelism, resources.AvailableMemoryBytes,
-                        filtered: predicate is not null)
-                    : default;
-                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, ahead);
+                    ? ParquetParallelScan.FilterSlotBytes(schema, batchSize, parallelism, resources.AvailableMemoryBytes)
+                    : 0;
+                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, slotBytes);
                 if (selected is not null) batches = snapshot!.Capture(schema, columns, selected, batches, token);
                 foreach (var batch in batches)
                     yield return iceberg is not null && !QueryEngine.SchemaMatches(schema, batch.Schema)
