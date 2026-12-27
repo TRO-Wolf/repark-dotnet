@@ -27,6 +27,12 @@ The isolated tests use fake workers and procfs fixtures and require no generated
 scripts/iceberg/offline.sh "$PYTHON" -m pytest -q tests/benchmarks/test_tpch_cold_actions.py
 ```
 
+## Worker memory after each action
+
+Add `--worker-residency` to collect Linux `VmRSS` and `VmHWM` immediately after each query action. The `residency` object records bytes, observation start and end times, PID and process start ticks. The diagnostic rechecks identity against the final CPU observation. Missing, malformed or inconsistent counters fail the requested measurement. Without the flag there is no extra read.
+
+The RSS reading estimates the worker's current resident pages. Peak RSS covers the worker's lifetime through that reading. It can include earlier queries, parsing and concurrent activity. Do not sum high-water marks across actions. The status read is outside the action timer and precedes any runtime observer request. Compare the same settings and action counts across builds. Use the [mapping diagnostic](tpch.md#worker-residency) to investigate where resident pages are mapped.
+
 ## Worker runtime totals
 
 Add `--worker-totals` with `--warm-repeats 0` to observe a fresh worker through its first query. Each session makes one [read-only request](../../docs/architecture.md#inspect-a-worker-after-execution) after the final timed action and result validation. The diagnostic checks the original process ID, process scope and nonnegative finite counters. Older wheels can use the default command without this option.

@@ -36,6 +36,31 @@ def write_task(root: Path, tid: int, wait: int) -> None:
     (task / "status").write_text(status())
 
 
+def test_residency_rechecks_identity_and_reports_bytes(tmp_path: Path) -> None:
+    process = tmp_path / "123"
+    process.mkdir()
+    (process / "stat").write_text(stat())
+    (process / "status").write_text(status() + "VmHWM:\t2048 kB\nVmRSS: 127 kB\n")
+    counters = cold.counter_delta(cold.Snapshot(0, 1, None), cold.Snapshot(1, 2, 123, 100, 7), 100)
+    sample = cold.worker_residency(counters, tmp_path)
+    assert sample["read_end_ns"] >= sample["read_start_ns"]
+    assert sample["resident_bytes"] == 127 * 1024
+    assert sample["process_peak_resident_bytes"] == 2 << 20
+    (process / "stat").write_text(stat(started=101))
+    with pytest.raises(ValueError, match="identity changed"):
+        cold.worker_residency(counters, tmp_path)
+
+
+@pytest.mark.parametrize("extra", ["", "VmRSS: 99 kB", "VmRSS: -1 kB", "VmRSS: 1 B", "VmRSS: 2 kB\nVmRSS: 2 kB"])
+def test_residency_rejects_missing_or_invalid_counters(tmp_path: Path, extra: str) -> None:
+    process = tmp_path / "123"
+    process.mkdir()
+    (process / "stat").write_text(stat())
+    (process / "status").write_text("VmHWM: 10 kB\n" + extra)
+    with pytest.raises(ValueError, match="residency|VmRSS"):
+        cold.worker_residency({"after": {"pid": 123, "process_start_ticks": 100}}, tmp_path)
+
+
 def test_proc_cpu_uses_all_process_ticks_and_schedstats_require_enablement(tmp_path: Path) -> None:
     setting = tmp_path / "sys/kernel/sched_schedstats"
     setting.parent.mkdir(parents=True)
@@ -890,6 +915,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         timeout_seconds=2,
         warm_repeats=1,
         worker_totals=worker_totals,
+        worker_residency=False,
         thread_scheduler=thread_scheduler,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
@@ -988,6 +1014,7 @@ def test_separate_runtime_arm_primes_the_observer_and_bounds_each_actual_query(
         timeout_seconds=2,
         warm_repeats=1,
         worker_totals=worker_totals,
+        worker_residency=False,
         thread_scheduler=False,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,

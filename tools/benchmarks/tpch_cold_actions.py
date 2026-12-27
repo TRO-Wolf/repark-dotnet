@@ -600,6 +600,42 @@ def runtime_delta(
     }
 
 
+def worker_residency(counters: dict[str, object], proc: Path = Path("/proc")) -> dict[str, int]:
+    """Read process RSS after the timer and tie it to the final action counter snapshot."""
+    after = counters.get("after")
+    if not isinstance(after, dict):
+        raise ValueError("Missing worker counter boundary")
+    pid, start = after.get("pid"), after.get("process_start_ticks")
+    if type(pid) is not int or pid <= 0 or type(start) is not int or start < 0:
+        raise ValueError("Invalid worker identity")
+    root = proc / str(pid)
+    began = perf_counter_ns()
+    status = (root / "status").read_text()
+    _, verified = stat_counters((root / "stat").read_text())
+    ended = perf_counter_ns()
+    if verified != start:
+        raise ValueError("Worker identity changed during residency observation")
+    values: dict[str, int] = {}
+    for line in status.splitlines():
+        key, separator, text = line.partition(":")
+        if not separator or key not in ("VmRSS", "VmHWM"):
+            continue
+        parts = text.split()
+        if key in values or len(parts) != 2 or parts[1] != "kB" or not parts[0].isdecimal():
+            raise ValueError(f"Malformed {key} in process status")
+        values[key] = int(parts[0]) * 1024
+    if len(values) != 2 or values["VmHWM"] < values["VmRSS"]:
+        raise ValueError("Missing or inconsistent worker residency")
+    return {
+        "pid": pid,
+        "process_start_ticks": start,
+        "read_start_ns": began,
+        "read_end_ns": ended,
+        "resident_bytes": values["VmRSS"],
+        "process_peak_resident_bytes": values["VmHWM"],
+    }
+
+
 class QueryAction(TypedDict):
     start_ns: int
     first_pull_ns: int
@@ -612,6 +648,7 @@ class QueryAction(TypedDict):
     first_pull_counters: dict[str, object]
     action_counters: dict[str, object]
     worker_runtime_delta: NotRequired[RuntimeDelta]
+    residency: NotRequired[dict[str, int]]
 
 
 class RuntimeDiagnostic(TypedDict):
@@ -760,6 +797,8 @@ def session_sample(
                 runtime_delta(baseline, next_baseline)
                 baseline = next_baseline
             table, rows, action = query_action(session, workload.sql, ticks, thread_scheduler=args.thread_scheduler)
+            if args.worker_residency:
+                action["residency"] = worker_residency(action["action_counters"])
             if runtime_deltas:
                 if baseline is None:
                     raise ValueError("Missing runtime baseline")
@@ -847,6 +886,11 @@ def main() -> None:
     parser.add_argument("--no-typed-distinct-count", action="store_true")
     parser.add_argument("--no-fuse-distinct-count", action="store_true")
     parser.add_argument(
+        "--worker-residency",
+        action="store_true",
+        help="Record current and lifetime peak worker RSS after each timed action using Linux procfs.",
+    )
+    parser.add_argument(
         "--worker-totals",
         action="store_true",
         help="Read cumulative JIT and GC totals after the last action. Requires a worker supporting workerRuntime.",
@@ -925,6 +969,8 @@ def main() -> None:
             if key != "output" and (key != "pair_filter_distinct_count" or value)
         },
         "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
+        "residency_scope": "Optional post-action status read outside the timer. VmRSS is current, VmHWM is the "
+        "process lifetime peak through sampling. Both are approximate and can include background activity.",
         "runtime_scope": "Optional process totals through dispatch of the final diagnostic request, including "
         "startup, any parse probes and all actions. No warmup or additional query.",
         "runtime_delta_scope": "Optional separate prestarted_runtime sessions retain the fresh and prestarted controls. "
