@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [decimal spill and semi-join study](decimal-widths-and-semi-joins.md) breaks down Q17 writes, separates Q18 and Q20 schema arrival from first-batch time and compares Q7 and Q8 with and without extra Parquet read-ahead.
+
 The [decimal merge and join replay study](merge-and-join-replay.md) profiles Q17 run generation and merging, measures first SQL actions and explains why we dropped the Q9 and Q21 buffer reuse changes.
 
 The [Q17, Q16 and startup study](decimal-spill-sort-startup.md) measures typed decimal spill runs, in-memory sorting and first SQL actions. It includes both 22-query checks and repeats the individual bounded slowdowns.
