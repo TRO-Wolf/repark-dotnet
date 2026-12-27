@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [decimal run width study](decimal-run-widths.md) measures Q17 and Q20 spill files, separates Q20 accumulation from merging, and explains why we kept the existing sort.
+
 The [dense refill and worker counter study](dense-refill-and-worker-counters.md) compares Q17 with a recurring-key workload, checks Q7 and Q8 with simultaneous clients and measures CPU and resident memory on the same Q9, Q21 and Q20 actions.
 
 The [decimal refill and pair index study](decimal-refill-and-pair-index.md) measures Q17 write volume, Q20 first-batch time and allocation, and Q7 residency across 24 fresh workers.
