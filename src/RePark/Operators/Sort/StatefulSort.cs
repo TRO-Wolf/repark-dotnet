@@ -103,30 +103,14 @@ internal static partial class RelationalOps
                     }
                 }
 
-                int comparisons = 0;
-                var keyArrays = new IArrowArray[keys.Length][];
-                for (int k = 0; k < keys.Length; k++)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    int colIdx = keys[k].Column;
-                    var arr = new IArrowArray[batches.Count];
-                    for (int b = 0; b < batches.Count; b++) arr[b] = batches[b].Column(colIdx);
-                    keyArrays[k] = arr;
-                }
-
                 try
                 {
-                    CollectionsMarshal.AsSpan(indexedRows).Sort((a, b) =>
-                    {
-                        if ((++comparisons & 2047) == 0)
-                            ct.ThrowIfCancellationRequested();
-                        for (int k = 0; k < keys.Length; k++)
-                        {
-                            int order = CompareColumnDirect(keyArrays[k][a.Batch], a.Row, keyArrays[k][b.Batch], b.Row, keys[k]);
-                            if (order != 0) return order;
-                        }
-                        return a.Ordinal.CompareTo(b.Ordinal);
-                    });
+                    var rows = CollectionsMarshal.AsSpan(indexedRows);
+                    if (batches.Count == 1 && keys.All(k => batches[0].Column(k.Column) is
+                        Int32Array { NullCount: 0 } or Int64Array { NullCount: 0 } or StringArray { NullCount: 0 }))
+                        SortSingleBatch(rows, batches[0], keys, ct);
+                    else
+                        SortGeneral(rows, batches, keys, ct);
                 }
                 catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
                 {
@@ -148,6 +132,70 @@ internal static partial class RelationalOps
                     batch.Dispose();
             }
         }
+    }
+
+    // A single non-null batch needs neither batch lookups nor per-comparison
+    // validity probes. Read UTF-8 slices directly and keep source order for ties.
+    private static void SortSingleBatch(Span<(int Batch, int Row, int Ordinal)> rows,
+        RecordBatch batch, SortKey[] keys, CancellationToken ct)
+    {
+        var columns = System.Array.ConvertAll(keys, k => batch.Column(k.Column));
+        int comparisons = 0;
+        rows.Sort((a, b) =>
+        {
+            if ((++comparisons & 2047) == 0) ct.ThrowIfCancellationRequested();
+            for (int k = 0; k < keys.Length; k++)
+            {
+                int order;
+                if (columns[k] is Int64Array longs)
+                {
+                    var values = longs.Values;
+                    order = values[a.Row].CompareTo(values[b.Row]);
+                }
+                else if (columns[k] is Int32Array ints)
+                {
+                    var values = ints.Values;
+                    order = values[a.Row].CompareTo(values[b.Row]);
+                }
+                else
+                {
+                    var strings = (StringArray)columns[k];
+                    var offsets = strings.ValueOffsets;
+                    var data = strings.ValueBuffer.Span;
+                    order = data[offsets[a.Row]..offsets[a.Row + 1]]
+                        .SequenceCompareTo(data[offsets[b.Row]..offsets[b.Row + 1]]);
+                }
+                if (order != 0) return keys[k].Descending ? -Math.Sign(order) : order;
+            }
+            return a.Ordinal.CompareTo(b.Ordinal);
+        });
+    }
+
+    private static void SortGeneral(Span<(int Batch, int Row, int Ordinal)> rows,
+        List<RecordBatch> batches, SortKey[] keys, CancellationToken ct)
+    {
+        int comparisons = 0;
+        var keyArrays = new IArrowArray[keys.Length][];
+        for (int k = 0; k < keys.Length; k++)
+        {
+            ct.ThrowIfCancellationRequested();
+            int colIdx = keys[k].Column;
+            var arr = new IArrowArray[batches.Count];
+            for (int b = 0; b < batches.Count; b++) arr[b] = batches[b].Column(colIdx);
+            keyArrays[k] = arr;
+        }
+
+        rows.Sort((a, b) =>
+        {
+            if ((++comparisons & 2047) == 0)
+                ct.ThrowIfCancellationRequested();
+            for (int k = 0; k < keys.Length; k++)
+            {
+                int order = CompareColumnDirect(keyArrays[k][a.Batch], a.Row, keyArrays[k][b.Batch], b.Row, keys[k]);
+                if (order != 0) return order;
+            }
+            return a.Ordinal.CompareTo(b.Ordinal);
+        });
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
