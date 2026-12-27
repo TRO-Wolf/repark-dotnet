@@ -115,7 +115,7 @@ Use `python -m tools.benchmarks.tpch_worker_memory` on an installed Linux wheel 
 
 The driver checks each action against DuckDB, checks the Arrow schema across sessions and records the selected query and limits. Use the [mapping procedure](worker-mappings-and-threads.md) for paired clients. Give both clients the same query and settings and a fresh synchronization directory. The memory reads and optional pool release run in disposable workers and can affect timing. Use the ordinary matrix to measure latency.
 
-## Memory by phase
+### Memory by phase
 
 Whole-process peaks can occur during input generation. The [Q13 run](isolated-left-replay.md#q13-memory-by-phase) reached about 734 MiB in the generator and 370 MiB during the QEngine phase. For Linux observations, run one driver per supervisor and enable `--memory-phases` on both wheels. Keep the same sampling interval and CPU placement. Use separate fresh directories and avoid using these diagnostic runs as latency gates.
 
