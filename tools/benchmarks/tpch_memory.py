@@ -15,11 +15,10 @@ from tools.benchmarks.compare_tpch import (
     _list,
     _object,
     _unique_object,
-    compare_artifacts,
     load_artifact,
     validate_artifact,
 )
-from tools.benchmarks.run_tpch_matrix import ORDER, check_input_buffer, synchronized_evidence
+from tools.benchmarks.run_tpch_matrix import ORDER, check_matrix_client, synchronized_evidence
 
 
 @dataclass
@@ -138,8 +137,7 @@ def summarize_matrix(benchmark: Path, resources: Path) -> dict[str, object]:
         for artifact in artifacts:
             if reference is None:
                 reference = artifact
-            check_input_buffer(artifact, buffered, label)
-            compare_artifacts(reference, artifact, allow_controls=("buffer_parquet_input",) if buffered else ())
+            check_matrix_client(reference, artifact, label, buffered, plan.get("expect_added_capability"))
         evidence = synchronized_evidence(artifacts)
         groups.add(_int(evidence["process_group"], "process_group", 1))
         workers[label] = evidence["worker_profiles"]

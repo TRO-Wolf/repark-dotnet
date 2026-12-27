@@ -955,19 +955,24 @@ def test_synchronized_clients_require_actions_types_cleanup_and_actual_overlap(f
 
 
 @pytest.mark.parametrize("buffered", [None, "a", "b"])
+@pytest.mark.parametrize("added", [None, "streamingStateStep"])
 def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_separate(
-    tmp_path: Path, buffered: str | None
+    tmp_path: Path, buffered: str | None, added: str | None
 ) -> None:
     matrix = tmp_path / "matrix"
     matrix.mkdir()
     plan: Object = {"synchronize_clients": True, "order": ORDER, "placements": [[0], [1]]}
     if buffered:
         plan["buffer_parquet_input"] = buffered
+    if added:
+        plan["expect_added_capability"] = added
     (matrix / "plan.json").write_text(json.dumps(plan))
     samples: list[tuple[float, int]] = [(0, 0)]
     for index, label in enumerate(ORDER):
         for client in range(2):
             artifact = synchronized_artifact(client * 50_000_000, index * 10)
+            if added and label.startswith("b"):
+                replace(artifact, "repark_dotnet.native_identity.capabilities", ["worker", added])
             if buffered:
                 artifact["buffer_parquet_input"] = label[0] == buffered
             nested(artifact, "queries.1.repark_dotnet.profile")["hostPeakWorkingSetBytes"] = 8192 * (client + 1)
@@ -1007,6 +1012,10 @@ def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_sep
         assert isinstance(profiles, list)
         assert object_value(profiles[0])["host_peak_working_set_bytes"] == peak
     # A mislabeled repeat must fail even if every client on that side agrees.
+    if added:
+        (matrix / "plan.json").write_text(json.dumps({**plan, "expect_added_capability": "other"}))
+        with pytest.raises(ComparisonError, match="capability"):
+            summarize_matrix(matrix, resources)
     plan["buffer_parquet_input"] = "a" if buffered != "a" else "b"
     (matrix / "plan.json").write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="buffer_parquet_input"):
