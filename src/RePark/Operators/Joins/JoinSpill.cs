@@ -64,20 +64,21 @@ internal static partial class RelationalOps
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
-            // Replay is sequential even with multiple scan workers. Smaller
-            // parallel builds regressed with reuse, so only extend it when
-            // every partition exceeds the standard payload index limit.
-            bool reusePayload = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
+            // Sequential replay can refill the link and payload arrays even
+            // when a smaller parallel build benefits from a fresh dictionary.
+            bool reusePayloadIndex = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
                 build.RowCounts.Min() > StandardPayloadIndexLimit;
-            using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
-            PayloadReplayBuffers? buffers = null;
+            using var replay = QueryResources.Current.MemoryAccount("Join partition replay");
+            JoinReplayBuffers? buffers = null;
+            bool canCount = !compact && mode == JoinMode.Inner && rightColumns.Length == 0 &&
+                rightKeys is [0] && options.CompactKeyJoin && options.ArrowJoinSpill &&
+                options.CompactJoinReplay && right.Schema[0].DataType is Int32Type or Int64Type;
             for (int part = 0; part < layout.Count; part++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (probe.Runs[part] is { } leftRun)
                 {
                     var rightRun = build.Runs[part];
-                    using var shared = QueryResources.Current.MemoryAccount("Join partition");
                     // Re-evaluate the original replay limits for each partition.
                     // Credit only the previous index, which can be dropped in full.
                     long headroom = replay.AvailableBytes + replay.HeldBytes;
@@ -87,7 +88,8 @@ internal static partial class RelationalOps
                     int width = 0;
                     bool indexed = fits && mode == JoinMode.Inner && rightRun is not null &&
                         CanIndexPayload(right.Schema, rightKeys, rightColumns, options, rows, headroom, out width);
-                    if (buffers is not null && (!indexed || !buffers.Fits((int)rows)))
+                    bool counted = canCount && fits && rightRun is not null && rows is >= 512 and <= 131_072;
+                    if (buffers is not null && ((!indexed && !counted) || !buffers.Fits((int)rows)))
                     {
                         buffers = null;
                         replay.Release(replay.HeldBytes);
@@ -105,25 +107,18 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
                         }
-                        else if (!compact && mode == JoinMode.Inner && rightRun is not null &&
-                            rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
-                            options.ArrowJoinSpill && options.CompactJoinReplay &&
-                            right.Schema[0].DataType is Int32Type or Int64Type &&
-                            build.RowCounts[part] is >= 512 and <= 131_072 &&
-                            shared.TryReserve(IndexedPayloadBytes(build.RowCounts[part])))
+                        else if (counted && TryReserveCounts((int)rows))
                         {
-                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun, leftKeys[0], schema,
-                                (int)build.RowCounts[part], options, ct)) yield return batch;
+                            buffers ??= JoinReplayBuffers.Create((int)rows, build.RowCounts, 0, options.MaxStateRows, true);
+                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun!, leftKeys[0], schema,
+                                (int)rows, options, ct, buffers)) yield return batch;
                         }
                         else if (indexed)
                         {
                             int count = (int)rows;
-                            if (reusePayload)
-                            {
-                                replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
-                                buffers ??= PayloadReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows);
-                            }
-                            else shared.Reserve(IndexedPayloadBytes(rows));
+                            replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                            buffers ??= JoinReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows,
+                                reusePayloadIndex);
                             foreach (var batch in ProbeIndexedPayload(leftRun, rightRun!, leftKeys, rightKeys,
                                 rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;
@@ -157,6 +152,21 @@ internal static partial class RelationalOps
                 }
                 build.Delete(part);
                 probe.Delete(part);
+            }
+
+            // Preserve optional admission. A failed increase drops the old
+            // table before falling back to ordinary partition replay.
+            bool TryReserveCounts(int count)
+            {
+                long change = IndexedPayloadBytes(count) - replay.HeldBytes;
+                if (change <= 0) replay.Release(-change);
+                else if (!replay.TryReserve(change))
+                {
+                    buffers = null;
+                    replay.Release(replay.HeldBytes);
+                    return false;
+                }
+                return true;
             }
         }
         if (output.Drain() is { } last) yield return last;

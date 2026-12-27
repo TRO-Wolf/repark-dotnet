@@ -394,6 +394,32 @@ public sealed class BufferedInnerJoinTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void CountedReplayPreservesDuplicatesAndReleasesLaterPartitions(bool cancel)
+    {
+        var options = Options with { MaxStateRows = 2048, BatchSize = 8, ExecutionParallelism = 4 };
+        using var input = Run(options, keyOnly: true, pageRows: 2048).GetEnumerator();
+        var rows = new List<long>();
+        while (input.MoveNext())
+        {
+            using var batch = input.Current;
+            rows.AddRange(((Int64Array)batch.Column(0)).Values.ToArray());
+            if (cancel && rows.Count > 80)
+            {
+                stop.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+                break;
+            }
+        }
+        if (cancel) Assert.InRange(rows.Count, 81, 159);
+        else Assert.Equal(Enumerable.Range(0, 40).SelectMany(k => Enumerable.Repeat((long)k, 4)), rows.Order());
+        Assert.True(metrics!.CountedReplayBuildRows > 1024);
+        Assert.Equal(0, metrics.ReusedJoinIndexRows);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void CountedReplayReleasesStateBeforeReturnedOutputIsDisposed(bool cancel)
     {
         var options = Options with { MaxStateRows = 2048, BatchSize = 8 };

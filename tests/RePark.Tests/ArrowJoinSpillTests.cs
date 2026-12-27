@@ -542,11 +542,13 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
             $"Arrow spill allocated {arrowBytes} bytes; scalar spill allocated {scalarBytes} bytes.");
     }
 
-    [Fact]
-    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns(int lanes)
     {
         // Exercise multiple flushes per partition in FixedPartitionBuffers and reused
-        // PayloadReplayBuffers across non-null, mixed-null, all-null and non-null patterns.
+        // JoinReplayBuffers across non-null, mixed-null, all-null and non-null patterns.
         const int rowsPerPart = 900;
         var buildKeys = new Int32Array.Builder();
         var buildVals = new Int64Array.Builder();
@@ -580,14 +582,14 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         var options = ReplayOptions with
         {
             BatchSize = 256, MaxStateRows = 2048, MaxMemoryBytes = 32 << 20,
-            ExecutionParallelism = 1, ParquetParallelism = 1
+            ExecutionParallelism = lanes, ParquetParallelism = lanes
         };
         QueryMetrics? scalar = null, arrow = null;
         var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
         var actual = Snapshot(Bind("inner", options, m => arrow = m));
         Assert.Equal(expected, actual);
         Assert.Equal(8 * rowsPerPart, arrow!.IndexedJoinBuildRows);
-        Assert.True(arrow.ReusedJoinIndexRows > 0);
+        Assert.Equal(lanes == 1 ? 7 * rowsPerPart : 0, arrow.ReusedJoinIndexRows);
         AssertClean(arrow, options);
         AssertClean(scalar, options);
     }

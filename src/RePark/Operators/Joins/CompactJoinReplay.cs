@@ -9,9 +9,9 @@ internal static partial class RelationalOps
     // duplicate. All matches contribute the same probe row, so the count
     // replaces both a per-key list and the objects for every build row.
     private static IEnumerable<RecordBatch> ProbeCountedReplay(SortRun probe, SortRun build, int key,
-        Schema schema, int count, EngineOptions options, CancellationToken ct)
+        Schema schema, int count, EngineOptions options, CancellationToken ct, JoinReplayBuffers buffers)
     {
-        var counts = new Dictionary<long, int>(count);
+        var counts = buffers.Reset<long>(count, out _);
         int remaining = count;
         foreach (var batch in JoinRunBatches(build, ct))
         {
