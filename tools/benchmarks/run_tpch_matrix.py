@@ -59,6 +59,7 @@ class Workload:
     scale_factor: float = 0.1
     queries: tuple[int, ...] = ALL_QUERIES
     batch_size: int = 8192
+    schema_timings: bool = False
 
     def __post_init__(self) -> None:
         if not 0.001 <= self.scale_factor <= 1:
@@ -77,6 +78,7 @@ class Workload:
             ",".join(map(str, self.queries)),
             "--batch-size",
             str(self.batch_size),
+            *(["--schema-timings"] if self.schema_timings else []),
         ]
 
 
@@ -147,6 +149,8 @@ def check_plan(
     """Reject a uniformly wrong mode even if every client agrees."""
     if not isinstance(artifact, dict):
         raise ValueError("Expected a TPC-H report")
+    if artifact.get("schema_timings", False) is not workload.schema_timings:
+        raise ValueError("Unexpected schema_timings in benchmark report")
     batch_size = artifact.get("batch_size", 8192)
     if type(batch_size) is not int or batch_size != workload.batch_size:
         raise ValueError("Unexpected batch_size in benchmark report")
@@ -406,6 +410,9 @@ def main() -> None:
     parser.add_argument("--profile-repeats", type=int, choices=range(1, 129), default=1)
     parser.add_argument("--scale-factor", type=float, default=0.1, help="TPC-H scale from 0.001 to 1 (default 0.1)")
     parser.add_argument("--batch-size", type=int, default=8192, help="RePark .NET logical rows per batch")
+    parser.add_argument(
+        "--schema-timings", action="store_true", help="Time Arrow schema arrival separately from the first batch"
+    )
     parser.add_argument("--queries", help="Ordered comma-separated query numbers (default all 22)")
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:
@@ -414,7 +421,7 @@ def main() -> None:
         parser.error("--synchronize-timeout must be finite and between 0 and 3600 seconds")
     try:
         queries = tuple(map(int, args.queries.split(","))) if args.queries is not None else ALL_QUERIES
-        workload = Workload(args.scale_factor, queries, args.batch_size)
+        workload = Workload(args.scale_factor, queries, args.batch_size, schema_timings=args.schema_timings)
     except ValueError as exc:
         parser.error(str(exc))
     run(args, workload)

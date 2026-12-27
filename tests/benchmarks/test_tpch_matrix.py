@@ -65,6 +65,13 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
     focused = Workload(1.0, (17, 9))
     subset = {**report, "scale_factor": 1.0, "queries": {"17": {}, "9": {}}}
     check_plan(subset, mode, 3, workload=focused)
+    timed = Workload(1.0, (17, 9), schema_timings=True)
+    assert timed.arguments() == [*focused.arguments(), "--schema-timings"]
+    check_plan({**subset, "schema_timings": True}, mode, 3, workload=timed)
+    with pytest.raises(ValueError, match="schema_timings"):
+        check_plan(subset, mode, 3, workload=timed)
+    with pytest.raises(ValueError, match="schema_timings"):
+        check_plan({**subset, "schema_timings": True}, mode, 3, workload=focused)
     large = Workload(1.0, (17, 9), 32768)
     check_plan({**subset, "batch_size": 32768}, mode, 3, workload=large)
     with pytest.raises(ValueError, match="batch_size"):
