@@ -158,7 +158,7 @@ internal sealed partial class ConnectPlan
                 return result;
             }
             if (name is "isnull" or "isnotnull" or "isnan" or "not" or "negative" or
-                "upper" or "lower" or "length" or "trim" or "year" or "month" or "dayofmonth"
+                "upper" or "lower" or "length" or "octet_length" or "trim" or "year" or "month" or "dayofmonth"
                 && function.Arguments.Count == 1)
                 return new() { ["op"] = name == "negative" ? "negate" : name,
                     ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative) };

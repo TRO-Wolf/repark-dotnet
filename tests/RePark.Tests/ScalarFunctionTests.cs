@@ -236,7 +236,7 @@ public sealed class ScalarFunctionTests : IDisposable
     }
 
     [Theory]
-    [InlineData("LENGTH(1)", "string operand")]
+    [InlineData("LENGTH(1)", "string or binary operand")]
     [InlineData("YEAR(text)", "date or timestamp operand")]
     [InlineData("IF(1, 2, 3)", "boolean expression")]
     [InlineData("IF(TRUE, 2, 'string')", "Incompatible scalar types")]

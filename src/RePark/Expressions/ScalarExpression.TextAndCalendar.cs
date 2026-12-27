@@ -1,3 +1,4 @@
+using System.Text;
 using Apache.Arrow.Types;
 using Expr = System.Linq.Expressions.Expression;
 
@@ -9,17 +10,26 @@ internal sealed partial record ScalarExpression
 
     private static ScalarExpression StringFunction(string op, ScalarExpression argument)
     {
+        if (op is "length" or "octet_length")
+        {
+            if (argument.Type is BinaryType || argument.Type is FixedSizeBinaryType and not Decimal128Type)
+                return new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), nameof(BinaryLength), null, argument.Body),
+                    argument.Nullable);
+            if (argument.Type is not (StringType or NullType))
+                throw new ArgumentException($"{op.ToUpperInvariant()} requires a string or binary operand.");
+            string lenMethod = op == "octet_length" ? nameof(OctetLength) : nameof(StringLength);
+            return new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), lenMethod, null,
+                Coerce(argument, StringType.Default)), argument.Nullable);
+        }
         if (argument.Type is not (StringType or NullType))
             throw new ArgumentException($"{op.ToUpperInvariant()} requires a string operand.");
-        IArrowType type = op == "length" ? Int32Type.Default : StringType.Default;
         string method = op switch
         {
-            "length" => nameof(StringLength),
             "upper" => nameof(UpperString),
             "lower" => nameof(LowerString),
             _ => nameof(TrimString)
         };
-        return new(type, Expr.Call(typeof(ScalarExpression), method, null, Coerce(argument, StringType.Default)),
+        return new(StringType.Default, Expr.Call(typeof(ScalarExpression), method, null, Coerce(argument, StringType.Default)),
             argument.Nullable);
     }
 
@@ -30,6 +40,9 @@ internal sealed partial record ScalarExpression
         foreach (var rune in value.EnumerateRunes()) length++;
         return length;
     }
+
+    private static int? OctetLength(string? value) => value is null ? null : Encoding.UTF8.GetByteCount(value);
+    private static int? BinaryLength(byte[]? value) => value?.Length;
 
     private static string? UpperString(string? value) => value is null ? null : UnicodeCasing.Convert(value, upper: true);
     private static string? LowerString(string? value) => value is null ? null : UnicodeCasing.Convert(value, upper: false);

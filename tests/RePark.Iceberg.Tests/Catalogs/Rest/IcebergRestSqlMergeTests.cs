@@ -124,16 +124,74 @@ public sealed class IcebergRestSqlMergeTests
     }
 
     [Fact]
-    public async Task NoSnapshotTargetAndStaleBasesFailBeforeSourceOrPublication()
+    public async Task EmptyNoSnapshotTargetPublishesAndReplaysAndRejectsNonPositiveIds()
     {
         await using var fixture = new RestPublicationFixture();
         using var writer = await fixture.OpenAsync();
-        var empty = fixture.Request() with { Mode = IcebergWriteMode.Overwrite, ExpectedSchemaId = 0, ExpectedSpecId = 0 };
-        await Assert.ThrowsAsync<ArgumentException>(() => writer.SqlMergeAsync(empty, Intent(), NoStage, NoDigest, new()));
-        var head = await Seed(fixture, writer);
-        var request = Request(fixture, head) with { ExpectedSchemaId = 9 };
-        await Assert.ThrowsAsync<IcebergConflictException>(() => writer.SqlMergeAsync(request, Intent(), NoStage, NoDigest, new()));
+        var invalidZero = fixture.Request() with
+        {
+            Mode = IcebergWriteMode.Overwrite, ExpectedSnapshotId = 0, ExpectedSchemaId = 0, ExpectedSpecId = 0
+        };
+        await Assert.ThrowsAsync<ArgumentException>(() => writer.SqlMergeAsync(invalidZero, Intent(), NoStage, NoDigest, new()));
+
+        // Valid MERGE into an empty table (no current snapshot) inserts rows and replays idempotently.
+        var emptyInsert = fixture.Request() with
+        {
+            Mode = IcebergWriteMode.Overwrite, ExpectedSnapshotId = null, ExpectedSchemaId = 0, ExpectedSpecId = 0
+        };
+        var inserted = await writer.SqlMergeAsync(emptyInsert, Intent(), (_, directory, _) =>
+            new(Data(directory, 2), 0, 2) { ReplacedFilePaths = [] }, NoDigest, new());
+        Assert.False(inserted.Unchanged);
+        Assert.Equal(2, inserted.Inserted);
         Assert.Equal(1, fixture.Posts);
+        var replayed = await writer.SqlMergeAsync(emptyInsert, Intent(), NoStage,
+            _ => RestPublicationFixture.InputDigest, new());
+        Assert.Equal(inserted.SnapshotId, replayed.SnapshotId);
+        Assert.Equal(1, fixture.Posts);
+
+        // Once a snapshot exists, expecting null snapshot or wrong schema fails with conflict before staging.
+        var staleEmpty = fixture.Request() with
+        {
+            Mode = IcebergWriteMode.Overwrite, ExpectedSnapshotId = null, ExpectedSchemaId = 0, ExpectedSpecId = 0
+        };
+        await Assert.ThrowsAsync<IcebergConflictException>(() => writer.SqlMergeAsync(staleEmpty, Intent(), NoStage, NoDigest, new()));
+        var wrongSchema = Request(fixture, inserted) with { ExpectedSchemaId = 9 };
+        await Assert.ThrowsAsync<IcebergConflictException>(() => writer.SqlMergeAsync(wrongSchema, Intent(), NoStage, NoDigest, new()));
+        Assert.Equal(1, fixture.Posts);
+    }
+
+    [Fact]
+    public async Task PartitionSpecHistoryAndBucketTransformTargetPublishesMerge()
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        fixture.Mutate(metadata =>
+        {
+            metadata["partition-specs"]!.AsArray().Add(JsonNode.Parse("""
+                {"spec-id":1,"fields":[{"name":"id_bucket","transform":"bucket[8]","source-id":1,"field-id":1000}]}
+                """));
+            metadata["default-spec-id"] = 1;
+            metadata["last-partition-id"] = 1000;
+        });
+        var existingPath = Assert.Single(await fixture.EntriesAsync(head.SnapshotId!.Value)).DataFile.FilePath;
+        var req = fixture.Request() with
+        {
+            Mode = IcebergWriteMode.Overwrite, ExpectedSnapshotId = head.SnapshotId, ExpectedSchemaId = 0, ExpectedSpecId = 1
+        };
+        var receipt = await writer.SqlMergeAsync(req, Intent(), (_, directory, _) =>
+        {
+            var raw = Data(directory, 4);
+            var partitioned = new IcebergStagedData(
+                [raw.Files[0] with { Partition = new Dictionary<int, object?> { [1000] = 3 } }],
+                raw.InputSha256);
+            return new(partitioned, 1, 1) { UpdatedRows = 1, ReplacedFilePaths = [existingPath] };
+        }, NoDigest, new());
+        Assert.Equal(1, receipt.Inserted);
+        Assert.Equal(1, receipt.Updated);
+        var entries = await fixture.EntriesAsync(receipt.SnapshotId!.Value);
+        Assert.Single(entries);
+        Assert.Equal(3, entries[0].DataFile.Partition[1000]);
     }
 
     [Fact]
@@ -178,33 +236,13 @@ public sealed class IcebergRestSqlMergeTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(fixture.Attempts));
     }
 
-    [Theory]
-    [InlineData("storage")]
-    public async Task UnsupportedTargetProfilesFailBeforeSourceOrMutation(string change)
+    [Fact]
+    public async Task UnsupportedTargetProfilesFailBeforeSourceOrMutation()
     {
         await using var fixture = new RestPublicationFixture();
         using var writer = await fixture.OpenAsync();
         var head = await Seed(fixture, writer);
-        fixture.Mutate(metadata =>
-        {
-            if (change == "history-spec")
-                metadata["partition-specs"]!.AsArray().Add(JsonNode.Parse("""{"spec-id":1,"fields":[]}"""));
-            else if (change == "bucket")
-            {
-                metadata["partition-specs"]![0]!["fields"]!.AsArray().Add(JsonNode.Parse("""
-                    {"name":"bucket_id","transform":"bucket[8]","source-id":1,"field-id":1000}
-                    """));
-                metadata["last-partition-id"] = 1000;
-            }
-            else if (change == "sort")
-            {
-                metadata["sort-orders"]!.AsArray().Add(JsonNode.Parse("""
-                    {"order-id":1,"fields":[{"transform":"identity","source-id":1,"direction":"asc","null-order":"nulls-first"}]}
-                    """));
-                metadata["default-sort-order-id"] = 1;
-            }
-            else metadata["properties"]!["write.data.path"] = "s3://other-bucket/data";
-        });
+        fixture.Mutate(metadata => metadata["properties"]!["write.data.path"] = "s3://other-bucket/data");
         int uploads = fixture.Uploads;
         await Assert.ThrowsAsync<NotSupportedException>(() => writer.SqlMergeAsync(Request(fixture, head), Intent(), NoStage, NoDigest, new()));
         Assert.Equal(1, fixture.Posts);

@@ -11,7 +11,7 @@ public sealed partial class SqlPlanner
         At("CONTAINS") || At("STARTSWITH") || At("ENDSWITH") ||
         At("TRY_DIVIDE") || At("COALESCE") || At("NULLIF") || At("IFNULL") || At("NVL") ||
         At("CURRENT_TIMESTAMP") || At("CURRENT_DATE") ||
-        At("LENGTH") || At("UPPER") || At("LOWER") || At("TRIM") || At("LTRIM") || At("RTRIM") ||
+        At("LENGTH") || At("OCTET_LENGTH") || At("UPPER") || At("LOWER") || At("TRIM") || At("LTRIM") || At("RTRIM") ||
         At("REVERSE") || At("INITCAP") || At("REPLACE") || At("REPEAT") ||
         At("INSTR") || At("LOCATE") || At("TRANSLATE") ||
         At("RLIKE") || At("REGEXP_LIKE") || At("REGEXP_REPLACE") || At("REGEXP_EXTRACT") || At("SPLIT") ||
@@ -74,7 +74,7 @@ public sealed partial class SqlPlanner
             return cast;
         }
 
-        if (function is "isnan" or "length" or "upper" or "lower" or "trim" or "year" or "month" or "dayofmonth")
+        if (function is "isnan" or "length" or "octet_length" or "upper" or "lower" or "trim" or "year" or "month" or "dayofmonth")
         {
             var argument = Expression();
             Expect(")");

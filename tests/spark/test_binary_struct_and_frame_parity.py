@@ -71,11 +71,20 @@ def test_binary_sql_and_dataframe_operations_end_to_end() -> None:
         win = spark.sql("SELECT id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM lb ORDER BY id").collect()
         assert [(r.id, r.rn) for r in win] == [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2)]
 
-        # Binary CAST + hex literals
+        # Binary CAST, length/octet_length, and hex literals
         cast_row = spark.sql(
-            "SELECT CAST('hello' AS BINARY) AS b, CAST(X'68656C6C6F' AS STRING) AS s, X'00FF' < X'0100' AS lt"
+            "SELECT CAST('hello' AS BINARY) AS b, CAST(X'68656C6C6F' AS STRING) AS s, X'00FF' < X'0100' AS lt, "
+            "LENGTH(X'00FF10') AS blen, OCTET_LENGTH(X'00FF10') AS boct, LENGTH('café') AS slen, OCTET_LENGTH('café') AS soct"
         ).collect()[0]
-        assert (cast_row.b, cast_row.s, cast_row.lt) == (b"hello", "hello", True)
+        assert (cast_row.b, cast_row.s, cast_row.lt, cast_row.blen, cast_row.boct, cast_row.slen, cast_row.soct) == (
+            b"hello",
+            "hello",
+            True,
+            3,
+            3,
+            4,
+            5,
+        )
 
 
 def test_struct_sql_and_dataframe_operations_end_to_end() -> None:
@@ -137,6 +146,16 @@ def test_struct_sql_and_dataframe_operations_end_to_end() -> None:
         assert cmp_rows[1].eq_a is False and cmp_rows[1].in_set is False
         assert cmp_rows[2].eq_a is True and cmp_rows[2].in_set is True
         assert cmp_rows[4].in_set is True
+
+        # Struct CAST to STRING (Spark {a, b} formatting with null fields and NULL top-level structs)
+        str_rows = spark.sql("SELECT id, CAST(s AS STRING) AS cs FROM ls ORDER BY id").collect()
+        assert [(r.id, r.cs) for r in str_rows] == [
+            (1, None),
+            (2, "{1, null}"),
+            (3, "{1, a}"),
+            (4, "{1, null}"),
+            (5, "{2, z}"),
+        ]
 
         # List/Map keys remain rejected cleanly
         bad_tbl = pa.table({"id": [1], "arr": [[1, 2]]})

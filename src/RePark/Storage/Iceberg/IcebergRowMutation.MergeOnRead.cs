@@ -271,7 +271,8 @@ public static partial class IcebergRowMutation
         var deleteReq = new IcebergDeleteCommitRequest(
             request.Identifier, request.OperationId, request.ExpectedTableUuid,
             request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
-            Branch: request.Branch, ReceiptKind: "data");
+            Branch: request.Branch, ReceiptKind: "data",
+            RequireExpectedSnapshot: request.RequireExpectedSnapshot);
 
         return catalog.CommitDeletesAsync(deleteReq, async (table, dataDir, snapshotId, ct) =>
         {

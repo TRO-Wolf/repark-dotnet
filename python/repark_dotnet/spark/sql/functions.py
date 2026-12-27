@@ -343,6 +343,10 @@ def length(col: _ColumnName) -> Column:
     return _wrap(_core.length(_argument(col)))
 
 
+def octet_length(col: _ColumnName) -> Column:
+    return _wrap(_core.octet_length(_argument(col)))
+
+
 def upper(col: _ColumnName) -> Column:
     return _wrap(_core.upper(_argument(col)))
 
@@ -915,6 +919,7 @@ __all__ = [
     "create_map",
     "isnan",
     "length",
+    "octet_length",
     "upper",
     "lower",
     "trim",

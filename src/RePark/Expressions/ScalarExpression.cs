@@ -99,8 +99,9 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return MembershipPredicate(node, schema, op);
         if (op is "cast" or "tryCast")
         {
-            var input = Bind(node.GetProperty("arg"), schema);
-            var result = Cast(input, CastTarget(node), op == "tryCast", explicitCast: true);
+            var target = CastTarget(node);
+            var input = BindCore(node.GetProperty("arg"), schema, allowStruct: target is StringType);
+            var result = Cast(input, target, op == "tryCast", explicitCast: true);
             return SqlNumeric(node) ? SqlCast(input, result) : result;
         }
         if (op == "fillNa")
@@ -123,7 +124,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
                 .Select(arg => op == "coalesce" ? BindCore(arg, schema, allowStruct) : Bind(arg, schema)).ToArray();
             return op == "coalesce" ? Coalesce(arguments) : Concat(arguments);
         }
-        if (op is "length" or "upper" or "lower" or "trim")
+        if (op is "length" or "octet_length" or "upper" or "lower" or "trim")
             return StringFunction(op, Bind(node.GetProperty("arg"), schema));
         if (op is "year" or "month" or "dayofmonth")
             return CalendarFunction(op, Bind(node.GetProperty("arg"), schema));
@@ -358,8 +359,11 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         if (b is NullType) return a;
         if (a is NullType) return b;
         if (a is FixedSizeBinaryType and not Decimal128Type || b is FixedSizeBinaryType and not Decimal128Type)
-            return ArrowValues.SameType(a, b) ? a
-                : throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
+        {
+            if (ArrowValues.SameType(a, b)) return a;
+            if (a is BinaryType || b is BinaryType) return BinaryType.Default;
+            throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
+        }
         if (a.TypeId == b.TypeId) return a;
         if (IsNumber(a) && IsNumber(b))
             return a is DoubleType or FloatType || b is DoubleType or FloatType ? DoubleType.Default : Int64Type.Default;

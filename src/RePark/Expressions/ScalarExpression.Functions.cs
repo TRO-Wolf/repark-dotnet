@@ -65,6 +65,10 @@ internal sealed partial record ScalarExpression
         if (source is NullType) return new(target, RetypeNull(argument.Body, outputClr), true);
         if (!CanCast(source, target))
             throw new ArgumentException($"Cannot cast '{source.Name}' to '{target.Name}'.");
+        if (source is StructType structSource && target is StringType)
+            return new(StringType.Default, Expr.Call(typeof(ScalarExpression), nameof(FormatStruct), null,
+                StructPayloadExpr(argument), Expr.Constant(structSource), Expr.Constant(tolerant)),
+                argument.Nullable || tolerant);
         if (target is Decimal128Type decimalType && source is Decimal128Type or Int8Type or Int16Type or Int32Type or Int64Type or BooleanType)
         {
             var coefficient = source is BooleanType
@@ -103,13 +107,25 @@ internal sealed partial record ScalarExpression
 
     private static bool CanCast(IArrowType source, IArrowType target) => target switch
     {
-        StringType => !ArrowValues.IsNested(source) && (source is not FixedSizeBinaryType || source is Decimal128Type),
+        StringType => source is StructType st
+            ? CanCastStructToString(st)
+            : !ArrowValues.IsNested(source) && (source is not FixedSizeBinaryType || source is Decimal128Type),
         BinaryType => source is StringType or BinaryType or FixedSizeBinaryType,
         Int8Type or Int16Type or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or Decimal128Type =>
             IsNumber(source) || source is StringType or BooleanType or Decimal128Type,
         Date32Type or TimestampType => source is StringType or Date32Type or TimestampType,
         _ => false
     };
+
+    private static bool CanCastStructToString(StructType structure)
+    {
+        foreach (var field in structure.Fields)
+        {
+            if (field.DataType is NullType) continue;
+            if (!CanCast(field.DataType, StringType.Default)) return false;
+        }
+        return true;
+    }
 
     private static T ConvertValue<T>(object? value, IArrowType source, IArrowType target, bool tolerant, bool explicitCast) =>
         ConvertValue<T>(value, source, target, tolerant);
@@ -277,6 +293,27 @@ internal sealed partial record ScalarExpression
         return negative ? "-" + digits : digits;
     }
 
+    private static string? FormatStruct(object?[]? values, StructType structure, bool tolerant = false)
+    {
+        if (values is null) return null;
+        try
+        {
+            var builder = new StringBuilder("{");
+            for (int i = 0; i < structure.Fields.Count; i++)
+            {
+                if (i > 0) builder.Append(", ");
+                var fieldValue = i < values.Length ? values[i] : null;
+                builder.Append(fieldValue is null ? "null" : FormatValue(fieldValue, structure.Fields[i].DataType));
+            }
+            builder.Append('}');
+            return builder.ToString();
+        }
+        catch (Exception ex) when (tolerant && ex is ArgumentOutOfRangeException or OverflowException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
     private static string FormatValue(object value, IArrowType source) => source switch
     {
         BooleanType => (bool)value ? "true" : "false",
@@ -286,6 +323,7 @@ internal sealed partial record ScalarExpression
         TimestampType timestamp => FormatTimestamp((long)value, timestamp),
         FloatType => FormatFloat((float)value),
         DoubleType => FormatDouble((double)value),
+        StructType structure => FormatStruct((object?[])value, structure)!,
         _ => Convert.ToString(value, Invariant)!
     };
 

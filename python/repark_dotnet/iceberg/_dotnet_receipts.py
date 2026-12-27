@@ -128,7 +128,7 @@ def _validated_receipt(
         )
         if (not unchanged and not empty_creation) or rows != 0:
             raise ValueError("Missing Iceberg data snapshot")
-    if request.get("mode") == "sqlMerge" and "remote" in request and snapshot is None:
+    if request.get("mode") == "sqlMerge" and "remote" in request and snapshot is None and not unchanged:
         raise ValueError("Missing REST SQL MERGE snapshot")
     base_known = "expectedSnapshotId" in request and (
         request.get("requireExpectedSnapshot") is True

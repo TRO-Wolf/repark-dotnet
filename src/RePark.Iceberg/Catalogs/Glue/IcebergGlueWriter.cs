@@ -613,7 +613,7 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
         {
             if (string.IsNullOrEmpty(priorRecord.VersionId))
                 throw new IcebergConflictException("Glue conditional commit requires a pinned VersionId.");
-            if (request.ExpectedSnapshotId.HasValue && branchBase != request.ExpectedSnapshotId)
+            if ((request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue) && branchBase != request.ExpectedSnapshotId)
                 throw new IcebergConflictException("Glue delete base snapshot changed.");
         }
 

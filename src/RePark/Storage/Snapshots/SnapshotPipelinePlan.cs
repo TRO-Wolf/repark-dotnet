@@ -62,7 +62,7 @@ public static partial class QueryEngine
         switch (expr["op"]?.GetValue<string>())
         {
             case "negate" or "not" or "isnull" or "isnotnull":
-            case "cast" or "tryCast" or "length" or "upper" or "lower" or "trim" or
+            case "cast" or "tryCast" or "length" or "octet_length" or "upper" or "lower" or "trim" or
                 "year" or "month" or "dayofmonth" when partitionDialect:
                 CheckScalar(expr["arg"]!.AsObject(), partitionDialect, required, depth + 1);
                 break;
