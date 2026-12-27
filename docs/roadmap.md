@@ -10,6 +10,8 @@ The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-
 
 ## Current priorities
 
+The [Q20 and Q17 execution handoff](analytical-execution-handoff.md) gives the next agent the baseline builds, commands, decision criteria and regression checks.
+
 Use the [RAM-backed workflow](../tools/benchmarks/ram-backed-analytical-checks.md) with generated data. Start with [decimal run widths and Q20 latency](../tools/benchmarks/decimal-run-widths.md). Earlier comparisons cover [dense refill and worker counters](../tools/benchmarks/dense-refill-and-worker-counters.md), [Q17 refill and Q20 indexing](../tools/benchmarks/decimal-refill-and-pair-index.md), [spill widths and semi-join startup](../tools/benchmarks/decimal-widths-and-semi-joins.md), [merge and replay](../tools/benchmarks/merge-and-join-replay.md) and [resident Q16](../tools/benchmarks/decimal-spill-sort-startup.md). Keep execution, memory and reader defaults unchanged.
 
 1. **Recover bounded Q20 session time.** At SF 0.25 smaller decimal files cut total writes 26.5% and peak live spill 27.7%. Four-core 40-action sessions took 6.4% longer and used 7.1% more worker CPU. The gap was largest early on four cores and late on one core. Compare the current and previous layouts with identical sorting, inputs and limits. Time IPC decoding and the eight-way final merge separately from Parquet reads, compilation and scheduler wait. Check complete sessions and retain Q18 as a startup control. The packed sort trial slowed full sessions and was removed.
