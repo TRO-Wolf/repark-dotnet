@@ -10,20 +10,23 @@ internal static partial class RelationalOps
         // Private IPC stores exact unscaled coefficients. A null low limb
         // denotes an all-null group. Avoid declaring an intermediate as a
         // Decimal128: even valid sums can exceed 38 digits before cancellation.
-        private readonly Schema? compact = countColumn == 0 ? null :
-            PhysicalSchema(input.Schema, withCount: true, wide: false, compact: true);
+        private readonly Schema compact = PhysicalSchema(input.Schema, countColumn != 0, wide: false, compact: true);
+        private readonly Schema compactKeys = PhysicalSchema(input.Schema, countColumn != 0,
+            wide: false, compact: true, smallKeys: true);
         private readonly Schema narrow = PhysicalSchema(input.Schema, countColumn != 0, wide: false);
         private readonly Schema wide = PhysicalSchema(input.Schema, countColumn != 0, wide: true);
 
-        private static Schema PhysicalSchema(Schema input, bool withCount, bool wide, bool compact = false)
+        private static Schema PhysicalSchema(Schema input, bool withCount, bool wide,
+            bool compact = false, bool smallKeys = false)
         {
             IArrowType limb = compact ? Int32Type.Default : Int64Type.Default;
             var fields = new List<Field>
             {
-                new("left", input[0].DataType, true),
+                new("left", smallKeys ? Int32Type.Default : input[0].DataType, true),
                 // Single-key runs use the second IPC column for the number of
                 // non-null amounts, leaving the coefficient layout unchanged.
-                withCount ? new("count", limb, false) : new("right", input[1].DataType, true),
+                withCount ? new("count", limb, false)
+                    : new("right", smallKeys ? Int32Type.Default : input[1].DataType, true),
                 new("low", limb, true)
             };
             if (wide)
@@ -35,22 +38,27 @@ internal static partial class RelationalOps
         }
 
         private readonly record struct DecimalRun(SortRun File, Bounds? Range);
-        private readonly record struct Bounds(long Minimum, long Maximum);
+        private readonly record struct Bounds(long Minimum, long Maximum, bool KeysFitInt32);
 
         // One range bounds both the unscaled sum and its non-null count.
         // Include zero for keys absent from a run. No bound means a wide run.
         private Bounds? MeasureBounds(GroupSum[] rows, int count)
         {
             long min = 0, max = 0;
+            bool smallKeys = true;
             for (int i = 0; i < count; i++)
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                // Nulls have their own validity bits and a zero payload.
+                ref readonly var key = ref rows[i].Key;
+                smallKeys &= key.Left is >= int.MinValue and <= int.MaxValue &&
+                    key.Right is >= int.MinValue and <= int.MaxValue;
                 ref var total = ref rows[i].Total;
                 if (!total.IsInt128 || total.Low < long.MinValue || total.Low > long.MaxValue) return null;
                 min = Math.Min(min, (long)total.Low);
                 max = Math.Max(max, Math.Max((long)total.Low, rows[i].Present));
             }
-            return new(min, max);
+            return new(min, max, smallKeys);
         }
 
         // A sorted run contributes at most one partial for any given key.
@@ -58,20 +66,23 @@ internal static partial class RelationalOps
         private static Bounds? MergeBounds(List<DecimalRun> runs)
         {
             Int128 min = 0, max = 0;
+            bool smallKeys = true;
             foreach (var run in runs)
             {
                 if (run.Range is not { } bounds) return null;
+                smallKeys &= bounds.KeysFitInt32;
                 min += bounds.Minimum;
                 max += bounds.Maximum;
             }
             if (min < long.MinValue || max > long.MaxValue) return null;
-            return new((long)min, (long)max);
+            return new((long)min, (long)max, smallKeys);
         }
 
         private Schema SpillSchema(Bounds? bounds) => bounds switch
         {
             null => wide,
-            { Minimum: >= int.MinValue, Maximum: <= int.MaxValue } when compact is not null => compact,
+            { Minimum: >= int.MinValue, Maximum: <= int.MaxValue } range =>
+                range.KeysFitInt32 ? compactKeys : compact,
             _ => narrow
         };
 
@@ -80,7 +91,8 @@ internal static partial class RelationalOps
             if (batch.Column(2) is Int32Array amounts)
             {
                 if (amounts.GetValue(index) is not int amount) return;
-                group.Present = checked(group.Present + ((Int32Array)batch.Column(1)).Values[index]);
+                if (WithCount) group.Present = checked(group.Present + ((Int32Array)batch.Column(1)).Values[index]);
+                else group.Present = 1;
                 group.Total.Add(amount);
                 return;
             }
