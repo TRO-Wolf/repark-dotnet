@@ -168,6 +168,25 @@ public sealed class ParallelIntegerGroupTests
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void IntegerOutputPreservesKeyWidthNullSumsAndCountsAcrossBatches(bool wideKeys, bool countValues)
+    {
+        long edge = wideKeys ? long.MinValue : int.MinValue;
+        long?[] keys = [edge, null, 9, 3, 8, 9, null, 8];
+        long?[] values = [null, int.MaxValue, 5, null, int.MaxValue, -5, null, 1];
+        using var input = Input(wideKeys, true, i => keys[i], i => values[i], offset: 3, length: keys.Length);
+        var options = new EngineOptions(BatchSize: 2);
+        string[] expected = countValues
+            ? [$"{edge}|1|null|0", "null|2|2147483647|1", "9|2|0|2", "3|1|null|0", "8|2|2147483648|2"]
+            : [$"{edge}|1|null", "null|2|2147483647", "9|2|0", "3|1|null", "8|2|2147483648"];
+        Assert.Equal(expected, Run([input], options, out var metrics, countValues: countValues));
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
     private static RecordBatch Input(bool wideKeys, bool narrowValues, Func<int, long?> key, Func<int, long?> value,
         int offset = 0, int length = Rows)
     {
@@ -203,9 +222,10 @@ public sealed class ParallelIntegerGroupTests
 
     private static string[] Run(RecordBatch[] inputs, EngineOptions options, out QueryMetrics metrics,
         bool filtered = false, bool countOnly = false, Action? afterInput = null, CancellationToken token = default,
-        bool groupedRead = false, bool cached = false)
+        bool groupedRead = false, bool cached = false, bool countValues = false)
     {
-        string sql = $"SELECT k,count(*) AS n{(countOnly ? "" : ",sum(v) AS s")} FROM t" +
+        string sql = $"SELECT k,count(*) AS n{(countOnly ? "" : ",sum(v) AS s")}" +
+            (countValues ? ",count(v) AS present" : "") + " FROM t" +
             (filtered ? " WHERE v >= 0" : "") + " GROUP BY k";
         var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql));
         while (plan.GetProperty("op").GetString() != "aggregate") plan = plan.GetProperty("input");
@@ -218,10 +238,15 @@ public sealed class ParallelIntegerGroupTests
         {
             foreach (var batch in QueryResources.Execute(query, options, token, m => counters = m))
                 using (batch)
+                {
+                    Assert.Equal(inputs[0].Column(0).GetType(), batch.Column(0).GetType());
+                    for (int column = 1; column < batch.ColumnCount; column++)
+                        Assert.IsType<Int64Array>(batch.Column(column));
                     for (int row = 0; row < batch.Length; row++)
                         output.Add(string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(column =>
                             batch.Column(column) is Int32Array narrow ? narrow.GetValue(row)?.ToString() ?? "null"
                                 : ((Int64Array)batch.Column(column)).GetValue(row)?.ToString() ?? "null")));
+                }
             return output.ToArray();
         }
         finally { metrics = counters!; }

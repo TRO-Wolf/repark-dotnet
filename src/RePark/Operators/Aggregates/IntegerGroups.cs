@@ -202,20 +202,53 @@ internal static partial class RelationalOps
             {
                 ct.ThrowIfCancellationRequested();
                 int size = Math.Min(options.BatchSize, states.Groups.Count - start);
-                yield return BuildBatch(schema, size, (column, row) =>
-                {
-                    var group = states.Groups[start + row];
-                    if (column == 0)
-                        return group.IsNull ? null : schema[0].DataType is Int32Type ? (object?)(int)group.Key : group.Key;
-                    int i = column - 1;
-                    if (compact) return metrics[i].Kind == AggregateKind.Count ? group.Rows :
-                        group.HasSum ? group.Sum : null;
-                    var values = states.Values![start + row];
-                    return metrics[i].Kind == AggregateKind.Sum && values.Counts[i] == 0 ? null : values.Totals[i];
-                });
+                yield return BatchViews.Build(schema, size, column =>
+                    IntegerGroupColumn(states, schema, metrics, column, start, size, ct));
                 start += size;
             }
         }
+    }
+
+    // Only a key can be Int32. COUNT and integer SUM always produce Int64,
+    // including when the input being summed is Int32.
+    private static IArrowArray IntegerGroupColumn(IntegerReductionStates states, Schema schema, Metric[] metrics,
+        int column, int start, int size, CancellationToken ct)
+    {
+        var groups = CollectionsMarshal.AsSpan(states.Groups).Slice(start, size);
+        if (column == 0 && schema[0].DataType is Int32Type)
+        {
+            var keys = new Int32Array.Builder().Reserve(size);
+            for (int row = 0; row < size; row++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if (groups[row].IsNull) keys.AppendNull();
+                else keys.Append(checked((int)groups[row].Key));
+            }
+            return keys.Build();
+        }
+
+        var output = new Int64Array.Builder().Reserve(size);
+        int metric = column - 1;
+        bool sum = metric >= 0 && metrics[metric].Kind == AggregateKind.Sum;
+        for (int row = 0; row < size; row++)
+        {
+            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+            ref readonly var group = ref groups[row];
+            if (column == 0)
+            {
+                if (group.IsNull) output.AppendNull();
+                else output.Append(group.Key);
+            }
+            else if (states.Values is { } values)
+            {
+                var state = values[start + row];
+                if (sum && state.Counts[metric] == 0) output.AppendNull();
+                else output.Append(state.Totals[metric]);
+            }
+            else if (sum && !group.HasSum) output.AppendNull();
+            else output.Append(sum ? group.Sum : group.Rows);
+        }
+        return output.Build();
     }
 
     private static void ReduceIntegerGroups<T>(PrimitiveArray<T> keys, RecordBatch batch, Metric[] metrics,
