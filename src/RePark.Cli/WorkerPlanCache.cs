@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -21,19 +22,34 @@ internal sealed class WorkerPlanCache
         // The source paths and limits are consumed during binding, but the set
         // of Parquet names changes how a scan is expanded. Include every view
         // and binding and preserve the JSON representation of numeric literals.
-        var candidate = JsonSerializer.SerializeToUtf8Bytes(new
+        var candidate = new ArrayBufferWriter<byte>(512);
+        using (var writer = new Utf8JsonWriter(candidate, new JsonWriterOptions { MaxDepth = 64 }))
         {
-            sql = request["sql"], plan = request["plan"], bindings = request["bindings"], parquetSources
-        });
-        reused = candidate.AsSpan().SequenceEqual(key);
+            writer.WriteStartObject();
+            WriteField(writer, request, "sql");
+            WriteField(writer, request, "plan");
+            WriteField(writer, request, "bindings");
+            writer.WriteStartArray("parquetSources");
+            foreach (var name in parquetSources) writer.WriteStringValue(name);
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        reused = candidate.WrittenSpan.SequenceEqual(key);
         if (reused) return plan;
 
         var compiled = JsonSerializer.SerializeToElement(PlanPreparation.Prepare(request, parquetSources));
-        if (candidate.Length <= MaxRequestBytes && JsonMarshal.GetRawUtf8Value(compiled).Length <= MaxPlanBytes)
+        if (candidate.WrittenCount <= MaxRequestBytes && JsonMarshal.GetRawUtf8Value(compiled).Length <= MaxPlanBytes)
         {
-            key = candidate;
+            key = candidate.WrittenSpan.ToArray();
             plan = compiled;
         }
         return compiled;
+    }
+
+    private static void WriteField(Utf8JsonWriter writer, JsonObject request, string name)
+    {
+        writer.WritePropertyName(name);
+        if (request[name] is { } value) value.WriteTo(writer);
+        else writer.WriteNullValue();
     }
 }
