@@ -56,6 +56,30 @@ internal static partial class RelationalOps
             }
         }
 
+        // order[destination] is a source index. Mark a slot fixed as we
+        // walk its cycle so a displaced row is written exactly once.
+        private static void ApplyOrder(Span<GroupSum> rows, Span<int> order, CancellationToken token)
+        {
+            int moves = 0;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (order[i] == i) continue;
+                var saved = rows[i];
+                int target = i;
+                while (true)
+                {
+                    if ((++moves & 1023) == 0) token.ThrowIfCancellationRequested();
+                    int source = order[target];
+                    order[target] = target;
+                    if (source == i) break;
+                    rows[target] = rows[source];
+                    target = source;
+                }
+                rows[target] = saved;
+            }
+        }
+
         internal IEnumerable<RecordBatch> Read()
         {
             var resources = QueryResources.Current;

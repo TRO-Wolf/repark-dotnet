@@ -59,7 +59,7 @@ internal static partial class RelationalOps
             }
 
             internal readonly void Order(Span<GroupSum> rows, int count, CancellationToken token) =>
-                OrderRange(rows[..count], Positions(rows), minimum, token);
+                OrderRange(rows[..count], Positions(rows), token);
 
             private readonly Span<int> Positions(Span<GroupSum> rows) =>
                 MemoryMarshal.Cast<GroupSum, int>(rows[capacity..])[..length];
@@ -99,12 +99,12 @@ internal static partial class RelationalOps
                     else
                     {
                         slot = distinct++;
-                        rows[slot] = rows[i];
+                        if (slot != i) rows[slot] = rows[i];
                     }
                 }
 
                 if (distinct <= refillLimit) refill.Initialize(rows, refillLimit, min, positions);
-                else OrderRange(rows[..distinct], positions, min, token);
+                else OrderRange(rows[..distinct], positions, token);
                 return true;
             }
             finally
@@ -117,8 +117,10 @@ internal static partial class RelationalOps
         private static int Bucket(DecimalPairKey key, long min) =>
             key.First is long value ? (int)(value - min) + 1 : 0;
 
-        // Each swap fixes a final position and moves only one still-unplaced group.
-        private static void OrderRange(Span<GroupSum> rows, Span<int> positions, long min, CancellationToken token)
+        // After the last refill, the bucket map is no longer needed. Compact
+        // it forward into destination-to-source positions, then pull each
+        // permutation cycle with one temporary and one write per moved group.
+        private static void OrderRange(Span<GroupSum> rows, Span<int> positions, CancellationToken token)
         {
             int target = 0;
             for (int i = 0; i < positions.Length; i++)
@@ -126,13 +128,12 @@ internal static partial class RelationalOps
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                 int source = positions[i];
                 if (source < 0) continue;
-                if (source != target)
-                {
-                    positions[Bucket(rows[target].Key, min)] = source;
-                    (rows[target], rows[source]) = (rows[source], rows[target]);
-                }
-                target++;
+                // target never exceeds i, so this cannot overwrite an
+                // unread bucket even when the range contains gaps.
+                positions[target++] = source;
             }
+
+            ApplyOrder(rows, positions[..rows.Length], token);
         }
     }
 }
