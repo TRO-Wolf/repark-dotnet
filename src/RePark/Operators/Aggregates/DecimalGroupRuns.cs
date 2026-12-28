@@ -56,6 +56,33 @@ internal static partial class RelationalOps
             }
         }
 
+        // Only unindexed rows are new groups. Seed their exact 192-bit totals
+        // directly from the signed Decimal128 coefficients, including sign extension.
+        private static void SeedRows(Span<GroupSum> rows, int start, IArrowArray left,
+            IArrowArray? right, Decimal128Array amounts)
+        {
+            // Typed key spans account for their own Arrow offsets. The raw
+            // decimal buffer still needs its offset applied in units of values.
+            var left32 = left is Int32Array l32 ? l32.Values : default;
+            var left64 = left is Int64Array l64 ? l64.Values : default;
+            var right32 = right is Int32Array r32 ? r32.Values : default;
+            var right64 = right is Int64Array r64 ? r64.Values : default;
+            var coefficients = MemoryMarshal.Cast<byte, Int128>(amounts.Data.Buffers[1].Span)
+                .Slice(amounts.Offset + start, rows.Length);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                int row = start + i;
+                long first = left32.IsEmpty ? left64[row] : left32[row];
+                long second = right is null ? 0 : right32.IsEmpty ? right64[row] : right32[row];
+                var value = coefficients[i];
+                rows[i] = new GroupSum(new DecimalPairKey(first, second, 3))
+                {
+                    Total = new DecimalReduction.Total(value, value < 0 ? -1L : 0L),
+                    Present = 1
+                };
+            }
+        }
+
         internal IEnumerable<RecordBatch> Read()
         {
             var resources = QueryResources.Current;
@@ -82,17 +109,7 @@ internal static partial class RelationalOps
                     var amounts = (Decimal128Array)batch.Column(AmountColumn);
                     bool nonNullBatch = BitConverter.IsLittleEndian && left.NullCount == 0 &&
                         (right is null || right.NullCount == 0) && amounts.NullCount == 0;
-                    // Arrow's typed Values spans already include each key's offset;
-                    // decimal buffers need their own independently sliced view.
-                    var left32 = nonNullBatch && left is Int32Array l32 ? l32.Values : default;
-                    var left64 = nonNullBatch && left is Int64Array l64 ? l64.Values : default;
-                    var right32 = nonNullBatch && right is Int32Array r32 ? r32.Values : default;
-                    var right64 = nonNullBatch && right is Int64Array r64 ? r64.Values : default;
-                    var coefficients = nonNullBatch
-                        ? MemoryMarshal.Cast<byte, Int128>(amounts.Data.Buffers[1].Span)
-                            .Slice(amounts.Offset, amounts.Length)
-                        : default;
-                    for (int row = 0; row < batch.Length; row++)
+                    for (int row = 0; row < batch.Length;)
                     {
                         if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
                         if (count == buffer.Length && !Grow())
@@ -100,10 +117,17 @@ internal static partial class RelationalOps
                             if (count == 0) throw new StateLimitException($"{operation} exceeded maxMemoryBytes.");
                             if (Compact(allowRefill: true)) AddRun(WriteRun());
                         }
-                        var key = nonNullBatch
-                            ? new DecimalPairKey(left32.IsEmpty ? left64[row] : left32[row],
-                                right is null ? 0L : right32.IsEmpty ? right64[row] : right32[row], 3)
-                            : new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
+                        if (nonNullBatch && !refill.Active)
+                        {
+                            // Stop before a grow, compaction or cancellation check.
+                            int length = Math.Min(Math.Min(batch.Length - row, buffer.Length - count),
+                                1024 - (row & 1023));
+                            SeedRows(buffer.AsSpan(count, length), row, left, right, amounts);
+                            count += length;
+                            row += length;
+                            continue;
+                        }
+                        var key = new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
                         int slot = count;
                         if (refill.Active)
                         {
@@ -122,12 +146,12 @@ internal static partial class RelationalOps
                             item = new GroupSum(key);
                             count++;
                         }
-                        Int128 value;
-                        if (nonNullBatch) value = coefficients[row];
-                        else if (DecimalMath.Read(amounts, row) is { } present) value = present;
-                        else continue;
-                        item.Total.Add(value);
-                        item.Present = checked(item.Present + 1);
+                        if (DecimalMath.Read(amounts, row) is { } value)
+                        {
+                            item.Total.Add(value);
+                            item.Present = checked(item.Present + 1);
+                        }
+                        row++;
                     }
                     if (!WithCount) resources.RecordOrderedPairDecimal(batch.Length);
                 }
