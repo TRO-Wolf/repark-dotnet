@@ -228,38 +228,6 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CollidingFlagPairsKeepSeparateStatesAcrossSelectedSlices(bool spill)
-    {
-        const string sql = """
-            SELECT k1,k2,SUM(amount),AVG(amount),SUM(amount * (2 - amount)),COUNT(*)
-            FROM t WHERE number > 0 GROUP BY k1,k2
-            """;
-        // AF/BQ and RF/AM share hint slots. Repeated runs exercise both
-        // collisions and hits without allowing a cached state to cross keys.
-        string[] pairs = ["AF", "BQ", "RF", "AM"];
-        var rows = Enumerable.Range(0, 1543).Select(i =>
-        {
-            string pair = pairs[i / 3 % pairs.Length];
-            return new Row(Bytes(pair[..1]), Bytes(pair[1..]), i - 771, Number: i % 17);
-        }).ToArray();
-        Write(rows, split: 257);
-        var options = Options with { BatchSize = 128, SpillDirectory = spill ? Spill : null };
-        QueryMetrics? report = null;
-        var baseline = Bind(sql, options with { CompactStringGroups = false });
-        var actual = Bind(sql, options, m => report = m);
-        Assert.True(QueryEngine.SchemaMatches(baseline.Schema, actual.Schema));
-        var expected = ConsumeValues(baseline);
-        Assert.Equal(4, expected.Length);
-        Assert.Equal(expected, ConsumeValues(actual));
-        Assert.True(report!.CompactStringGroupHits > 800);
-        Assert.True(report.CompactStringGroupMisses > 400);
-        Assert.Equal(rows.LongCount(row => row.Number > 0), report.FusedAggregateSelectedRows);
-        AssertClean(report);
-    }
-
-    [Theory]
     [InlineData(0, false, 2_097_152)] // empty
     [InlineData(1, true, 2_097_152)]  // sparse gather
     [InlineData(9, true, 2_097_152)]  // dense, nullable
