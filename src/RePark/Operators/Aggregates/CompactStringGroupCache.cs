@@ -110,6 +110,11 @@ internal static partial class RelationalOps
             {
                 get
                 {
+                    // Two single-byte keys fit in one word. Use both bytes in
+                    // one multiplicative hash; entry equality still checks the
+                    // complete key before a state can be reused.
+                    if (Lengths == 0x22)
+                        return (int)(((First | (Second << 8)) * 0x9e3779b97f4a7c15UL) >> 58);
                     ulong hash = First ^ BitOperations.RotateLeft(Second, 23) ^ Lengths * 0x9e3779b97f4a7c15UL;
                     hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9UL;
                     hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebUL;
