@@ -52,9 +52,19 @@ internal sealed partial record ScalarExpression
         Decimal128Type amountType, Decimal128Type rateType, Decimal128Type factorType, Decimal128Type result)
     {
         private readonly Int128 factorLimit = DecimalMath.PowerOfTen(factorType.Precision);
-        private readonly Int128 productOffset = DecimalMath.PowerOfTen(result.Precision) - 1;
-        private readonly UInt128 productRange = (UInt128)DecimalMath.PowerOfTen(result.Precision) * 2 - 1;
+        private readonly Int128 productLimit = DecimalMath.PowerOfTen(result.Precision);
         private readonly Int128 basis = constant * DecimalMath.PowerOfTen(rateType.Scale);
+
+        private readonly long? narrowBasis = NarrowBasis(constant, rateType.Scale, factorType.Precision, result.Precision);
+
+        // Two signed Int32 coefficients add or subtract to a magnitude of at
+        // most 2^32. Multiplication by a signed Int64 stays within 2^95.
+        private static long? NarrowBasis(long value, int scale, int factorPrecision, int precision)
+        {
+            if (factorPrecision < 10 || precision < 29) return null;
+            Int128 scaled = value * DecimalMath.PowerOfTen(scale);
+            return scaled >= int.MinValue && scaled <= int.MaxValue ? (long)scaled : null;
+        }
 
         internal int Source => source;
         internal int Prior => prior;
@@ -63,14 +73,22 @@ internal sealed partial record ScalarExpression
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Int128 Compute(Int128 amount, Int128 rateValue)
         {
+            if (narrowBasis is long start && unchecked((int)rateValue) == rateValue &&
+                unchecked((long)amount) == amount)
+            {
+                long adjustment = (int)rateValue;
+                return Math.BigMul((long)amount, subtract ? start - adjustment : start + adjustment);
+            }
+            return ComputeWide(amount, rateValue);
+        }
+
+        private Int128 ComputeWide(Int128 amount, Int128 rateValue)
+        {
             Int128 factor = Factor(rateValue);
             long x = unchecked((long)amount), y = unchecked((long)factor);
-            if (x != amount || y != factor)
-                return DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
-            Int128 product = Math.BigMul(x, y);
-            // Every signed Int64 product fits decimal(38). For narrower
-            // results, shift the valid signed interval to one unsigned range.
-            if (result.Precision != 38 && unchecked((UInt128)(product + productOffset)) >= productRange)
+            Int128 product = x == amount && y == factor ? Math.BigMul(x, y)
+                : DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
+            if (product <= -productLimit || product >= productLimit)
                 throw new OverflowException($"Value exceeds decimal({result.Precision},{result.Scale}).");
             return product;
         }

@@ -44,6 +44,8 @@ public sealed class AdjustedProductTests
     [InlineData(15)]
     [InlineData(18)]
     [InlineData(19)]
+    [InlineData(28)]
+    [InlineData(29)]
     [InlineData(32)]
     [InlineData(36)]
     [InlineData(37)]
@@ -87,6 +89,30 @@ public sealed class AdjustedProductTests
         var limited = new ScalarExpression.AdjustedProduct(0, -1, 1, 0, false,
             wide, wide, new Decimal128Type(19, 0), wide);
         Assert.Throws<OverflowException>(() => limited.Compute(0, (Int128)BigInteger.Pow(10, 19)));
+    }
+
+    [Theory]
+    [InlineData(int.MinValue, false)]
+    [InlineData(int.MaxValue, true)]
+    [InlineData((long)int.MaxValue + 1, false)]
+    public void ActualCoefficientsGuardTheNarrowProduct(long basis, bool subtract)
+    {
+        var wide = new Decimal128Type(38, 0);
+        ScalarExpression.AdjustedProduct Bind(int factorDigits, int digits) =>
+            new(0, -1, 1, basis, subtract, wide, wide,
+                new Decimal128Type(factorDigits, 0), new Decimal128Type(digits, 0));
+
+        var product = Bind(10, 29);
+        foreach (long rate in new long[] { int.MinValue, int.MaxValue, (long)int.MaxValue + 1 })
+            foreach (Int128 amount in new Int128[] { long.MinValue, long.MaxValue, (Int128)long.MaxValue + 1 })
+            {
+                long factor = subtract ? basis - rate : basis + rate;
+                Assert.Equal(amount * factor, product.Compute(amount, rate));
+            }
+
+        long extreme = basis < 0 || subtract ? int.MinValue : int.MaxValue;
+        Assert.Throws<OverflowException>(() => Bind(9, 29).Compute(0, extreme));
+        Assert.Throws<OverflowException>(() => Bind(10, 28).Compute(long.MinValue, extreme));
     }
 
     [Fact]
