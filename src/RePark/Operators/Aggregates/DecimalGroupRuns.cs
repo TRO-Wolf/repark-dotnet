@@ -192,10 +192,14 @@ internal static partial class RelationalOps
                     count = distinct;
                     return count > refillLimit;
                 }
-                try { buffer.AsSpan(0, count).Sort(new RowOrder(token)); }
-                catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
+                var rows = buffer.AsSpan(0, count);
+                if (WithCount || count < 1024 || !TrySortPairs(rows, memory))
                 {
-                    throw new OperationCanceledException(token);
+                    try { rows.Sort(new RowOrder(token)); }
+                    catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
+                    {
+                        throw new OperationCanceledException(token);
+                    }
                 }
                 int used = 1;
                 for (int i = 1; i < count; i++)
