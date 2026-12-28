@@ -52,7 +52,8 @@ internal sealed partial record ScalarExpression
         Decimal128Type amountType, Decimal128Type rateType, Decimal128Type factorType, Decimal128Type result)
     {
         private readonly Int128 factorLimit = DecimalMath.PowerOfTen(factorType.Precision);
-        private readonly Int128 productLimit = DecimalMath.PowerOfTen(result.Precision);
+        private readonly Int128 productOffset = DecimalMath.PowerOfTen(result.Precision) - 1;
+        private readonly UInt128 productRange = (UInt128)DecimalMath.PowerOfTen(result.Precision) * 2 - 1;
         private readonly Int128 basis = constant * DecimalMath.PowerOfTen(rateType.Scale);
 
         internal int Source => source;
@@ -64,9 +65,12 @@ internal sealed partial record ScalarExpression
         {
             Int128 factor = Factor(rateValue);
             long x = unchecked((long)amount), y = unchecked((long)factor);
-            Int128 product = x == amount && y == factor ? Math.BigMul(x, y)
-                : DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
-            if (product <= -productLimit || product >= productLimit)
+            if (x != amount || y != factor)
+                return DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
+            Int128 product = Math.BigMul(x, y);
+            // Every signed Int64 product fits decimal(38). For narrower
+            // results, shift the valid signed interval to one unsigned range.
+            if (result.Precision != 38 && unchecked((UInt128)(product + productOffset)) >= productRange)
                 throw new OverflowException($"Value exceeds decimal({result.Precision},{result.Scale}).");
             return product;
         }
@@ -120,12 +124,8 @@ internal sealed partial record ScalarExpression
                     validity[row >> 3] |= (byte)(1 << (row & 7));
                 }
                 Int128 amount = BinaryPrimitives.ReadInt128LittleEndian(a.Slice((amounts.Offset + row) * 16, 16));
-                Int128 factor = Factor(BinaryPrimitives.ReadInt128LittleEndian(b.Slice((rates.Offset + row) * 16, 16)));
-                long x = unchecked((long)amount), y = unchecked((long)factor);
-                Int128 product = x == amount && y == factor ? Math.BigMul(x, y)
-                    : DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
-                if (product <= -productLimit || product >= productLimit)
-                    throw new OverflowException($"Value exceeds decimal({result.Precision},{result.Scale}).");
+                Int128 product = Compute(amount,
+                    BinaryPrimitives.ReadInt128LittleEndian(b.Slice((rates.Offset + row) * 16, 16)));
                 BinaryPrimitives.WriteInt128LittleEndian(data.AsSpan(row * 16, 16), product);
             }
             QueryResources.Current.RecordAdjustedProduct(count, prior >= 0);
