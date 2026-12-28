@@ -1,3 +1,6 @@
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
 using Xunit;
 
 namespace RePark.Tests;
@@ -60,5 +63,44 @@ public sealed partial class PairDecimalGroupTests
         Assert.Equal(size, metrics!.OrderedPairDecimalRows);
         Assert.Equal(0, metrics.SpillRuns);
         AssertCleanSpill(metrics);
+    }
+
+    [Fact]
+    public void FullPairBufferCanSpillWhenTheNextInputLeavesNoRoomForIndices()
+    {
+        const int size = 1024;
+        var rows = new (long? A, long? B, Int128? Value)[size + 1];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int key = (i * 719) % size;
+            rows[i] = (key, -key, i);
+        }
+        Write(false, true, rows);
+        var options = SpillOptions with { MaxStateRows = size };
+        var expected = Read(Bind(options with { BatchDecimalExpressions = false }, _ => { }));
+        using var reader = new ArrowStreamReader(File.OpenRead(path));
+        using var owner = new BatchOwner(reader.ReadNextRecordBatch()!);
+        var input = new Relation(owner.Batch.Schema, Input);
+        var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse(Sql));
+        while (plan.GetProperty("op").GetString() != "aggregate") plan = plan.GetProperty("input");
+        var aggregate = RelationalOps.Aggregate(plan, input, options);
+        QueryMetrics? metrics = null;
+        var result = new Relation(aggregate.Schema,
+            ct => QueryResources.Execute(aggregate, options, ct, x => metrics = x));
+        Assert.Equal(expected, Read(result));
+        Assert.Equal(rows.Length, metrics!.OrderedPairDecimalRows);
+        Assert.Equal(2, metrics.SpillRuns);
+        AssertCleanSpill(metrics);
+
+        IEnumerable<RecordBatch> Input(CancellationToken ct)
+        {
+            yield return owner.Slice(0, size);
+            ct.ThrowIfCancellationRequested();
+            // Both key ranges are dense. The next input leaves space for
+            // one page, but the two histograms and two index lists need 16 KiB.
+            using var pressure = QueryResources.Current.MemoryAccount("Upstream input");
+            pressure.Reserve(pressure.AvailableBytes - 8192);
+            yield return owner.Slice(size, 1);
+        }
     }
 }
