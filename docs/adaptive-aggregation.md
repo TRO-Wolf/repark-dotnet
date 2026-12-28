@@ -116,6 +116,8 @@ For runs of at least 1,024 rows the [range sorter](../src/RePark/Operators/Aggre
 
 When compaction frees at least one fifth of a full buffer, the reducer can read more input into it. If enough slots remain, it copies the positions into the unused end of the already charged buffer and releases the pooled array before the next input pull. Repeated keys then update subtotals in the prefix directly. New keys within the indexed range can take free slots. A key outside that range or a new group that would overwrite the index returns all the index space to ordinary rows. Filling the index alone never triggers a spill. If no index fits, the reducer simply appends rows after the compacted prefix.
 
+During compaction the first occurrence of a key stays in place if its position already matches the next free slot. When the groups need ordering, the reducer reuses the position array. It removes empty buckets from left to right, leaving a source index for each destination. This conversion cannot overwrite an unread bucket. The [ordering loop](../src/RePark/Operators/Aggregates/DecimalGroupRuns.cs) follows each cycle with one temporary row and skips fixed points. No second group buffer is needed.
+
 The reducer reassesses the range and budget at the next full buffer. At end of input it can use a surviving index to put groups in key order without another compaction. The [dense refill study](../tools/benchmarks/dense-refill-and-worker-counters.md) compares a recurring-key workload and bounded Q17.
 
 ## Resident decimal sums by two integer keys
@@ -139,6 +141,10 @@ Both decimal spill paths select typed integer and Decimal128 buffers once per in
 The [sorter](../src/RePark/Operators/Aggregates/DecimalGroupRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a non-null indicator in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
 
 The input buffer grows up to the smallest of the ordered row allowance, 1,048,576 rows and a quarter of the remaining tracked budget including its own allocation. The sorter charges both arrays during growth. It orders keys with nulls first and combines equal pairs in place. A buffer that holds the complete input needs no spill file. A full buffer spills only when another row arrives.
+
+For buffers of at least 1,024 rows, the [pair sorter](../src/RePark/Operators/Aggregates/DecimalGroupPairSort.cs) checks each key column’s range. Both columns must be free of null keys. Each inclusive range must fit within 524,288 values and twice the row count. Unsigned distances cover negative keys and reject a full Int64 range before narrowing. Nullable amounts are supported.
+
+The sorter reserves one pooled integer array for two row-index lists and two histograms. The charge includes the pool’s rounded capacity and an array header. Two stable counting passes on the secondary key and then the primary key produce a lexicographic order. The same cycle loop used for single-key groups moves each displaced total once. The sorter returns the rental and releases the reservation before reduction or spill, including on cancellation. Small, nullable or sparse key buffers and refused reservations use the comparison sort. See the [ordering measurements](../tools/benchmarks/decimal-group-ordering.md) for the observed trade-offs.
 
 Each [private Arrow IPC run](../src/RePark/Operators/Aggregates/DecimalGroupPages.cs) uses a nullable Int32 column for the unscaled sum if every subtotal fits. If all keys also fit, the writer stores both key columns as Int32. A larger key retains the input key widths. Larger subtotals use one signed 64-bit column or three 64-bit limbs and the input key widths. A null low limb represents an all-null group. The final Arrow result always has the declared types.
 
