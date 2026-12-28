@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
@@ -264,17 +265,33 @@ internal static partial class RelationalOps
                 // Charge both the builders and the owned Arrow output frame.
                 long bytes = 2048L + 96L * length;
                 memory.Reserve(bytes);
+                byte[]? payload = null;
                 try
                 {
+                    // Only private compact runs have three Int32 columns.
+                    // Their synchronous IPC writer consumes and disposes each
+                    // batch before requesting another. Output pages may escape.
+                    if (ReferenceEquals(schema, compactKeys))
+                    {
+                        int size = 3 * sizeof(int) * length;
+                        // Even after pool rounding this fits the page charge.
+                        payload = ArrayPool<byte>.Shared.Rent(size);
+                        payload.AsSpan(0, size).Clear(); // Keep null payloads zero.
+                    }
                     var batch = BatchViews.Build(schema, length, column =>
-                        BuildColumn(rows, start, length, schema, column));
+                        BuildColumn(rows, start, length, schema, column, payload));
                     yield return new SortPage(batch, bytes);
                 }
-                finally { memory.Release(bytes); }
+                finally
+                {
+                    if (payload is not null) ArrayPool<byte>.Shared.Return(payload);
+                    memory.Release(bytes);
+                }
             }
         }
 
-        private IArrowArray BuildColumn(GroupSum[] rows, int start, int length, Schema schema, int column)
+        private IArrowArray BuildColumn(GroupSum[] rows, int start, int length, Schema schema, int column,
+            byte[]? payload)
         {
             if (schema[column].DataType is Decimal128Type target)
                 return BuildDecimalColumn(rows, start, length, target);
@@ -282,7 +299,7 @@ internal static partial class RelationalOps
             bool count = WithCount && column == (ReferenceEquals(schema, output) ? countColumn : 1);
             int kind = count ? 5 : column;
             return schema[column].DataType is Int32Type
-                ? BuildInt32Column(rows, start, length, kind)
+                ? BuildInt32Column(rows, start, length, kind, payload, column)
                 : BuildInt64Column(rows, start, length, kind);
         }
 
@@ -334,10 +351,12 @@ internal static partial class RelationalOps
             return sums.Build();
         }
 
-        private IArrowArray BuildInt32Column(GroupSum[] rows, int start, int length, int kind)
+        private IArrowArray BuildInt32Column(GroupSum[] rows, int start, int length, int kind,
+            byte[]? payload, int column)
         {
-            byte[] data = new byte[checked(length * sizeof(int))];
-            var dst = MemoryMarshal.Cast<byte, int>(data.AsSpan());
+            int size = checked(length * sizeof(int));
+            Memory<byte> data = payload is null ? new byte[size] : payload.AsMemory(column * size, size);
+            var dst = MemoryMarshal.Cast<byte, int>(data.Span);
             byte[]? validity = null;
             int nullCount = 0;
             switch (kind)
