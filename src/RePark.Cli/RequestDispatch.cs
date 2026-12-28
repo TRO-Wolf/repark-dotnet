@@ -14,6 +14,7 @@ internal enum RequestMode { OneShot, Duplex, Worker }
 internal static partial class RequestDispatch
 {
     private const string PartitionAnalysisMetadata = "repark.partition.required_ordinals";
+    private static readonly JsonSerializerOptions PlanJsonOptions = new() { MaxDepth = 256 };
 
     public static async Task Execute(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
         Guid queryId, CancellationToken cancellation, CancellationTokenSource deadline, WorkerPlanCache? plans = null,
@@ -241,7 +242,8 @@ internal static partial class RequestDispatch
         using (mergeProfile?.Measure("plan-prepare"))
             compiled = plans is not null && action != "explain"
                 ? plans.Prepare(request, parquetSources, out reused)
-                : JsonSerializer.SerializeToElement(plan = PlanPreparation.Prepare(request, parquetSources));
+                : JsonSerializer.SerializeToElement(
+                    plan = PlanPreparation.Prepare(request, parquetSources), PlanJsonOptions);
         if (action == "streamingStateStep")
         {
             var streamingObj = request["streaming"] as JsonObject

@@ -147,6 +147,8 @@ public sealed partial class PairDecimalGroupTests
     [InlineData(true, 15, 16)]   // 1 carry + 6 level0 + tail = 8 == FanIn -> merges all 8 directly
     [InlineData(true, 16, 18)]   // 1 carry + 7 level0 + tail = 9 > FanIn -> consolidates 8, then merges 2
     [InlineData(false, 16, 18)]
+    [InlineData(true, 71, 80)]   // 3 levels: [6, 0, 1] + tail = 8 == FanIn -> direct 3-level merge skipping empty level 1
+    [InlineData(true, 72, 82)]   // 3 levels: [7, 0, 1] + tail = 9 > FanIn -> consolidates level 0, skips empty level 1, merges 2
     public void DirectFinalMergeAvoidsRedundantTailConsolidationWithinFanIn(
         bool withCount, int initialRuns, int expectedSpillRuns)
     {
@@ -183,5 +185,76 @@ public sealed partial class PairDecimalGroupTests
             ? SumCount(tight, m => metrics = m, countFirst: true)
             : Bind(tight, m => metrics = m)));
         AssertCleanSpill(metrics);
+    }
+
+    [Fact]
+    public void DynamicPageSizingAdaptsWhenUpstreamJoinReservesMemoryDuringRead()
+    {
+        // Build an upstream cross join over a 1-row slice of a ~9.5 MiB Arrow batch
+        // so it reserves >90% of MaxMemoryBytes on first pull while feeding a spilling
+        // Decimal128(38,2) SUM+COUNT aggregation (Precision > 28 skips AggregateInputSample,
+        // so DecimalGroupRuns starts with the full 10 MiB). Frozen spillRows=2048 would
+        // exceed the remaining ~500 KiB during the 8-way carry.
+        string rightPath = path + ".right.arrows";
+        try
+        {
+            var rightSchema = new Apache.Arrow.Schema(
+            [
+                new Apache.Arrow.Field("k", Apache.Arrow.Types.Int64Type.Default, false),
+                new Apache.Arrow.Field("pad", Apache.Arrow.Types.StringType.Default, false)
+            ], null);
+            const int dimRows = 4930;
+            var pad = new string('x', 2048);
+            var rk = new Apache.Arrow.Int64Array.Builder();
+            var rp = new Apache.Arrow.StringArray.Builder();
+            rk.Append(0);
+            rp.Append("x");
+            for (int i = 1; i < dimRows; i++) { rk.Append(1); rp.Append(pad); }
+            using (var stream = File.Create(rightPath))
+            using (var writer = new Apache.Arrow.Ipc.ArrowStreamWriter(stream, rightSchema))
+            using (var batch = new Apache.Arrow.RecordBatch(rightSchema, [rk.Build(), rp.Build()], dimRows))
+            {
+                writer.WriteStart();
+                writer.WriteRecordBatch(batch);
+                writer.WriteEnd();
+            }
+
+            // 10+ runs trigger an 8-way carry during input.Read() while the upstream
+            // cross join retains >90% of the 10 MiB budget.
+            const int factRows = 22000;
+            var rows = new (long? A, long? B, Int128? Value)[factRows];
+            for (int i = 0; i < factRows; i++)
+                rows[i] = (i % 2200, null, (i % 7) - 3);
+            Write(true, false, rows);
+
+            var options = SpillOptions with
+            {
+                BatchSize = 8192,
+                MaxStateRows = 4096,
+                MaxMemoryBytes = 10L << 20,
+                AdaptiveAggregation = false,
+                ReorderJoins = false
+            };
+            var sources = new Dictionary<string, string> { ["t"] = path, ["d"] = rightPath };
+            const string sql =
+                "SELECT t.a, SUM(t.v) AS s, COUNT(t.v) AS n FROM t " +
+                "CROSS JOIN (SELECT k, pad FROM d WHERE k = 0) s " +
+                "WHERE t.v IS NOT NULL OR s.pad <> '' GROUP BY t.a";
+            var plan = System.Text.Json.JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql));
+            QueryMetrics? metrics = null;
+            var reference = QueryEngine.Bind(plan, sources,
+                options with { BatchDecimalExpressions = false, MaxMemoryBytes = 16L << 20 }, _ => { });
+            var candidate = QueryEngine.Bind(plan, sources, options, m => metrics = m);
+            Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+            Assert.Equal(Read(reference), Read(candidate));
+            Assert.True(metrics!.SpillRuns >= 9, $"SpillRuns={metrics.SpillRuns}, PeakMemoryBytes={metrics.PeakMemoryBytes}");
+            Assert.True(metrics.PeakMemoryBytes > (options.MaxMemoryBytes * 95 / 100),
+                $"SpillRuns={metrics.SpillRuns}, PeakMemoryBytes={metrics.PeakMemoryBytes}");
+            AssertCleanSpill(metrics, options.MaxMemoryBytes);
+        }
+        finally
+        {
+            if (File.Exists(rightPath)) File.Delete(rightPath);
+        }
     }
 }

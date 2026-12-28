@@ -54,7 +54,7 @@ internal static partial class RelationalOps
     private static JsonElement ProjectJoinKeys(JsonElement input, JsonElement names)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { MaxDepth = 64 }))
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { MaxDepth = 256 }))
         {
             writer.WriteStartObject();
             writer.WriteString("op", "project");
@@ -75,7 +75,7 @@ internal static partial class RelationalOps
             writer.WriteEndArray();
             writer.WriteEndObject();
         }
-        return JsonElement.Parse(buffer.WrittenSpan);
+        return JsonElement.Parse(buffer.WrittenSpan, new JsonDocumentOptions { MaxDepth = 256 });
     }
 
     internal static Relation JoinPrepared(Relation left, Relation right, int[] leftKeys, int[] rightKeys,

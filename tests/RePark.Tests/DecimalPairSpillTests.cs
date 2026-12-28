@@ -170,11 +170,11 @@ public sealed partial class PairDecimalGroupTests
         AssertCleanSpill(metrics);
     }
 
-    private void AssertCleanSpill(QueryMetrics metrics)
+    private void AssertCleanSpill(QueryMetrics metrics, long? maxMemoryBytes = null)
     {
         Assert.Equal(0, metrics.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
-        Assert.InRange(metrics.PeakMemoryBytes, 1, SpillOptions.MaxMemoryBytes);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, maxMemoryBytes ?? SpillOptions.MaxMemoryBytes);
         if (Directory.Exists(SpillOptions.SpillDirectory))
         {
             Assert.Empty(Directory.EnumerateFileSystemEntries(SpillOptions.SpillDirectory));

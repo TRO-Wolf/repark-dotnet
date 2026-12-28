@@ -88,6 +88,7 @@ internal static partial class RelationalOps
 
         private void Grow()
         {
+            token.ThrowIfCancellationRequested();
             var next = new int[heads.Length * 2];
             for (int i = 0; i < groups.Count; i++)
             {
@@ -112,7 +113,7 @@ internal static partial class RelationalOps
         {
             using var memory = QueryResources.Current.MemoryAccount("Hash aggregate");
             using var groups = new PooledPages<PairDecimalGroup>();
-            var index = new DecimalPairIndex(groups, memory, options, ct);
+            DecimalPairIndex? index = new DecimalPairIndex(groups, memory, options, ct);
             long fixedBytes = GroupStateBytes(1);
             bool anyNullKeys = false, anyNullValues = false;
             foreach (var batch in input.Read(ct))
@@ -174,6 +175,9 @@ internal static partial class RelationalOps
                 }
             }
 
+            // Release the hash index before emitting batches so large LOH bucket arrays
+            // can be collected while downstream operators consume the output stream.
+            index = null;
             bool fastDirect = BitConverter.IsLittleEndian && !anyNullKeys && !anyNullValues;
             for (int start = 0; start < groups.Count;)
             {

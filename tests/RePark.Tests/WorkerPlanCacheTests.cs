@@ -80,4 +80,33 @@ public sealed class WorkerPlanCacheTests
         cache.Prepare(request, names, out hit);
         Assert.True(hit);
     }
+
+    [Fact]
+    public void DeepExpandedPlansBeyondDefaultJsonDepth64SucceedAndCache()
+    {
+        var cache = new WorkerPlanCache();
+        var names = new HashSet<string> { "t" };
+        // Build a 40-deep plan referencing a 35-deep binding -> expanded depth 75 (> 64, <= 160).
+        static JsonObject Nest(int depth, JsonObject leaf)
+        {
+            var cur = leaf;
+            for (int i = 0; i < depth; i++)
+                cur = new JsonObject { ["op"] = "limit", ["count"] = 100, ["input"] = cur };
+            return cur;
+        }
+        var request = new JsonObject
+        {
+            ["plan"] = Nest(40, new JsonObject { ["op"] = "ref", ["id"] = "sub" }),
+            ["bindings"] = new JsonObject
+            {
+                ["sub"] = Nest(35, new JsonObject { ["op"] = "scan", ["name"] = "t" })
+            }
+        };
+        var compiled = cache.Prepare(request, names, out bool hit);
+        Assert.False(hit);
+        Assert.Equal("limit", compiled.GetProperty("op").GetString());
+        var again = cache.Prepare(request, names, out hit);
+        Assert.True(hit);
+        Assert.Equal("limit", again.GetProperty("op").GetString());
+    }
 }

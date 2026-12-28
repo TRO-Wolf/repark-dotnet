@@ -291,8 +291,10 @@ def main() -> None:
         parser.error("Use the installed wheel on Linux with REPARK_CLI and QENGINE_CLI unset")
     if not 0.001 <= args.scale_factor <= 1 or args.warm_repeats < 1:
         parser.error("Expected SF0.001 through SF1 and at least one warm action")
-    if min(args.max_memory_bytes, args.max_state_rows) < 1:
-        parser.error("Memory and state row limits must be positive")
+    if not 1 <= args.max_state_rows <= 2**31 - 1:
+        parser.error("--max-state-rows must be a positive 32-bit integer")
+    if not 1 <= args.max_memory_bytes <= 2**63 - 1:
+        parser.error("--max-memory-bytes must be a positive 64-bit integer")
     settings = _SETTINGS.copy()
     settings["max_memory_bytes"] = args.max_memory_bytes
     settings["max_state_rows"] = args.max_state_rows

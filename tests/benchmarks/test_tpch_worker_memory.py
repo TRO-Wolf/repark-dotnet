@@ -304,3 +304,27 @@ def test_idle_snapshot_precedes_the_event_and_settled_follows_configured_delay(
     expected.extend(["release" if release else "observe", ("sleep", 2), "observe", "query", "observe", "profile"])
     assert events == expected
     assert [action["kind"] for action in result["actions"]] == ["first", "warm", "revisit"]
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--max-state-rows", "0"),
+        ("--max-state-rows", str(2**31)),
+        ("--max-memory-bytes", "0"),
+        ("--max-memory-bytes", str(2**63)),
+    ],
+)
+def test_main_rejects_out_of_range_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str, value: str
+) -> None:
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.delenv("REPARK_CLI", raising=False)
+    monkeypatch.delenv("QENGINE_CLI", raising=False)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["tpch_worker_memory", flag, value, "--output", str(tmp_path / "out.json")],
+    )
+    with pytest.raises(SystemExit) as error:
+        memory.main()
+    assert error.value.code == 2

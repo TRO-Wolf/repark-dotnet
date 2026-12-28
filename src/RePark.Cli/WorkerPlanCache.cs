@@ -22,7 +22,7 @@ internal sealed class WorkerPlanCache
         // of Parquet names changes how a scan is expanded. Include every view
         // and binding and preserve the JSON representation of numeric literals.
         var candidate = new ArrayBufferWriter<byte>(512);
-        using (var writer = new Utf8JsonWriter(candidate, new JsonWriterOptions { MaxDepth = 64 }))
+        using (var writer = new Utf8JsonWriter(candidate, new JsonWriterOptions { MaxDepth = 256 }))
         {
             writer.WriteStartObject();
             WriteField(writer, request, "sql");
@@ -41,9 +41,9 @@ internal sealed class WorkerPlanCache
         var expanded = PlanPreparation.Prepare(request, parquetSources);
         var nextKey = candidate.WrittenCount <= MaxRequestBytes ? candidate.WrittenSpan.ToArray() : null;
         candidate.ResetWrittenCount();
-        using (var writer = new Utf8JsonWriter(candidate, new JsonWriterOptions { MaxDepth = 64 }))
+        using (var writer = new Utf8JsonWriter(candidate, new JsonWriterOptions { MaxDepth = 256 }))
             expanded.WriteTo(writer);
-        var compiled = JsonElement.Parse(candidate.WrittenSpan);
+        var compiled = JsonElement.Parse(candidate.WrittenSpan, new JsonDocumentOptions { MaxDepth = 256 });
         if (nextKey is not null && candidate.WrittenCount <= MaxPlanBytes)
         {
             key = nextKey;

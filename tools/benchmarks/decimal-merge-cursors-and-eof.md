@@ -134,7 +134,7 @@ In `recovery` (`A → E`), Q20 warm calls 1–13 fell **25.04%** (`355.6 → 266
 
 ## Reproduction
 
-Follow the [RAM-backed setup](ram-backed-analytical-checks.md#reproduce-safely-on-linux) through `run_checked`, build clean [Release wheels](decimal-spill-sort-startup.md#reproduction) for `2b201d2` (`A`), `b40d8e4` (`B`), `e400c5d` (`D`) and `d48f499` (`E`) using the pinned SDK (`11.0.100`), install into separate Python 3.12 environments on tmpfs, select four idle physical cores in `cpus`, and define `q20_sessions`, `matrix` and `bounded` as in [analytical-execution-handoff.md](../../docs/analytical-execution-handoff.md).
+Follow the [RAM-backed setup](ram-backed-analytical-checks.md#reproduce-safely-on-linux) through `run_checked`, build clean [Release wheels](decimal-spill-sort-startup.md#reproduction) for `2b201d2` (`A`), `b40d8e4` (`B`), `e400c5d` (`D`) and `d48f499` (`E`) using the pinned SDK (`11.0.100`), install into separate Python 3.12 environments on tmpfs (plus a second independent installation of wheel `B` as `B2` for the unchanged-wheel control), select four idle physical cores in `cpus`, and define `q20_sessions`, `matrix` and `bounded` as in [analytical-execution-handoff.md](../../docs/analytical-execution-handoff.md).
 
 ```bash
 q20_sessions reproduce "$A" "$B"

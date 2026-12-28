@@ -1016,6 +1016,18 @@ def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_sep
         (matrix / "plan.json").write_text(json.dumps({**plan, "expect_added_capability": "other"}))
         with pytest.raises(ComparisonError, match="capability"):
             summarize_matrix(matrix, resources)
+        (matrix / "plan.json").write_text(json.dumps(plan))
+        # Candidate legs b1 and b2 must also match each other's capability list order.
+        for client in range(2):
+            b2 = json.loads((matrix / f"b2-{client}.json").read_text())
+            replace(b2, "repark_dotnet.native_identity.capabilities", [added, "worker"])
+            (matrix / f"b2-{client}.json").write_text(json.dumps(b2))
+        with pytest.raises(ComparisonError, match="capabilities"):
+            summarize_matrix(matrix, resources)
+        for client in range(2):
+            b2 = json.loads((matrix / f"b2-{client}.json").read_text())
+            replace(b2, "repark_dotnet.native_identity.capabilities", ["worker", added])
+            (matrix / f"b2-{client}.json").write_text(json.dumps(b2))
     plan["buffer_parquet_input"] = "a" if buffered != "a" else "b"
     (matrix / "plan.json").write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="buffer_parquet_input"):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tools.benchmarks.run_tpch_matrix import MODES, Interval, Mode, Workload, check_plan, overlap
@@ -116,9 +118,43 @@ def test_query_selection_and_scale_reach_the_driver() -> None:
     for size in (True, 0, -1, 2**31):
         with pytest.raises(ValueError, match="batch-size"):
             Workload(batch_size=size)
-    for scale in (float("nan"), 0.0, 0.0009, 1.1):
+    for scale in (True, float("nan"), 0.0, 0.0009, 1.1):
         with pytest.raises(ValueError, match="scale-factor"):
             Workload(scale)
+    with pytest.raises(ValueError, match="schema-timings"):
+        Workload(schema_timings=1)  # type: ignore[arg-type]
     for selection in ((), (9, 9), (17, 0), (23,)):
         with pytest.raises(ValueError, match="query numbers"):
             Workload(queries=selection)
+
+
+def test_empty_expect_added_capability_fails_fast_and_checks_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools.benchmarks.run_tpch_matrix import check_input_buffer, main
+
+    with pytest.raises(ValueError, match="Invalid matrix leg label"):
+        check_input_buffer({}, None, "")
+    out_dir = tmp_path / "matrix-out"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_tpch_matrix",
+            "--baseline",
+            str(tmp_path / "a"),
+            "--candidate",
+            str(tmp_path / "b"),
+            "--mode",
+            "serial",
+            "--cpus",
+            "0",
+            "--output-dir",
+            str(out_dir),
+            "--expect-added-capability",
+            "",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert not out_dir.exists()

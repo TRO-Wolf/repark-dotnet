@@ -1098,3 +1098,93 @@ def test_filter_pairs_reject_conflicting_controls(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(SystemExit) as error:
         cold.main()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "status_text",
+    [
+        "VmHWM:\t0 kB\nVmRSS:\t0 kB\n",
+        "VmHWM:\t١٢٣ kB\nVmRSS:\t١٢٣ kB\n",
+    ],
+)
+def test_worker_residency_rejects_zero_and_non_ascii_digits(tmp_path: Path, status_text: str) -> None:
+    proc = tmp_path / "proc"
+    pid_dir = proc / "42"
+    pid_dir.mkdir(parents=True)
+    (pid_dir / "status").write_text(status_text)
+    (pid_dir / "stat").write_text("42 (RePark.Cli) S " + "0 " * 18 + "777 0\n")
+    counters: dict[str, object] = {"after": {"pid": 42, "process_start_ticks": 777}}
+    with pytest.raises(ValueError):
+        cold.worker_residency(counters, proc=proc)
+
+
+def test_session_sample_collects_worker_residency_before_runtime_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    slot = SimpleNamespace(_process=None)
+    session = cast(
+        Session,
+        SimpleNamespace(
+            _worker=slot,
+            read=SimpleNamespace(parquet=lambda path: SimpleNamespace(createOrReplaceTempView=lambda name: None)),
+        ),
+    )
+
+    @contextmanager
+    def create_session(**options: object) -> Iterator[Session]:
+        yield session
+
+    def query(*args: object, **kwargs: object) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+        events.append("query")
+        slot._process = SimpleNamespace(pid=42)
+        return (
+            pa.table({"n": pa.array([1], type=pa.int32())}),
+            [{"n": 1}],
+            {"start_ns": 1, "end_ns": 2, "action_counters": {"after": {"pid": 42, "process_start_ticks": 777}}},
+        )
+
+    def residency(counters: dict[str, object]) -> dict[str, int]:
+        events.append("residency")
+        return {
+            "pid": 42,
+            "process_start_ticks": 777,
+            "read_start_ns": 3,
+            "read_end_ns": 4,
+            "resident_bytes": 1024,
+            "process_peak_resident_bytes": 2048,
+        }
+
+    monkeypatch.setattr(cold, "Session", create_session)
+    monkeypatch.setattr(cold, "query_action", query)
+    monkeypatch.setattr(cold, "worker_residency", residency)
+    args = argparse.Namespace(
+        batch_size=8192,
+        execution_parallelism=1,
+        parquet_parallelism=1,
+        max_memory_bytes=1 << 20,
+        max_state_rows=1000,
+        max_spill_bytes=1 << 20,
+        no_spill=True,
+        timeout_seconds=2,
+        warm_repeats=0,
+        worker_totals=False,
+        worker_residency=True,
+        thread_scheduler=False,
+        no_filter_distinct_count=False,
+        no_typed_distinct_count=False,
+        no_fuse_distinct_count=False,
+    )
+    result, _ = cold.session_sample(
+        tmp_path, cold.tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args, False, None
+    )
+    assert events == ["query", "residency"]
+    actions = cast(list[dict[str, object]], result["actions"])
+    assert actions[0]["residency"] == {
+        "pid": 42,
+        "process_start_ticks": 777,
+        "read_start_ns": 3,
+        "read_end_ns": 4,
+        "resident_bytes": 1024,
+        "process_peak_resident_bytes": 2048,
+    }

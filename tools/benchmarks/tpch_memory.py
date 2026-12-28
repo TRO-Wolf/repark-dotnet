@@ -15,6 +15,7 @@ from tools.benchmarks.compare_tpch import (
     _list,
     _object,
     _unique_object,
+    compare_artifacts,
     load_artifact,
     validate_artifact,
 )
@@ -132,12 +133,18 @@ def summarize_matrix(benchmark: Path, resources: Path) -> dict[str, object]:
     workers: dict[str, object] = {}
     groups: set[int] = set()
     reference: object | None = None
+    candidate_reference: object | None = None
     for label in ORDER:
         artifacts = [load_artifact(benchmark / f"{label}-{client}.json") for client in range(clients)]
         for artifact in artifacts:
             if reference is None:
                 reference = artifact
             check_matrix_client(reference, artifact, label, buffered, plan.get("expect_added_capability"))
+            if label.startswith("b"):
+                if candidate_reference is None:
+                    candidate_reference = artifact
+                else:
+                    compare_artifacts(candidate_reference, artifact)
         evidence = synchronized_evidence(artifacts)
         groups.add(_int(evidence["process_group"], "process_group", 1))
         workers[label] = evidence["worker_profiles"]

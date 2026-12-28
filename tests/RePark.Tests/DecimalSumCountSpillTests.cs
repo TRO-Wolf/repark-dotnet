@@ -331,4 +331,41 @@ public sealed partial class PairDecimalGroupTests
         Assert.Equal(2, ((Int64Array)first.Column(2)).GetValue(0));
         Assert.Equal((Int128)0, DecimalMath.Read((Decimal128Array)first.Column(1), 0));
     }
+
+    [Fact]
+    public void RefillIndexEarlyExitAndSlicedInputBatchesPreserveExactResults()
+    {
+        // A 1024-row buffer with key span 3500 (< 4 * 1024) compacts to 700 distinct keys
+        // (<= 819 refillLimit), but the position map needs ~3566 ints (~300 GroupSum slots),
+        // leaving limit (~724) <= refillLimit (819) so RefillIndex.Initialize exits early and
+        // falls back to ordinary appending on subsequent rows (fed through a slicing filter).
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int pass = 0; pass < 3; pass++)
+        {
+            // Prefix rows dropped by WHERE b > 0 produce Offset != 0 sliced Arrow batches.
+            for (int skip = 0; skip < 19; skip++) rows.Add((skip, 0, 999));
+            for (int i = 0; i < 1024; i++)
+            {
+                long? key = i switch
+                {
+                    0 => null,
+                    1 => 0,
+                    2 => 3500,
+                    _ => (i % 697) * 5
+                };
+                rows.Add((key, 1, i % 13 == 0 ? null : (pass % 2 == 0 ? i : -i)));
+            }
+        }
+        Write(true, false, rows.ToArray());
+        var options = SpillOptions with { BatchSize = 311, MaxStateRows = 1024 };
+        const string sql = "SELECT a, SUM(v) AS s, COUNT(v) AS n FROM t WHERE b > 0 GROUP BY a";
+        var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql));
+        var sources = new Dictionary<string, string> { ["t"] = path };
+        QueryMetrics? metrics = null;
+        var reference = QueryEngine.Bind(plan, sources, options with { BatchDecimalExpressions = false }, _ => { });
+        var candidate = QueryEngine.Bind(plan, sources, options, m => metrics = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        Assert.Equal(Read(reference), Read(candidate));
+        AssertCleanSpill(metrics!);
+    }
 }

@@ -199,9 +199,11 @@ internal static partial class RelationalOps
         {
             if (reserved == 0) return;
             if (partials is not null)
-                foreach (var table in partials) ArrayPool<Partial>.Shared.Return(table);
+                foreach (var table in partials)
+                    if (table is not null) ArrayPool<Partial>.Shared.Return(table);
             if (orders is not null)
-                foreach (var rows in orders) ArrayPool<int>.Shared.Return(rows);
+                foreach (var rows in orders)
+                    if (rows is not null) ArrayPool<int>.Shared.Return(rows);
             if (lengths is not null) ArrayPool<int>.Shared.Return(lengths);
             if (magnitudes is not null) ArrayPool<ulong>.Shared.Return(magnitudes);
             if (staged is not null) ArrayPool<Staged>.Shared.Return(staged);

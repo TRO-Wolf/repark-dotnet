@@ -90,6 +90,36 @@ public sealed class JoinKernelPerfTests : IDisposable
     }
 
     [Theory]
+    [InlineData("left_semi", 1)]
+    [InlineData("left_anti", 0)]
+    public void DeepExistenceJoinRightSubtreesBeyondDepth64Succeed(string how, int expectedRows)
+    {
+        WriteLeft(false, [1]);
+        Write("right.arrows", [new Field("k", Int32Type.Default, false), new Field("extra", Int32Type.Default, false)],
+            [Keys(false, [1]), Keys(false, [9])]);
+        var right = new System.Text.Json.Nodes.JsonObject { ["op"] = "scan", ["name"] = "rhs" };
+        for (int i = 0; i < 70; i++)
+            right = new System.Text.Json.Nodes.JsonObject { ["op"] = "limit", ["count"] = 10, ["input"] = right };
+        var joinNode = new System.Text.Json.Nodes.JsonObject
+        {
+            ["op"] = "join",
+            ["how"] = how,
+            ["keys"] = new System.Text.Json.Nodes.JsonArray("k"),
+            ["left"] = new System.Text.Json.Nodes.JsonObject { ["op"] = "scan", ["name"] = "lhs" },
+            ["right"] = right
+        };
+        var plan = JsonSerializer.SerializeToElement(joinNode, new JsonSerializerOptions { MaxDepth = 256 });
+        var relation = QueryEngine.Bind(plan, new Dictionary<string, string>
+        {
+            ["lhs"] = Path.Combine(root.FullName, "left.arrows"),
+            ["rhs"] = Path.Combine(root.FullName, "right.arrows")
+        }, new EngineOptions());
+        int count = 0;
+        foreach (var batch in relation.Read(default)) using (batch) count += batch.Length;
+        Assert.Equal(expectedRows, count);
+    }
+
+    [Theory]
     [InlineData(false, "left_semi")]
     [InlineData(false, "left_anti")]
     [InlineData(true, "left_semi")]

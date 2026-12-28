@@ -621,10 +621,10 @@ def worker_residency(counters: dict[str, object], proc: Path = Path("/proc")) ->
         if not separator or key not in ("VmRSS", "VmHWM"):
             continue
         parts = text.split()
-        if key in values or len(parts) != 2 or parts[1] != "kB" or not parts[0].isdecimal():
+        if key in values or len(parts) != 2 or parts[1] != "kB" or not parts[0].isascii() or not parts[0].isdecimal():
             raise ValueError(f"Malformed {key} in process status")
         values[key] = int(parts[0]) * 1024
-    if len(values) != 2 or values["VmHWM"] < values["VmRSS"]:
+    if len(values) != 2 or values["VmRSS"] <= 0 or values["VmHWM"] < values["VmRSS"]:
         raise ValueError("Missing or inconsistent worker residency")
     return {
         "pid": pid,

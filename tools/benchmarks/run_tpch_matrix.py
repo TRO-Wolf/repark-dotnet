@@ -38,6 +38,8 @@ def check_input_buffer(artifact: object, side: object, label: str) -> None:
     """Validate every client before allowing this one configuration difference across builds."""
     if side not in (None, "a", "b"):
         raise ValueError("Invalid buffer_parquet_input side")
+    if not label or label[0] not in ("a", "b"):
+        raise ValueError(f"Invalid matrix leg label {label!r}")
     if _object(artifact, "artifact").get("buffer_parquet_input", False) is not (side == label[0]):
         raise ValueError(f"Unexpected buffer_parquet_input for {label}")
 
@@ -62,10 +64,12 @@ class Workload:
     schema_timings: bool = False
 
     def __post_init__(self) -> None:
-        if not 0.001 <= self.scale_factor <= 1:
+        if isinstance(self.scale_factor, bool) or not 0.001 <= self.scale_factor <= 1:
             raise ValueError("scale-factor must be between 0.001 and 1")
         if type(self.batch_size) is not int or not 1 <= self.batch_size <= 2**31 - 1:
             raise ValueError("batch-size must be a positive 32-bit integer")
+        if type(self.schema_timings) is not bool:
+            raise ValueError("schema-timings must be a boolean")
         selected = set(self.queries)
         if not selected or len(selected) != len(self.queries) or selected.difference(ALL_QUERIES):
             raise ValueError("select unique query numbers from 1 through 22")
@@ -259,6 +263,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
         raise ValueError("Requested CPU outside process affinity")
     if os.environ.get("REPARK_CLI") or os.environ.get("QENGINE_CLI"):
         raise ValueError("Unset REPARK_CLI and QENGINE_CLI to use the installed workers")
+    if args.expect_added_capability is not None:
+        _text(args.expect_added_capability, "expect_added_capability")
     # Preserve virtualenv symlinks. Resolving an interpreter symlink can
     # silently switch both clients back to the system installation.
     builds = {"a": args.baseline.absolute(), "b": args.candidate.absolute()}
@@ -337,6 +343,7 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
             return Interval(start, perf_counter() - origin)
 
     reference: object | None = None
+    candidate_reference: object | None = None
     for label in ORDER:
         with tempfile.TemporaryDirectory(prefix=f"sync-{label}-", dir=root) as directory:
             synchronize = Path(directory) if args.synchronize_clients else None
@@ -360,6 +367,11 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
                 reference = artifact
             check_plan(artifact, mode, args.runs, args.warm_repeats, workload, args.profile_repeats)
             check_matrix_client(reference, artifact, label, buffered, args.expect_added_capability)
+            if label.startswith("b"):
+                if candidate_reference is None:
+                    candidate_reference = artifact
+                else:
+                    compare_artifacts(candidate_reference, artifact)
         if args.synchronize_clients:
             evidence = synchronized_evidence(artifacts)
             (root / f"{label}-memory.json").write_text(json.dumps(evidence, indent=2, allow_nan=False))
@@ -417,6 +429,8 @@ def main() -> None:
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:
         parser.error("--runs and --warm-repeats must be positive")
+    if args.expect_added_capability is not None and not args.expect_added_capability:
+        parser.error("--expect-added-capability must be a nonempty string")
     if not math.isfinite(args.synchronize_timeout) or not 0 < args.synchronize_timeout <= 3600:
         parser.error("--synchronize-timeout must be finite and between 0 and 3600 seconds")
     try:

@@ -182,7 +182,7 @@ The existing `batch_predicates` control now includes Date32 column comparisons a
 
 ## Integer pair decimal sums
 
-The [aggregate dispatcher](../src/RePark/Operators/Aggregates/StatefulAggregate.cs) selects the [integer pair reducer](../src/RePark/Operators/Aggregates/IntegerPairDecimalGroups.cs) for two Int32 or Int64 keys and a single decimal SUM when batch decimal expressions are enabled and no spill directory is set. A value-type pair holds both null flags and values. A dictionary maps it to a slot in a first-seen list. The accumulator updates in place and the result builders write the original integer widths and widened Decimal128 sum to Arrow.
+The [aggregate dispatcher](../src/RePark/Operators/Aggregates/StatefulAggregate.cs) selects the [integer pair reducer](../src/RePark/Operators/Aggregates/IntegerPairDecimalGroups.cs) for two Int32 or Int64 keys and a single decimal SUM when batch decimal expressions are enabled and no spill directory is set. A value-type pair holds both null flags and values. An intrusive slot-chained index (`DecimalPairIndex`) over pooled unmanaged pages (`PooledPages<PairDecimalGroup>`) maps each pair to its stable group slot in first-seen order without a second key copy, and is released before batch emission. The accumulator updates in place and the result builders write the original integer widths and widened Decimal128 sum to Arrow.
 
 The reducer checks cancellation during input and output. It charges the generic group budget, including each non-null key, and uses the same wide sum and precision checks. Spill-enabled plans keep the ordered path. Mixed aggregates keep their normal dispatch. See the [native parity and resource tests](../tests/RePark.Tests/PairDecimalGroupTests.cs).
 

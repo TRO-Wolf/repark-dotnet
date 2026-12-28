@@ -369,7 +369,7 @@ internal static partial class RelationalOps
                         else
                         {
                             if (validity is not null) SetBit(validity, i);
-                            dst[i] = checked((int)unchecked((long)group.Total.Low));
+                            dst[i] = checked((int)group.Total.Low);
                         }
                     }
                     break;

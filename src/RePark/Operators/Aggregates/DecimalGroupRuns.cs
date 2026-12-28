@@ -64,9 +64,11 @@ internal static partial class RelationalOps
             var levels = new List<List<DecimalRun>>();
             // Keep at most eight reader frames, one output frame and the
             // merge buffer live alongside a generation buffer during carries.
-            int pageRows = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows),
-                Math.Min(8192, memory.AvailableBytes / 4096));
-            int spillRows = Math.Min(pageRows, MaxSpillPageRows);
+            // Re-evaluate against live headroom in case upstream operators
+            // reserve or release memory during input.Read().
+            int PageRows() => (int)Math.Max(1L, Math.Min(Math.Min(options.BatchSize, options.MaxStateRows),
+                Math.Min(8192L, (memory.AvailableBytes + memory.HeldBytes) / 4096)));
+            int SpillRows() => Math.Min(PageRows(), MaxSpillPageRows);
             GroupSum[] buffer = [];
             RefillIndex refill = default;
             int count = 0;
@@ -119,7 +121,7 @@ internal static partial class RelationalOps
             else Compact(allowRefill: false);
             if (levels.Count == 0)
             {
-                foreach (var page in Pages(buffer, count, pageRows, output, memory)) yield return page.Batch;
+                foreach (var page in Pages(buffer, count, PageRows(), output, memory)) yield return page.Batch;
                 yield break;
             }
 
@@ -139,7 +141,7 @@ internal static partial class RelationalOps
                     var finalRuns = new List<DecimalRun>(remaining);
                     for (int i = depth; i < levels.Count; i++) finalRuns.AddRange(levels[i]);
                     finalRuns.Add(tail);
-                    foreach (var page in Merge(finalRuns, pageRows, output, memory)) yield return page.Batch;
+                    foreach (var page in Merge(finalRuns, PageRows(), output, memory)) yield return page.Batch;
                     yield break;
                 }
                 var level = levels[depth];
@@ -194,7 +196,7 @@ internal static partial class RelationalOps
             {
                 var bounds = MeasureBounds(buffer, count);
                 var schema = SpillSchema(bounds);
-                var run = files.Write(Pages(buffer, count, spillRows, schema, memory), token, schema);
+                var run = files.Write(Pages(buffer, count, SpillRows(), schema, memory), token, schema);
                 count = 0;
                 return new(run, bounds);
             }
@@ -215,7 +217,7 @@ internal static partial class RelationalOps
             {
                 var bounds = MergeBounds(runs);
                 var schema = SpillSchema(bounds);
-                var result = files.Write(Merge(runs, spillRows, schema, memory), token, schema);
+                var result = files.Write(Merge(runs, SpillRows(), schema, memory), token, schema);
                 foreach (var run in runs) files.Delete(run.File);
                 runs.Clear();
                 return new(result, bounds);
