@@ -134,6 +134,8 @@ FROM line_items
 GROUP BY part_id, supplier_id
 ```
 
+Both decimal spill paths select typed integer and Decimal128 buffers once per input batch when the host is little-endian and every input column is null-free. Each key span includes its own Arrow offset. The decimal view starts at the amount column’s offset in 128-bit values. The views live only for that input batch, including any buffer refills. If any column has nulls or the host is big-endian, the reducer uses the existing per-value readers. The [input study](../tools/benchmarks/decimal-group-input.md) compares the two paths.
+
 The [sorter](../src/RePark/Operators/Aggregates/DecimalGroupRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a non-null indicator in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
 
 The input buffer grows up to the smallest of the ordered row allowance, 1,048,576 rows and a quarter of the remaining tracked budget including its own allocation. The sorter charges both arrays during growth. It orders keys with nulls first and combines equal pairs in place. A buffer that holds the complete input needs no spill file. A full buffer spills only when another row arrives.

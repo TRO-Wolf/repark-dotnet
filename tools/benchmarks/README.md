@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [decimal input study](decimal-group-input.md) compares batch access to integer keys and Decimal128 coefficients across Q17, Q20 and a workload with 864 recurring keys.
+
 The [decimal merge cursor and EOF study](decimal-merge-cursors-and-eof.md) reproduces Q20 with unchanged-wheel controls, traces all five Q17 intermediate consolidations, and measures batch-cached merge cursors, direct column builders and direct multi-level EOF merges across SF 0.25 and SF 0.1 controls.
 
 The [decimal run width study](decimal-run-widths.md) measures Q17 and Q20 spill files, separates Q20 accumulation from merging, and explains why we kept the existing sort.

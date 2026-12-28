@@ -2,6 +2,8 @@
 
 > [!NOTE]
 > **Completed handoff.** This plan was executed on `codex/bounded-merge-and-worker-latency` (`e400c5d`, `d48f499`, `a4a25cd`). See [decimal-merge-cursors-and-eof.md](../tools/benchmarks/decimal-merge-cursors-and-eof.md) for the verified Q20 reproduction, unchanged-wheel controls, Q17 intermediate trace, accepted changes, and SF 0.1 regression checks. After those commits, `ReadKey` was replaced by `RunCursor` in [DecimalGroupPages.cs](../src/RePark/Operators/Aggregates/DecimalGroupPages.cs) and Q17 writes four intermediate decimal runs instead of five. See [roadmap.md](roadmap.md#current-priorities) for the next unresolved costs.
+>
+> **Follow-up after the audit.** The [input comparison](../tools/benchmarks/decimal-group-input.md) uses `a93672f` as its baseline and selects `ff1e937`. Use the [current roadmap](roadmap.md#current-priorities) for the next experiment. The steps below preserve the original comparison and shell helpers.
 
 **Start by reproducing the Q20 regression before editing the engine.** The goal is to recover the time and CPU lost in repeated four-core sessions while keeping the smaller Arrow spill files. Q17 intermediate merges come next. The [roadmap](roadmap.md#current-priorities) tracks the broader queue.
 
