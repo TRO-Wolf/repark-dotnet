@@ -10,15 +10,17 @@ internal static partial class RelationalOps
         // round a quota-limited buffer up or retain a large one per worker thread.
         private sealed class RowBuffer(int capacity = 0) : IDisposable
         {
-            // One idle array per power of two, at most 64,512 rows per process.
+            // One idle array per size class, at most 64,512 rows per process.
+            // Round only the slot index. Adaptive admission can leave an
+            // irregular row allowance, which must still match exactly.
             private const int Minimum = 1024, Maximum = 32768;
             private static readonly GroupSum[]?[] Idle = new GroupSum[1 + BitOperations.Log2(Maximum / Minimum)][];
 
             internal GroupSum[] Rows { get; private set; } = Take(capacity);
 
             private static int Slot(int length) =>
-                length is >= Minimum and <= Maximum && BitOperations.IsPow2(length)
-                    ? BitOperations.Log2((uint)(length / Minimum)) : -1;
+                length is >= Minimum and <= Maximum
+                    ? BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)length) / Minimum) : -1;
 
             // Both consumers assign the whole GroupSum before reading a slot.
             // The single-key refill map is also initialized before use.
@@ -26,7 +28,8 @@ internal static partial class RelationalOps
             {
                 if (length == 0) return [];
                 int slot = Slot(length);
-                if (slot >= 0 && Interlocked.Exchange(ref Idle[slot], null) is { } rows) return rows;
+                if (slot >= 0 && Interlocked.Exchange(ref Idle[slot], null) is { } rows &&
+                    rows.Length == length) return rows;
                 return new GroupSum[length];
             }
 

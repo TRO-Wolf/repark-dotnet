@@ -5,6 +5,30 @@ namespace RePark.Tests;
 
 public sealed partial class PairDecimalGroupTests
 {
+    [Fact]
+    public void AlternatingLimitsInOneSizeClassStillSpillAtTheExactRowLimit()
+    {
+        // Each limit shares the same idle slot. A larger array would admit too
+        // many groups, and a smaller one would force a premature spill.
+        foreach (int size in new[] { 4095, 2051, 3072, 4096 })
+        {
+            var options = SpillOptions with { MaxStateRows = size, BatchSize = 1024, MaxMemoryBytes = 64 << 20 };
+            foreach (int extra in new[] { 0, 1 })
+            {
+                var rows = new (long? A, long? B, Int128? Value)[size + extra];
+                for (int i = 0; i < rows.Length; i++)
+                    rows[i] = (size - i, i, extra == 0 ? -i : null);
+                Write(true, true, rows);
+                QueryMetrics? report = null;
+                var result = Read(Bind(options, m => report = m));
+                Assert.Equal(rows.Length, result.Count);
+                Assert.Equal(extra == 0 ? $"1|{size - 1}|{1 - size}" : $"0|{size}|", result[0]);
+                Assert.Equal(extra == 0 ? 0 : 2, report!.SpillRuns);
+                AssertCleanSpill(report, options.MaxMemoryBytes);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false, 2048)]
     [InlineData(true, 2048)]
