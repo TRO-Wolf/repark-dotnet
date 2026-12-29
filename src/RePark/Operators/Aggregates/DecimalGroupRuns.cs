@@ -94,7 +94,8 @@ internal static partial class RelationalOps
             int PageRows() => (int)Math.Max(1L, Math.Min(Math.Min(options.BatchSize, options.MaxStateRows),
                 Math.Min(8192L, (memory.AvailableBytes + memory.HeldBytes) / 4096)));
             int SpillRows() => Math.Min(PageRows(), MaxSpillPageRows);
-            GroupSum[] buffer = [];
+            using var generation = new RowBuffer();
+            var buffer = generation.Rows;
             RefillIndex refill = default;
             int count = 0;
             foreach (var batch in input.Read(token))
@@ -169,6 +170,7 @@ internal static partial class RelationalOps
             // Only flush a full run when another input row arrives, so the
             // final run is nonempty even after carrying through all levels.
             var tail = WriteRun();
+            generation.Dispose();
             memory.Release(32L + buffer.Length * RowBytes);
             buffer = [];
             // Merge all remaining runs directly once they fit within FanIn
@@ -199,7 +201,7 @@ internal static partial class RelationalOps
                 int size = (int)Math.Min(capacity, Math.Max(1024L, buffer.Length * 2L));
                 if (size <= buffer.Length || !memory.TryReserve(32L + size * RowBytes)) return false;
                 int old = buffer.Length;
-                System.Array.Resize(ref buffer, size);
+                buffer = generation.Grow(size);
                 if (old > 0) memory.Release(32L + old * RowBytes);
                 return true;
             }
@@ -283,9 +285,10 @@ internal static partial class RelationalOps
                     readers[opened++] = reader;
                     reader.Load(token);
                 }
+                using var staging = new RowBuffer(pageRows);
                 var outputPages = WithCount
-                    ? MergeCounts(readers, pageRows, schema, memory)
-                    : MergePairs(readers, pageRows, schema, memory);
+                    ? MergeCounts(readers, staging.Rows, schema, memory)
+                    : MergePairs(readers, staging.Rows, schema, memory);
                 foreach (var page in outputPages) yield return page;
             }
             finally
@@ -297,7 +300,7 @@ internal static partial class RelationalOps
 
         // Single-key sums often have one partial in nearly every run.
         // Consume all matching heads and select the next key in one pass.
-        private IEnumerable<SortPage> MergeCounts(RunCursor[] readers, int pageRows, Schema schema,
+        private IEnumerable<SortPage> MergeCounts(RunCursor[] readers, GroupSum[] groups, Schema schema,
             ResourceAccount memory)
         {
             int n = readers.Length;
@@ -317,7 +320,6 @@ internal static partial class RelationalOps
                     bestKey = k;
                 }
             }
-            var groups = new GroupSum[pageRows];
             int used = 0;
             while (bestState != 0)
             {
@@ -358,16 +360,16 @@ internal static partial class RelationalOps
                 else if (fastSum != 0) group.Total.Add(fastSum);
                 groups[used++] = group;
                 if (used < groups.Length) continue;
-                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                foreach (var page in Pages(groups, used, groups.Length, schema, memory)) yield return page;
                 used = 0;
             }
             if (used > 0)
-                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                foreach (var page in Pages(groups, used, groups.Length, schema, memory)) yield return page;
         }
 
         // With two keys, a group may appear in only one run. Advance only
         // those readers tied for the smallest key using a small inline min-heap.
-        private IEnumerable<SortPage> MergePairs(RunCursor[] readers, int pageRows, Schema schema,
+        private IEnumerable<SortPage> MergePairs(RunCursor[] readers, GroupSum[] groups, Schema schema,
             ResourceAccount memory)
         {
             int n = readers.Length;
@@ -382,7 +384,6 @@ internal static partial class RelationalOps
                 SiftUp(heap, heapCount, keys);
                 heapCount++;
             }
-            var groups = new GroupSum[pageRows];
             int used = 0;
             while (heapCount > 0)
             {
@@ -412,11 +413,11 @@ internal static partial class RelationalOps
                 else if (fastSum != 0) group.Total.Add(fastSum);
                 groups[used++] = group;
                 if (used < groups.Length) continue;
-                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                foreach (var page in Pages(groups, used, groups.Length, schema, memory)) yield return page;
                 used = 0;
             }
             if (used > 0)
-                foreach (var page in Pages(groups, used, pageRows, schema, memory)) yield return page;
+                foreach (var page in Pages(groups, used, groups.Length, schema, memory)) yield return page;
         }
 
         private static void SiftUp(int[] heap, int index, DecimalPairKey[] keys)
