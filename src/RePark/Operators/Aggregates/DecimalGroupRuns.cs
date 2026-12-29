@@ -339,7 +339,7 @@ internal static partial class RelationalOps
                     if (st == curState && k == curKey)
                     {
                         var cursor = readers[i];
-                        cursor.AddPartial(ref group, ref fastSum, ref usedTotal);
+                        cursor.AddSinglePartial(ref group, ref fastSum, ref usedTotal);
                         if (++cursor.Index == cursor.Length) cursor.Load(token);
                         if (!cursor.HasBatch)
                         {
