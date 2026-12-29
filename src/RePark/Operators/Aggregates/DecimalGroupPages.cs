@@ -117,10 +117,6 @@ internal static partial class RelationalOps
             private Int64Array? mid64;
             private Int64Array? high64;
 
-            // Bind offset-correct views once for a null-free compact count
-            // page. The owning cursor keeps them alive until the next load.
-            private ReadOnlyMemory<byte> keys, counts, amounts;
-
             internal RunCursor(SortRun run, ResourceAccount memory, bool withCount)
             {
                 cursor = new SortCursor(run, memory);
@@ -161,14 +157,6 @@ internal static partial class RelationalOps
                 low64 = low32 is null ? (Int64Array)col2 : null;
                 lowNoNulls = col2.NullCount == 0;
 
-                if (withCount && leftNoNulls && lowNoNulls && BitConverter.IsLittleEndian &&
-                    left32 is not null && count32 is { NullCount: 0 } && low32 is not null)
-                {
-                    keys = View(left32);
-                    counts = View(count32);
-                    amounts = View(low32);
-                }
-
                 if (batch.ColumnCount > 3)
                 {
                     mid64 = (Int64Array)batch.Column(3);
@@ -176,31 +164,10 @@ internal static partial class RelationalOps
                 }
             }
 
-            private static ReadOnlyMemory<byte> View(Int32Array values) =>
-                values.Data.Buffers[1].Memory.Slice(values.Offset * sizeof(int), values.Length * sizeof(int));
-
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            internal void AddSinglePartial(ref GroupSum group, ref long fastSum, ref bool usedTotal)
-            {
-                if (amounts.IsEmpty)
-                {
-                    AddPartial(ref group, ref fastSum, ref usedTotal);
-                    return;
-                }
-                int idx = Index;
-                group.Present = checked(group.Present + MemoryMarshal.Cast<byte, int>(counts.Span)[idx]);
-                fastSum += MemoryMarshal.Cast<byte, int>(amounts.Span)[idx];
-            }
-
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal byte ReadSingleKey(out long key)
             {
                 int idx = Index;
-                if (!keys.IsEmpty)
-                {
-                    key = MemoryMarshal.Cast<byte, int>(keys.Span)[idx];
-                    return 2;
-                }
                 if (leftNoNulls)
                 {
                     key = left32 is not null ? left32.Values[idx] : left64!.Values[idx];
@@ -279,7 +246,6 @@ internal static partial class RelationalOps
                 lowNoNulls = false;
                 mid64 = null;
                 high64 = null;
-                keys = counts = amounts = default;
             }
 
             public void Dispose()
