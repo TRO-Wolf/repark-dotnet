@@ -8,19 +8,22 @@ namespace RePark;
 internal sealed class JoinChainFilter(int column, int producerInput, int batchSize) : IDisposable
 {
     internal int ProducerInput { get; } = producerInput;
-    private (SelectIndices Rows, Func<RecordBatch, CancellationToken, bool>? All)? select;
+    internal bool FiltersGroups { get; private set; }
+
+    private delegate int SelectKeys(IArrowArray keys, int[] rows, CancellationToken token);
+    private (SelectKeys Rows, Func<IArrowArray, CancellationToken, bool>? All)? select;
 
     internal JoinChainFilter ActivateDirect<TKey>(Func<PrimitiveArray<TKey>, int[], CancellationToken, int> selectMatches,
         Func<PrimitiveArray<TKey>, CancellationToken, bool>? containsAll = null) where TKey : struct, IEquatable<TKey>
     {
-        select = (Select, containsAll is null ? null : (batch, token) =>
-            containsAll((PrimitiveArray<TKey>)batch.Column(column), token));
+        select = (Select, containsAll is null ? null : (keys, token) =>
+            containsAll((PrimitiveArray<TKey>)keys, token));
         return this;
 
-        int Select(RecordBatch batch, int[] rows, CancellationToken token)
+        int Select(IArrowArray array, int[] rows, CancellationToken token)
         {
-            int selected = selectMatches((PrimitiveArray<TKey>)batch.Column(column), rows, token);
-            QueryResources.Current.RecordChainFilter(batch.Length, batch.Length - selected);
+            int selected = selectMatches((PrimitiveArray<TKey>)array, rows, token);
+            QueryResources.Current.RecordChainFilter(array.Length, array.Length - selected);
             return selected;
         }
     }
@@ -28,32 +31,42 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
     internal JoinChainFilter Activate<TKey>(Func<TKey, bool> contains,
         Func<PrimitiveArray<TKey>, CancellationToken, bool>? containsAll = null) where TKey : struct, IEquatable<TKey>
     {
-        select = (Select, containsAll is null ? null : (batch, token) =>
-            containsAll((PrimitiveArray<TKey>)batch.Column(column), token));
+        select = (Select, containsAll is null ? null : (keys, token) =>
+            containsAll((PrimitiveArray<TKey>)keys, token));
         return this;
 
-        int Select(RecordBatch batch, int[] rows, CancellationToken token)
+        int Select(IArrowArray array, int[] rows, CancellationToken token)
         {
-            var keys = (PrimitiveArray<TKey>)batch.Column(column);
+            var keys = (PrimitiveArray<TKey>)array;
             var values = keys.Values;
             bool nullable = keys.NullCount != 0;
             int selected = 0;
-            for (int i = 0; i < batch.Length; i++)
+            for (int i = 0; i < array.Length; i++)
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                 if ((!nullable || keys.IsValid(i)) && contains(values[i])) rows[selected++] = i;
             }
-            QueryResources.Current.RecordChainFilter(batch.Length, batch.Length - selected);
+            QueryResources.Current.RecordChainFilter(array.Length, array.Length - selected);
             return selected;
         }
     }
 
-    internal Relation Apply(Relation producer) =>
-        producer with { Read = token => select is { } active ? Filter(producer, active, token) : producer.Read(token) };
-
-    private IEnumerable<RecordBatch> Filter(Relation producer,
-        (SelectIndices Rows, Func<RecordBatch, CancellationToken, bool>? All) active, CancellationToken token)
+    internal Relation ApplyToGroups(Relation groups, string key)
     {
+        FiltersGroups = true;
+        return Apply(groups, groups.Schema.GetFieldIndex(key, StringComparer.Ordinal));
+    }
+
+    internal Relation Apply(Relation producer) => Apply(producer, column);
+
+    private Relation Apply(Relation producer, int ordinal) =>
+        producer with { Read = token => select is { } active
+            ? Filter(producer, ordinal, active, token) : producer.Read(token) };
+
+    private IEnumerable<RecordBatch> Filter(Relation producer, int ordinal,
+        (SelectKeys Rows, Func<IArrowArray, CancellationToken, bool>? All) active, CancellationToken token)
+    {
+        SelectIndices selectRows = (batch, rows, ct) => active.Rows(batch.Column(ordinal), rows, ct);
         foreach (var batch in producer.Read(token))
         {
             bool all;
@@ -61,7 +74,7 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
             {
                 token.ThrowIfCancellationRequested();
                 // Keep short dimension batches on the existing selection path.
-                all = batch.Length >= batchSize && active.All?.Invoke(batch, token) == true;
+                all = batch.Length >= batchSize && active.All?.Invoke(batch.Column(ordinal), token) == true;
             }
             catch
             {
@@ -75,7 +88,7 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
                 continue;
             }
             using var owner = new BatchOwner(batch);
-            if (QueryEngine.SelectRows(owner, active.Rows, token) is { } selected) yield return selected;
+            if (QueryEngine.SelectRows(owner, selectRows, token) is { } selected) yield return selected;
         }
     }
 

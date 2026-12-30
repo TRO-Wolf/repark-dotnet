@@ -24,7 +24,7 @@ public sealed record JoinExplanation(IReadOnlyList<JoinDecision> Decisions, IRea
 
 internal static class JoinSequence
 {
-    private sealed record Input(Relation Source, string[] Keys);
+    private sealed record Input(Relation Source, string[] Keys, bool Grouped);
     private sealed record PhysicalPlan(Relation Root, JoinOrder Order, List<Func<CancellationToken, JoinDecision>> Choices);
 
     // Only cross consecutive inner USING joins. Keep the original left input
@@ -49,11 +49,13 @@ internal static class JoinSequence
         {
             var keys = join.GetProperty("keys").EnumerateArray().Select(k =>
                 k.GetString() ?? throw new ArgumentException("Expected a join key name.")).ToArray();
-            var right = bind(join.GetProperty("right"));
+            var rightNode = join.GetProperty("right");
+            var right = bind(rightNode);
             // Validate the submitted order before optimizing. A later producer
             // must never make a missing key or duplicate output column valid.
             logical = RelationalOps.InnerJoin(logical, right, keys, options);
-            inputs.Add(new(right, keys));
+            if (rightNode.GetProperty("op").GetString() == "project") rightNode = rightNode.GetProperty("input");
+            inputs.Add(new(right, keys, rightNode.GetProperty("op").GetString() == "aggregate"));
         }
 
         var schema = logical.Schema;
@@ -85,9 +87,8 @@ internal static class JoinSequence
                 options.SpillDirectory is null && stats.Any(s => s!.Rows > options.MaxStateRows)
                     ? "build-row-limit" : null;
 
-            // An uncosted suffix (e.g. derived aggregates) cannot move across
-            // its predecessors. A fully costed prefix can still reorder;
-            // resident planning retains its independent build-row barrier.
+            // Cost-based permutations stop at the first unknown input. The
+            // shared index case below has its own eligibility checks.
             int prefix = barrier is null ? inputs.Count :
                 barrier == "unknown-input" && estimate is not null
                     ? System.Array.FindIndex(stats, s => s is null) : 0;
@@ -110,11 +111,14 @@ internal static class JoinSequence
                     filteredFirst = filter.Apply(filteredFirst);
                 }
             }
+            string? sharedKey = prefix == 1 && barrier == "unknown-input"
+                ? SharedGroupKey(inputs, estimate!, costs[0]!, links, options) : null;
             var current = Snapshot(filteredFirst, estimate);
             long? rows = estimate?.Rows;
             var remaining = Enumerable.Range(0, inputs.Count).ToList();
             var steps = new List<JoinOrderStep>(inputs.Count);
             var choices = new List<Func<CancellationToken, JoinDecision>>();
+            if (sharedKey is not null) remaining.Reverse();
             bool changed = false;
             while (remaining.Count > 0)
             {
@@ -162,6 +166,10 @@ internal static class JoinSequence
                 var right = Snapshot(input.Source, stats[next]);
                 if (options.RuntimeJoinFilters && inputs.Count <= 32)
                 {
+                    // Filter completed groups, so even unmatched sums retain
+                    // their overflow checks. The outer join still emits duplicates.
+                    if (sharedKey is not null && next == 1)
+                        right = links[sharedKey].ApplyToGroups(right, sharedKey);
                     if (input.Keys.Length == 1 && links.TryGetValue(input.Keys[0], out var link))
                     {
                         bool baseFilter = link.ProducerInput == 0;
@@ -204,11 +212,32 @@ internal static class JoinSequence
                 steps.Add(step);
                 current = Snapshot(joined, estimate) with { Read = ct => Measure(joined, step, ct) };
             }
-            string reason = changed ? (barrier is null ? "lower-build-cost" : "costed-prefix")
+            string reason = sharedKey is not null ? "filtered-group-keys"
+                : changed ? (barrier is null ? "lower-build-cost" : "costed-prefix")
                 : barrier ?? "original-order";
             var order = new JoinOrder(reason, steps);
-            return new(changed ? RestoreColumns(current, schema) : current, order, choices);
+            return new(changed && sharedKey is null ? RestoreColumns(current, schema) : current, order, choices);
         }
+    }
+
+    // A filtered key-only join adds no columns. Put it last so its resident
+    // index is built first and can reduce BOTH inputs to the composite join.
+    // Limit the exception to the unknown-input barrier to bounded Arrow joins
+    // with a smaller filtered dimension and a grouped decimal build.
+    private static string? SharedGroupKey(List<Input> inputs, RelationEstimate fact, JoinCost dimension,
+        Dictionary<string, JoinChainFilter> links, EngineOptions options)
+    {
+        if (options.SpillDirectory is null || options.JoinStrategy != JoinStrategy.Auto ||
+            !options.ArrowJoinSpill || !options.BatchJoinProbe || !options.CompactKeyJoin ||
+            !fact.ExactRows || dimension is not { Source: "parquet-footer", ExactRows: false } ||
+            dimension.Rows > fact.Rows / 2 || dimension.BuildBytes > options.MaxMemoryBytes ||
+            inputs is not [{ Keys: [var key], Source: { UniqueKey: null, Schema.FieldsList.Count: 1 } },
+                { Grouped: true, Keys.Length: 2 } grouped] ||
+            !links.ContainsKey(key) || !grouped.Keys.Contains(key)) return null;
+
+        var fields = grouped.Source.Schema.FieldsList;
+        return fields.Count == 3 && fields.All(field => grouped.Keys.Contains(field.Name)
+            ? field.DataType is Int32Type or Int64Type : field.DataType is Decimal128Type) ? key : null;
     }
 
     private static IEnumerable<RecordBatch> Measure(Relation input, JoinOrderStep step, CancellationToken token)

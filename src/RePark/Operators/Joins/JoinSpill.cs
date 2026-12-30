@@ -48,7 +48,10 @@ internal static partial class RelationalOps
         }
         else build.Stage(right, rightKeys, keepNulls: false, ct, spillPrefixRows: spillPrefixRows);
         onBuild?.Invoke(build.RowCounts.Sum(), build.Spilled ? layout.Count : 0);
-        if (!keepUnmatched && build.RowCounts.All(n => n == 0)) yield break;
+        // A reordered grouped build must still evaluate every sum. Install
+        // the empty resident index so it rejects the groups after evaluation.
+        if (!keepUnmatched && left.ChainFilter is not { FiltersGroups: true } &&
+            build.RowCounts.All(n => n == 0)) yield break;
         using var output = new JoinOutput(schema, rightColumns, options, ct);
 
         if (!build.Spilled)

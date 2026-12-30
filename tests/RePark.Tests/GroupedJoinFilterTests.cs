@@ -1,0 +1,167 @@
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Xunit;
+
+namespace RePark.Tests;
+
+public sealed class GroupedJoinFilterTests : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-grouped-join-");
+    private EngineOptions Options => new(BatchSize: 8, MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
+    private QueryMetrics? metrics;
+
+    private Relation Bind(EngineOptions options, int?[] keys, bool overflow = false, bool filtered = true)
+    {
+        // The shared key is at three different ordinals. The footer covers
+        // the unfiltered dimension, including rows absent from its output.
+        var factSchema = new Schema([new Field("id", Int32Type.Default, false),
+            new Field("supplier", Int64Type.Default, false), new Field("k", Int32Type.Default, true)], null);
+        var fact = new Relation(factSchema, _ => [new RecordBatch(factSchema,
+            [ArrowValues.Build(Int32Type.Default, Enumerable.Range(0, 16).Cast<object>()),
+             ArrowValues.Build(Int64Type.Default, Enumerable.Repeat<object>(7L, 16)),
+             ArrowValues.Build(Int32Type.Default, [1, 1, 2, 3, 4, null, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])], 16)])
+        {
+            Estimate = _ => new RelationEstimate(16, 256, true, "parquet-footer")
+        };
+        var dimensionSchema = new Schema([new Field("k", Int32Type.Default, true)], null);
+        var dimension = new Relation(dimensionSchema, _ => keys.Length == 0 ? [] :
+            [new RecordBatch(dimensionSchema, [ArrowValues.Build(Int32Type.Default, keys.Cast<object?>())], keys.Length)])
+        {
+            Estimate = _ => new RelationEstimate(filtered ? 8 : keys.Length, 32, !filtered, "parquet-footer")
+        };
+
+        var type = new Decimal128Type(38, 2);
+        var schema = new Schema([new Field("supplier", Int64Type.Default, false),
+            new Field("k", Int32Type.Default, true), new Field("amount", type, true)], null);
+        var shipments = new Relation(schema, _ =>
+        {
+            var amounts = new Decimal128Array.Builder(type);
+            DecimalMath.Append(amounts, 10);
+            DecimalMath.Append(amounts, 20);
+            amounts.AppendNull();
+            DecimalMath.Append(amounts, overflow ? Int128.Parse(new string('9', 38)) : 5);
+            DecimalMath.Append(amounts, 1);
+            DecimalMath.Append(amounts, 6);
+            DecimalMath.Append(amounts, 7);
+            return [new RecordBatch(schema, [
+                ArrowValues.Build(Int64Type.Default, [7L, 7L, 7L, 7L, 7L, 8L, 7L]),
+                ArrowValues.Build(Int32Type.Default, [1, 1, 2, 3, 3, 1, null]), amounts.Build()], 7)];
+        });
+        var plan = JsonSerializer.SerializeToElement(new
+        {
+            op = "join", how = "inner", keys = new[] { "k", "supplier" },
+            left = new
+            {
+                op = "join", how = "inner", keys = new[] { "k" },
+                left = new { op = "fact" }, right = new { op = "dimension" }
+            },
+            right = new
+            {
+                op = "aggregate", keys = new[] { "supplier", "k" },
+                metrics = new[] { new { fn = "sum", column = "amount", name = "total" } }
+            }
+        });
+        return JoinSequence.TryBind(plan, node => node.GetProperty("op").GetString() switch
+        {
+            "fact" => fact,
+            "dimension" => dimension,
+            _ => RelationalOps.Aggregate(node, shipments, options)
+        }, options, [])!;
+    }
+
+    private List<(int Id, Int128? Total)> Read(Relation plan, EngineOptions options)
+    {
+        var rows = new List<(int, Int128?)>();
+        foreach (var batch in QueryResources.Execute(plan, options, default, m => metrics = m))
+            using (batch)
+                for (int i = 0; i < batch.Length; i++)
+                    rows.Add((((Int32Array)batch.Column(0)).GetValue(i)!.Value,
+                        DecimalMath.Read((Decimal128Array)batch.Column(3), i)));
+        return rows.Order().ToList();
+    }
+
+    [Fact]
+    public void SharesIndexAcrossBothInputsWithoutLosingDuplicatesOrNullSums()
+    {
+        int?[] keys = [1, 1, 2, null];
+        var plan = Bind(Options, keys);
+        Assert.Equal(["id", "supplier", "k", "total"], plan.Schema.FieldsList.Select(f => f.Name));
+        Assert.Equal(2, Assert.IsType<Decimal128Type>(plan.Schema[3].DataType).Scale);
+        var actual = Read(plan, Options);
+        Assert.Equal([(0, 30), (0, 30), (1, 30), (1, 30), (2, null)], actual);
+        Assert.Equal("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
+        Assert.Equal(21, metrics.JoinChainFilterRows);
+        Assert.Equal(15, metrics.JoinChainFilterRejectedRows);
+        Assert.Equal(actual, Read(plan, Options));
+        foreach (var fallback in new[] { Options with { RuntimeJoinFilters = false },
+            Options with { JoinStrategy = JoinStrategy.BuildRight }, Options with { ReorderJoins = false },
+            Options with { SpillDirectory = null }, Options with { ArrowJoinSpill = false } })
+        {
+            Assert.Equal(actual, Read(Bind(fallback, keys), fallback));
+            Assert.NotEqual("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
+        }
+        Assert.Equal(actual, Read(Bind(Options, keys, filtered: false), Options));
+        Assert.NotEqual("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void EmptyOrUnmatchedDimensionStillEvaluatesOverflow(int count)
+    {
+        int?[] keys = [null, 1];
+        keys = keys[..count];
+        if (count < 2) Assert.Empty(Read(Bind(Options, keys), Options));
+        foreach (bool reorder in new[] { false, true })
+        {
+            var options = Options with { ReorderJoins = reorder };
+            Assert.Throws<OverflowException>(() => Read(Bind(options, keys, overflow: true), options));
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentSpillBytes);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PartialReadReleasesTheIndexBeforeReusingThePlan(bool cancel)
+    {
+        var options = Options with { BatchSize = 2 };
+        var plan = Bind(options, [1, 1, 2]);
+        using var stop = new CancellationTokenSource();
+        using (var reader = QueryResources.Execute(plan, options, stop.Token, m => metrics = m).GetEnumerator())
+        {
+            Assert.True(reader.MoveNext());
+            reader.Current.Dispose();
+            if (cancel)
+            {
+                stop.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+            }
+        }
+        Assert.Equal(0, metrics!.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+        Assert.Equal(5, Read(plan, options).Count);
+        Assert.Equal(21, metrics.JoinChainFilterRows);
+    }
+
+    [Fact]
+    public void PartitionedDimensionNeverInstallsAPartialIndex()
+    {
+        int?[] keys = [4, 5, 6, 7, 8, 9, 2, 1];
+        var options = Options with { MaxStateRows = 4 };
+        var expected = Read(Bind(Options, keys), Options);
+        Assert.Equal(expected, Read(Bind(options, keys), options));
+        Assert.Equal("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
+        Assert.True(metrics.SpillJoinDecisions[0].BuildSpilled);
+        Assert.Equal(0, metrics.JoinChainFilterRows);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
+    public void Dispose() => root.Delete(true);
+}
