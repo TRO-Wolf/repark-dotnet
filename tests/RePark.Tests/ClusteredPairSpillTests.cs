@@ -20,6 +20,23 @@ public sealed partial class DirectPairReductionTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void TinyGroupsKeepNullsFirstAndSignedExtremaAcrossLateMerge(int first)
+    {
+        long?[] values = [long.MaxValue, null, long.MinValue, -1, null, 0, long.MaxValue];
+        var rows = Enumerable.Range(0, 95).Append(0).SelectMany(k =>
+            values.Select(v => first == 0 ? new Row(k, v) : new Row(v, k))).ToArray();
+        var options = SpillOptions;
+        QueryMetrics? actual = null;
+        var result = Read(Bind(rows, PairSchema(true, true), [first], options, m => actual = m));
+        Assert.Equal(Expected(rows, [first]), result);
+        Assert.True(actual!.ClusteredPairSortRows > 0);
+        Assert.Equal(0, actual.ReplayedPairRows);
+        AssertClean(actual, options);
+    }
+
+    [Theory]
     [InlineData(0, false)]
     [InlineData(1, false)]
     [InlineData(0, true)]

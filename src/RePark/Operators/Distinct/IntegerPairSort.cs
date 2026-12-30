@@ -61,6 +61,7 @@ internal static partial class RelationalOps
 
             internal long? Key => hasKey ? keyData : null;
             internal long? Value => hasValue ? valueData : null;
+            internal bool ValueAfter(in Pair other) => hasValue && (!other.hasValue || valueData > other.valueData);
             internal bool SameKey(in Pair other) => keyData == other.keyData && hasKey == other.hasKey;
             internal bool SameValue(in Pair other) => valueData == other.valueData && hasValue == other.hasValue;
 

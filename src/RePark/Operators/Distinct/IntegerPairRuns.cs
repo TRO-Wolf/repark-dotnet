@@ -1,9 +1,12 @@
+using System.Runtime.CompilerServices;
+
 namespace RePark;
 
 internal static partial class RelationalOps
 {
     private sealed partial class IntegerPairSort
     {
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private static void SortClustered(Pair[] values, int count, CancellationToken token)
         {
             // Detection happened before any sorting, while this buffer filled.
@@ -23,7 +26,7 @@ internal static partial class RelationalOps
                     {
                         var pair = values[i];
                         int j = i;
-                        while (j > start && Nullable.Compare(values[j - 1].Value, pair.Value) > 0)
+                        while (j > start && values[j - 1].ValueAfter(pair))
                         {
                             values[j] = values[j - 1];
                             j--;
