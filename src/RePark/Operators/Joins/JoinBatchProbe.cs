@@ -167,11 +167,15 @@ internal static partial class RelationalOps
         where TKey : struct, IEquatable<TKey>
     {
         if (filter is null) return null;
-        // A fused scan still probes its survivors. Require a sparse index
-        // with substantially fewer keys than the original build had rows.
+        // Scan survivors still need the exact join. Only borrow cheap
+        // membership from a complete, substantially reduced build.
         if (filter.SelectionKeyLimit is long limit)
-            return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasSparseIndex: true } indexed &&
-                lookup is not null && lookup.Count <= limit ? filter.ActivateSelection(indexed.SelectSparseRows) : null;
+        {
+            if (lookup is null || lookup.Count > limit) return null;
+            if (bitset is not null) return filter.ActivateSelection(bitset.SelectRows);
+            return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasSparseIndex: true } indexed
+                ? filter.ActivateSelection(indexed.SelectSparseRows) : null;
+        }
         if (probe is DirectIntJoinProbe<TKey> directInt)
             return filter.ActivateDirect<TKey>(directInt.SelectMatches,
                 directInt.HasContiguousRange ? directInt.ContainsAll : null);
@@ -285,6 +289,23 @@ internal static partial class RelationalOps
                 ? Unsafe.As<TKey, int>(ref key) : Unsafe.As<TKey, long>(ref key);
             ulong slot = unchecked((ulong)val - (ulong)minimum);
             return slot < length && (buffer![(int)(slot >> 6)] & (1UL << (int)slot)) != 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int SelectRows(IArrowArray array, int[] rows, int count, CancellationToken ct)
+        {
+            var keys = (PrimitiveArray<TKey>)array;
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                int row = rows[i];
+                if ((!nullable || keys.IsValid(row)) && Contains(values[row])) rows[kept++] = row;
+            }
+            QueryResources.Current.RecordChainFilter(count, count - kept);
+            return kept;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]

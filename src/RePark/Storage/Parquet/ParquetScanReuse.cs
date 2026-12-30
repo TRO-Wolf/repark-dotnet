@@ -17,17 +17,17 @@ public static partial class QueryEngine
             Read = token => Eligible() ? Read(token) : filtered.Read(token),
             // A shared prefix must contain the same rows for every consumer.
             ReadProbe = filtered.ReadProbe is { } readProbe
-                ? (probe, token) => Eligible() ? Read(token) : readProbe(probe, token) : null,
+                ? (probe, token) => Eligible() ? Read(token, probe) : readProbe(probe, token) : null,
             KeyRanges = (key, token) => Eligible() ? Ranges(key, token) : filtered.KeyRanges!(key, token)
         };
 
-        IEnumerable<RecordBatch> Read(CancellationToken token)
+        IEnumerable<RecordBatch> Read(CancellationToken token, ProbeSelection? probe = null)
         {
-            foreach (var range in Ranges(-1, token))
+            foreach (var range in Ranges(-1, token, probe))
                 foreach (var batch in range.Read(token)) yield return batch;
         }
 
-        IEnumerable<Relation> Ranges(int ordinal, CancellationToken token)
+        IEnumerable<Relation> Ranges(int ordinal, CancellationToken token, ProbeSelection? probe = null)
         {
             var resources = QueryResources.Current;
             var cache = resources.ParquetScans;
@@ -104,7 +104,9 @@ public static partial class QueryEngine
                 resources.RecordParquetFilterReuse(batch.Length, offset == 0
                     ? raw.FieldsList.Count - schema.FieldsList.Count : 0);
                 offset += batch.Length;
-                return count;
+                // Only a private replay selection can be narrowed. The
+                // shared mask and any cached pages stay valid for later readers.
+                return probe is { } active ? active.Select(batch.Column(active.Ordinal), positions, count, ct) : count;
             }
         }
     }

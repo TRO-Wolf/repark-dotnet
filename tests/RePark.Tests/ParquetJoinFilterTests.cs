@@ -186,7 +186,56 @@ public sealed class ParquetJoinFilterTests : IDisposable
 
         // A shared scan must preserve rows rejected by the first consumer.
         var both = new { op = "union", left = Chain("lt"), right = Chain("ge") };
-        Assert.Equal([1, 1, 1, 1, 2, 2, 4, 5, 6, 17, 31], Run(options, both));
+        int[] combined = [1, 1, 1, 1, 2, 2, 4, 5, 6, 17, 31];
+        Assert.Equal(combined, Run(options, both));
+
+        // Replay a shared predicate mask with two different sparse indexes.
+        // The final consumer still needs keys rejected by the middle one.
+        var triple = new { op = "union", left = both, right = Chain("lt") };
+        Assert.Equal(combined.Concat(actual).Order(), Run(options with { ReuseParquetPages = false }, triple));
+        Assert.Equal(64, metrics!.ParquetFilterReuseRows);
+        Assert.True(metrics.JoinChainFilterRejectedRows >= 28);
+    }
+
+    [Fact]
+    public void FilteredBuildBorrowsBitsetAndKeepsOtherBaseFilters()
+    {
+        // A wide key domain rules out a sparse slot map. Keep 66 distinct
+        // keys, including two rows matching key 1, and filter out the tail.
+        int[] keys = [1, 1, 2, .. Enumerable.Range(1, 64).Select(i => i * 10_000),
+            .. Enumerable.Range(700_000, 600)];
+        Write("items", ("k", ArrowValues.Build(Int32Type.Default, keys.Cast<object>())),
+            ("region", ArrowValues.Build(Int32Type.Default, Enumerable.Repeat<object>(1, keys.Length))));
+        Write("regions", ("region", ArrowValues.Build(Int32Type.Default, [1, 1])));
+        Write("ids", ("id", ArrowValues.Build(Int32Type.Default, [1, 1, 8, 15])));
+        object Below(string name, string column, int bound) => new { op = "filter", input = Table(name),
+            predicate = new { op = "lt", left = new { col = column }, right = new { lit = bound } } };
+
+        List<int> Run(EngineOptions options, int bound = 700_000)
+        {
+            var first = Join(Below("fact", "id", 31), Below("items", "k", bound), "k");
+            var plan = Join(Join(first, Table("regions"), "region"), Below("ids", "id", 10), "id");
+            var query = QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, options, m => metrics = m);
+            var rows = new List<int>();
+            foreach (var batch in query.Read(default))
+                using (batch) rows.AddRange(((Int32Array)batch.Column(0)).Values.ToArray());
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentSpillBytes);
+            return rows;
+        }
+
+        var options = Options with { BatchSize = 128, MaxStateRows = 1024, ReorderJoins = false };
+        var expected = Run(options with { RuntimeJoinFilters = false });
+        Assert.Equal(Enumerable.Repeat(1, 8), expected);
+        Assert.Equal(expected, Run(options));
+        // The scan checks 31 positions. The later id filter sees only three.
+        Assert.Equal(67 + 31 + 3, metrics!.JoinChainFilterRows);
+        Assert.Equal(28 + 2, metrics.JoinChainFilterRejectedRows);
+        Assert.Equal(expected, Run(options with { MaxStateRows = 16 }));
+        Assert.True(metrics!.SpillRuns > 0);
+        Assert.Equal(expected, Run(options, 700_100));
+        Assert.Equal(167 + 31, metrics!.JoinChainFilterRows);
+        Assert.Empty(root.EnumerateDirectories());
     }
 
     public void Dispose() => root.Delete(true);

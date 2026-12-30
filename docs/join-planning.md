@@ -156,9 +156,11 @@ Explain and `joinOrders` identify a candidate earlier input with `canFilterInput
 
 Consider a date-filtered fact scan joined to suppliers, then to filtered regions. Regions can first narrow the suppliers. If the first join builds a complete, sparse index of the remaining suppliers, the fact scan can test its selected rows against that index **before** copying prices and other output columns. The date predicate still runs first. The join probes the survivors and emits every duplicate.
 
-This path requires automatic, spill-enabled Arrow joins with runtime filters, batch probes and sparse probes enabled. It needs a total scan predicate, no other base filter, an integer first join key, an exact Parquet build and a later filtered Parquet lookup on a key introduced by that build. At execution, the sparse map must have at most half as many distinct keys as the original build had rows. The planner reports `canFilterInput=0` for this candidate even if it stays inactive. Profiling counts the rows tested after the predicate in the chain filter totals.
+This path requires automatic, spill-enabled Arrow joins with runtime filters, batch probes and sparse probes enabled. The predicate must be total. The first Parquet build must supply a key to a later lookup. If a later filtered Parquet lookup narrows an unfiltered first build, accept at most half as many distinct keys as the build had rows. If the first build itself has a filtered footer estimate, accept at most one eighth of the upper bound. The planner reports `canFilterInput=0` for a candidate even if the path stays inactive.
 
-Column aliases and projections remap the key back to its source ordinal. Shared Parquet replay and active late materialization retain their own selections. Dense indexes, wide domains, swapped builds and partitioned indexes use the ordinary probe. No additional key map is allocated. See the [Q7 comparison](../tools/benchmarks/sparse-and-shared-join-filters.md#q7-selection).
+The scan borrows an existing sparse slot map or exact presence bitset. It does not allocate a second map. The chain filter totals include the rows tested after predicate evaluation. Other active downstream filters still run after the scan. Dense lookups, swapped builds, partitioned indexes and active late materialization keep ordinary probing.
+
+Column aliases and projections remap the key to its source ordinal. The first reader of a shared Parquet scan records the full predicate mask. Later readers can narrow their own row positions after reading the mask. Cached output pages and the shared mask never change. See the [Q7 comparison](../tools/benchmarks/sparse-and-shared-join-filters.md#q7-selection).
 
 ## Filtering before probe spill
 

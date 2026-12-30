@@ -84,15 +84,26 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
 
     internal Relation Apply(Relation producer) => Apply(producer, column);
 
-    private Relation Apply(Relation producer, int ordinal) =>
-        producer with { Read = token => select is { } active
-            ? Filter(producer, ordinal, active, token) : producer.Read(token) };
+    private Relation Apply(Relation producer, int ordinal)
+    {
+        // A scan selection runs before any other downstream filters. Keep
+        // those filters on both read paths, including when their index is idle.
+        return producer with
+        {
+            Read = token => ApplyFilter(producer.Read(token), token),
+            ReadProbe = producer.ReadProbe is { } read
+                ? (selection, token) => ApplyFilter(read(selection, token), token) : null
+        };
 
-    private IEnumerable<RecordBatch> Filter(Relation producer, int ordinal,
+        IEnumerable<RecordBatch> ApplyFilter(IEnumerable<RecordBatch> batches, CancellationToken token) =>
+            select is { } active ? Filter(batches, ordinal, active, token) : batches;
+    }
+
+    private IEnumerable<RecordBatch> Filter(IEnumerable<RecordBatch> batches, int ordinal,
         (SelectKeys Rows, Func<IArrowArray, CancellationToken, bool>? All) active, CancellationToken token)
     {
         SelectIndices selectRows = (batch, rows, ct) => active.Rows(batch.Column(ordinal), rows, ct);
-        foreach (var batch in producer.Read(token))
+        foreach (var batch in batches)
         {
             bool all;
             try
