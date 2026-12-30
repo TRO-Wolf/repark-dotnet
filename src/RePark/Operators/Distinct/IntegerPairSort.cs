@@ -63,6 +63,45 @@ internal static partial class RelationalOps
             internal long? Value => hasValue ? valueData : null;
             internal bool SameKey(in Pair other) => keyData == other.keyData && hasKey == other.hasKey;
             internal bool SameValue(in Pair other) => valueData == other.valueData && hasValue == other.hasValue;
+
+            // Both slots are always written, including the zero from
+            // GetValueOrDefault for nulls. No previous pool contents escape.
+            internal static RecordBatch Int32Page(Schema schema, ReadOnlySpan<Pair> pairs, int first, byte[] payload)
+            {
+                int length = pairs.Length;
+                int width = length * sizeof(int);
+                var keys = MemoryMarshal.Cast<byte, int>(payload.AsSpan(first * width, width));
+                var values = MemoryMarshal.Cast<byte, int>(payload.AsSpan((1 - first) * width, width));
+                byte[]? keyMask = null, valueMask = null;
+                int keyNulls = 0, valueNulls = 0;
+                for (int i = 0; i < length; i++)
+                {
+                    ref readonly var pair = ref pairs[i];
+                    keys[i] = checked((int)pair.keyData);
+                    values[i] = checked((int)pair.valueData);
+                    if (!pair.hasKey) MarkNull(ref keyMask, ref keyNulls, i, length);
+                    if (!pair.hasValue) MarkNull(ref valueMask, ref valueNulls, i, length);
+                }
+                return BatchViews.Build(schema, length, column =>
+                {
+                    var mask = column == first ? keyMask : valueMask;
+                    var valid = mask is null ? ArrowBuffer.Empty : new ArrowBuffer(mask);
+                    return new Int32Array(new ArrowBuffer(payload.AsMemory(column * width, width)),
+                        valid, length, column == first ? keyNulls : valueNulls, 0);
+                });
+
+                static void MarkNull(ref byte[]? mask, ref int nulls, int index, int length)
+                {
+                    if (mask is null)
+                    {
+                        mask = new byte[(length + 7) / 8];
+                        mask.AsSpan().Fill(byte.MaxValue);
+                        if ((length & 7) != 0) mask[^1] = (byte)((1 << (length & 7)) - 1);
+                    }
+                    mask[index >> 3] &= (byte)(byte.MaxValue ^ (1 << (index & 7)));
+                    nulls++;
+                }
+            }
         }
 
         // The same comparison drives run sorting, the merge frontier, binary
@@ -460,15 +499,17 @@ internal static partial class RelationalOps
                 {
                     // Two Int32 columns, including pool rounding and validity
                     // maps, fit the existing 32-byte per-row frame reservation.
-                    int width = length * sizeof(int);
+                    RecordBatch batch;
                     if (reuseInt32Payload && length >= 512)
                     {
-                        payload = ArrayPool<byte>.Shared.Rent(2 * width);
-                        payload.AsSpan(0, 2 * width).Clear(); // Zero null slots.
+                        payload = ArrayPool<byte>.Shared.Rent(2 * length * sizeof(int));
+                        batch = Pair.Int32Page(schema, buffer.AsSpan(start, length), first, payload);
                     }
-                    var batch = BatchViews.Build(schema, length, column =>
-                        Column(buffer, start, length, column == first, schema[column].DataType is Int64Type,
-                            payload is null ? default : payload.AsMemory(column * width, width)));
+                    else
+                    {
+                        batch = BatchViews.Build(schema, length, column =>
+                            Column(buffer, start, length, column == first, schema[column].DataType is Int64Type));
+                    }
                     yield return new SortPage(batch, bytes);
                 }
                 finally
@@ -479,14 +520,13 @@ internal static partial class RelationalOps
             }
         }
 
-        private static IArrowArray Column(Pair[] rows, int start, int length, bool key, bool wide,
-            Memory<byte> data)
+        private static IArrowArray Column(Pair[] rows, int start, int length, bool key, bool wide)
         {
-            if (data.IsEmpty) data = new byte[length * (wide ? sizeof(long) : sizeof(int))];
+            var data = new byte[length * (wide ? sizeof(long) : sizeof(int))];
             var mask = new byte[(length + 7) / 8];
             int nulls = 0;
-            var longs = MemoryMarshal.Cast<byte, long>(data.Span);
-            var ints = MemoryMarshal.Cast<byte, int>(data.Span);
+            var longs = MemoryMarshal.Cast<byte, long>(data);
+            var ints = MemoryMarshal.Cast<byte, int>(data);
             for (int i = 0; i < length; i++)
             {
                 ref var row = ref rows[start + i];

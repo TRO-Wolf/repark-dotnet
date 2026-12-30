@@ -24,6 +24,33 @@ public sealed partial class DirectPairReductionTests
     [InlineData(1, false)]
     [InlineData(0, true)]
     [InlineData(1, true)]
+    public void Int32PagesHandleCompleteDataAndLateNullsAcrossBothKeyOrders(int first, bool lateNulls)
+    {
+        long[] values = [int.MaxValue, 0, int.MinValue, 0, -1];
+        var rows = Enumerable.Range(0, 2500).SelectMany(i => values.Select(v =>
+        {
+            long key = i == 0 ? int.MinValue : i == 2499 ? int.MaxValue : i - 1000;
+            long? value = lateNulls && i >= 1800 && v == 0 ? null : v;
+            return first == 0 ? new Row(key, value) : new Row(value, key);
+        })).ToArray();
+        var options = Options with { MaxStateRows = 2048, BatchSize = 701 };
+        QueryMetrics? metrics = null;
+        var schema = PairSchema(true, true);
+        var result = Read(Bind(rows, schema, [first], options, m => metrics = m));
+        Assert.Equal(Expected(rows, [first]), result);
+        Assert.Equal(rows.Length, metrics!.NarrowedPairSpillRows);
+        Assert.Equal(rows.Length, metrics.ReplayedPairRows);
+        AssertClean(metrics, options);
+        var wide = options with { NarrowPairSpill = false };
+        Assert.Equal(result, Read(Bind(rows, schema, [first], wide, m => metrics = m)));
+        AssertClean(metrics, wide);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
     public void ReusedSpillPagesPreserveNullsAndHandleLateDisorder(int first, bool lateDecrease)
     {
         // Each input slice has an offset. Neither the spill page nor the
