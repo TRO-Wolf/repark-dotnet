@@ -12,7 +12,7 @@ public sealed class GroupedJoinFilterTests : IDisposable
     private QueryMetrics? metrics;
 
     private Relation Bind(EngineOptions options, int?[] keys, bool overflow = false, bool filtered = true,
-        List<Func<CancellationToken, JoinExplanation>>? explain = null)
+        List<Func<CancellationToken, JoinExplanation>>? explain = null, bool singleKey = false)
     {
         // The shared key is at three different ordinals. The footer covers
         // the unfiltered dimension, including rows absent from its output.
@@ -49,9 +49,10 @@ public sealed class GroupedJoinFilterTests : IDisposable
                 ArrowValues.Build(Int64Type.Default, [7L, 7L, 7L, 7L, 7L, 8L, 7L]),
                 ArrowValues.Build(Int32Type.Default, [1, 1, 2, 3, 3, 1, null]), amounts.Build()], 7)];
         });
+        var sum = new { fn = "sum", column = "amount", name = "total" };
         var plan = JsonSerializer.SerializeToElement(new
         {
-            op = "join", how = "inner", keys = new[] { "k", "supplier" },
+            op = "join", how = "inner", keys = singleKey ? ["k"] : new[] { "k", "supplier" },
             left = new
             {
                 op = "join", how = "inner", keys = new[] { "k" },
@@ -59,8 +60,10 @@ public sealed class GroupedJoinFilterTests : IDisposable
             },
             right = new
             {
-                op = "aggregate", keys = new[] { "supplier", "k" },
-                metrics = new[] { new { fn = "sum", column = "amount", name = "total" } }
+                op = "aggregate", keys = singleKey ? ["k"] : new[] { "supplier", "k" },
+                metrics = singleKey
+                    ? [sum, new { fn = "count", column = "amount", name = "n" }]
+                    : new[] { sum }
             }
         });
         return JoinSequence.TryBind(plan, node => node.GetProperty("op").GetString() switch
@@ -106,19 +109,49 @@ public sealed class GroupedJoinFilterTests : IDisposable
         Assert.NotEqual("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
     }
 
+    [Fact]
+    public void FiltersCompletedTotalsAndCountsOnASingleKey()
+    {
+        int?[] keys = [1, 1, 2, null];
+        var plan = Bind(Options, keys, singleKey: true);
+        Assert.Equal(["id", "supplier", "k", "total", "n"], plan.Schema.FieldsList.Select(f => f.Name));
+        Assert.Equal(2, Assert.IsType<Decimal128Type>(plan.Schema[3].DataType).Scale);
+        Assert.IsType<Int64Type>(plan.Schema[4].DataType);
+        var rows = new List<(int Id, Int128? Sum, long? Count)>();
+        foreach (var batch in QueryResources.Execute(plan, Options, default, m => metrics = m))
+            using (batch)
+                for (int i = 0; i < batch.Length; i++)
+                    rows.Add((((Int32Array)batch.Column(0)).GetValue(i)!.Value,
+                        DecimalMath.Read((Decimal128Array)batch.Column(3), i),
+                        ((Int64Array)batch.Column(4)).GetValue(i)));
+        Assert.Equal([(0, 36, 3), (0, 36, 3), (1, 36, 3), (1, 36, 3), (2, null, 0)], rows.Order());
+        var order = Assert.Single(metrics!.JoinOrders);
+        Assert.Equal("filtered-group-keys", order.Reason);
+        Assert.Equal([2, 1], order.Steps.Select(step => step.Input));
+        Assert.Equal(2, metrics.SpillJoinDecisions[1].BuildRows);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        var reference = Options with { ReorderJoins = false };
+        Assert.Equal(rows.Select(r => (r.Id, r.Sum)).Order(),
+            Read(Bind(reference, keys, singleKey: true), reference));
+    }
+
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void EmptyOrUnmatchedDimensionStillEvaluatesOverflow(int count)
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    public void EmptyOrUnmatchedDimensionStillEvaluatesOverflow(int count, bool singleKey)
     {
         int?[] keys = [null, 1];
         keys = keys[..count];
-        if (count < 2) Assert.Empty(Read(Bind(Options, keys), Options));
+        if (count < 2) Assert.Empty(Read(Bind(Options, keys, singleKey: singleKey), Options));
         foreach (bool reorder in new[] { false, true })
         {
             var options = Options with { ReorderJoins = reorder };
-            Assert.Throws<OverflowException>(() => Read(Bind(options, keys, overflow: true), options));
+            Assert.Throws<OverflowException>(() => Read(Bind(options, keys, overflow: true, singleKey: singleKey), options));
             Assert.Equal(0, metrics!.CurrentMemoryBytes);
             Assert.Equal(0, metrics.CurrentSpillBytes);
         }

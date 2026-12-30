@@ -111,15 +111,17 @@ internal static class JoinSequence
                     filteredFirst = filter.Apply(filteredFirst);
                 }
             }
-            string? sharedKey = prefix == 1 && barrier == "unknown-input" &&
-                estimate is not null && costs[0] is { } dimension
-                ? SharedGroupKey(inputs, estimate, dimension, links, options) : null;
+            bool shareBuild = inputs[1].Grouped
+                ? inputs.Count == 2 && prefix == 1 && barrier == "unknown-input"
+                : barrier is null;
+            string? sharedKey = shareBuild && estimate is not null &&
+                costs[0] is { } dimension
+                ? SharedBuildKey(inputs, estimate, dimension, costs[1], links, options) : null;
             var current = Snapshot(filteredFirst, estimate);
             long? rows = estimate?.Rows;
             var remaining = Enumerable.Range(0, inputs.Count).ToList();
             var steps = new List<JoinOrderStep>(inputs.Count);
             var choices = new List<Func<CancellationToken, JoinDecision>>();
-            if (sharedKey is not null) remaining.Reverse();
             bool changed = false;
             while (remaining.Count > 0)
             {
@@ -161,16 +163,26 @@ internal static class JoinSequence
                         if (!preservedFilteredKeys && !preservedSubsetProbe) next = cheapest;
                     }
                 }
+                // Build the filtered index before pulling the larger input.
+                // All keys for input 2 already exist because input 1 adds none.
+                if (sharedKey is not null && next == 0 && remaining.Contains(1))
+                {
+                    next = 1;
+                    preservedFilteredKeys = false;
+                }
                 remaining.Remove(next);
                 changed |= next != steps.Count;
                 var input = inputs[next];
-                var right = Snapshot(input.Source, stats[next]);
+                var buildStats = stats[next];
+                if (sharedKey is not null && next == 1 && buildStats is not null)
+                    buildStats = buildStats with { ExactRows = false };
+                var right = Snapshot(input.Source, buildStats);
                 if (options.RuntimeJoinFilters && inputs.Count <= 32)
                 {
-                    // Filter completed groups, so even unmatched sums retain
-                    // their overflow checks. The outer join still emits duplicates.
+                    // Apply after evaluation, including every aggregate overflow
+                    // check. The downstream join still emits all duplicates.
                     if (sharedKey is not null && next == 1)
-                        right = links[sharedKey].ApplyToGroups(right, sharedKey);
+                        right = links[sharedKey].ApplyToBuild(right, sharedKey);
                     if (input.Keys.Length == 1 && links.TryGetValue(input.Keys[0], out var link))
                     {
                         bool baseFilter = link.ProducerInput == 0;
@@ -203,7 +215,7 @@ internal static class JoinSequence
                 bool uniqueLeft = options.UniqueJoinBounds && UniqueOnKeys(current, input.Keys);
                 bool uniqueRight = options.UniqueJoinBounds && UniqueOnKeys(right, input.Keys);
                 rows = BoundRows(rows, stats[next]?.Rows, uniqueLeft, uniqueRight);
-                estimate = Bound(estimate, stats[next], rows, uniqueLeft, uniqueRight);
+                estimate = Bound(estimate, buildStats, rows, uniqueLeft, uniqueRight);
                 var step = new JoinOrderStep(next + 1, input.Keys, costs[next], rows)
                 {
                     PreservedFilteredKeys = preservedFilteredKeys,
@@ -213,34 +225,45 @@ internal static class JoinSequence
                 steps.Add(step);
                 current = Snapshot(joined, estimate) with { Read = ct => Measure(joined, step, ct) };
             }
-            string reason = sharedKey is not null ? "filtered-group-keys"
+            string reason = sharedKey is not null ? (inputs[1].Grouped ? "filtered-group-keys" : "filtered-pair-keys")
                 : changed ? (barrier is null ? "lower-build-cost" : "costed-prefix")
                 : barrier ?? "original-order";
             var order = new JoinOrder(reason, steps);
-            return new(changed && sharedKey is null ? RestoreColumns(current, schema) : current, order, choices);
+            // Moving only the key projection cannot change output ordinals.
+            if (changed && (sharedKey is null || inputs.Count > 2)) current = RestoreColumns(current, schema);
+            return new(current, order, choices);
         }
     }
 
-    // A filtered key-only join adds no columns. Put it last so its resident
-    // index is built first and can reduce BOTH inputs to the composite join.
-    // Limit the exception to the unknown-input barrier to bounded Arrow joins
-    // with a smaller filtered dimension and a grouped decimal build.
-    private static string? SharedGroupKey(List<Input> inputs, RelationEstimate fact, JoinCost dimension,
-        Dictionary<string, JoinChainFilter> links, EngineOptions options)
+    // The first right input projects only a filtered integer key. Its exact
+    // resident index can reject misses on both sides of the next join.
+    private static string? SharedBuildKey(List<Input> inputs, RelationEstimate fact, JoinCost dimension,
+        JoinCost? build, Dictionary<string, JoinChainFilter> links, EngineOptions options)
     {
         if (options.SpillDirectory is null || options.JoinStrategy != JoinStrategy.Auto ||
             !options.ArrowJoinSpill || !options.BatchJoinProbe || !options.CompactKeyJoin ||
             !fact.ExactRows || dimension is not { Source: "parquet-footer", ExactRows: false } ||
             dimension.Rows > fact.Rows / 2 || dimension.BuildBytes > options.MaxMemoryBytes ||
-            // A spilled key index cannot filter either side. Require room for
-            // at least a quarter of the footer bound before changing the order.
             dimension.Rows > 4L * options.MaxStateRows ||
-            inputs is not [{ Keys: [var key], Source: { UniqueKey: null, Schema.FieldsList.Count: 1 } },
-                { Grouped: true, Keys.Length: 2 } grouped] ||
-            !links.ContainsKey(key) || !grouped.Keys.Contains(key)) return null;
+            inputs[0] is not { Keys: [var key], Source: { UniqueKey: null, Schema.FieldsList.Count: 1 } } ||
+            !links.ContainsKey(key) || inputs.Skip(2).Any(i => i.Keys is [var later] && later == key))
+            return null;
 
-        var fields = grouped.Source.Schema.FieldsList;
-        return fields.Count == 3 && fields.All(field => grouped.Keys.Contains(field.Name)
+        var second = inputs[1];
+        var fields = second.Source.Schema.FieldsList;
+        if (fields.Count != 3 || !second.Keys.Contains(key)) return null;
+        if (second.Keys.Length == 1)
+        {
+            // A completed decimal total and its count are unique on the key.
+            return second.Grouped && UniqueOnKeys(second.Source, second.Keys) &&
+                fields.Any(f => f.DataType is Decimal128Type) &&
+                fields.Any(f => f.Name != key && f.DataType is Int64Type) ? key : null;
+        }
+        // Keep the original order for small unfiltered pair builds. A large
+        // Parquet lookup can avoid partitioning by filtering before staging.
+        if (!second.Grouped && (build is not { Source: "parquet-footer", ExactRows: true } ||
+            build.Rows <= options.MaxStateRows || dimension.Rows > build.Rows / 2)) return null;
+        return second.Keys.Length == 2 && fields.All(field => second.Keys.Contains(field.Name)
             ? field.DataType is Int32Type or Int64Type : field.DataType is Decimal128Type) ? key : null;
     }
 

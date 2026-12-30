@@ -8,7 +8,7 @@ namespace RePark;
 internal sealed class JoinChainFilter(int column, int producerInput, int batchSize) : IDisposable
 {
     internal int ProducerInput { get; } = producerInput;
-    internal bool FiltersGroups { get; private set; }
+    internal bool FiltersBuild { get; private set; }
 
     private delegate int SelectKeys(IArrowArray keys, int[] rows, CancellationToken token);
     private (SelectKeys Rows, Func<IArrowArray, CancellationToken, bool>? All)? select;
@@ -51,10 +51,10 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
         }
     }
 
-    internal Relation ApplyToGroups(Relation groups, string key)
+    internal Relation ApplyToBuild(Relation build, string key)
     {
-        FiltersGroups = true;
-        return Apply(groups, groups.Schema.GetFieldIndex(key, StringComparer.Ordinal));
+        FiltersBuild = true;
+        return Apply(build, build.Schema.GetFieldIndex(key, StringComparer.Ordinal));
     }
 
     internal Relation Apply(Relation producer) => Apply(producer, column);
