@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [clustered sorting and lookup batch measurements](clustered-sort-and-lookup-batches.md) cover Q21 worker lifetime and sort CPU, Q10 key copying, Q9 probe batches and the memory and latency trade-offs in both execution orders.
+
 The [clustered page and composite key study](pair-pages-and-composite-misses.md) checks Q21 warm calls, Q10 allocation after admission freezes and a rejected Q9 staging change. It includes one-worker spill controls and per-query results across both full suites.
 
 The [composite grouping and spill replay measurements](composite-groups-and-spill-pages.md) compare Q10 overflow, Q21 private page allocation and Q9 date lookups at three scales. They include two-client results, unchanged-wheel controls and follow-up checks for Q1 and other regressions.
