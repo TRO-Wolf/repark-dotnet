@@ -42,9 +42,18 @@ public sealed partial class PairDecimalGroupTests
                     {
                         total += batch.Length;
                         Assert.Equal(3, batch.ColumnCount);
-                        foreach (var column in batch.Arrays)
+                        for (int column = 0; column < batch.ColumnCount; column++)
                         {
-                            var ints = Assert.IsType<Int32Array>(column);
+                            if (withCount && column == 1)
+                            {
+                                var counts = Assert.IsType<UInt8Array>(batch.Column(column));
+                                Assert.Equal(0, counts.NullCount);
+                                // This fixture has one row per key in each run.
+                                for (int i = 0; i < batch.Length; i++)
+                                    Assert.Equal(batch.Column(2).IsNull(i) ? 0 : 1, counts.Values[i]);
+                                continue;
+                            }
+                            var ints = Assert.IsType<Int32Array>(batch.Column(column));
                             for (int i = 0; i < batch.Length; i++)
                                 if (ints.IsNull(i))
                                 {
@@ -59,6 +68,7 @@ public sealed partial class PairDecimalGroupTests
             Assert.True(nulls > 0);
             while (reader.MoveNext()) reader.Current.Dispose();
             Assert.Equal(-199, ((Int64Array)first.Column(0)).GetValue(1));
+            if (withCount) Assert.Equal(3L, Assert.IsType<Int64Array>(first.Column(1)).GetValue(1));
         }
         Assert.Equal(3, metrics!.SpillRuns);
         AssertCleanSpill(metrics);

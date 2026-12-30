@@ -5,6 +5,46 @@ namespace RePark.Tests;
 public sealed partial class PairDecimalGroupTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public void CompactCountsWidenAt256InInitialAndConsolidatedRuns(int fullRuns)
+    {
+        const int size = 768;
+        var options = SpillOptions with { MaxStateRows = size, BatchSize = 113 };
+        long Run(int nonNull)
+        {
+            // Keep the same keys, row counts and sums. Only the number of
+            // non-null zeros changes. Eight full runs force a carry whose
+            // count can exceed a byte even though every input fits.
+            int copies = 256 / fullRuns;
+            var rows = new (long? A, long? B, Int128? Value)[fullRuns * size + 2];
+            for (int i = 0; i < fullRuns * size; i++)
+            {
+                int slot = i % size;
+                rows[i] = slot < copies
+                    ? (null, null, i / size * copies + slot < nonNull ? 0 : null)
+                    : (slot, null, slot == copies ? null : -slot);
+            }
+            rows[^2] = (null, null, 7);
+            rows[^1] = (copies, null, null);
+            Write(true, false, rows);
+            QueryMetrics? metrics = null;
+            var reference = SumCount(options with { BatchDecimalExpressions = false }, _ => { }, countFirst: true);
+            var candidate = SumCount(options, m => metrics = m, countFirst: true);
+            Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+            var actual = Read(candidate);
+            Assert.Equal(Read(reference), actual);
+            Assert.Equal($"|{nonNull + 1}|7", actual[0]);
+            Assert.Equal($"{copies}|0|", actual[1]);
+            Assert.Equal(fullRuns == 8 ? 10 : 2, metrics!.SpillRuns);
+            AssertCleanSpill(metrics);
+            return metrics.SpillBytesWritten;
+        }
+
+        Assert.True(Run(255) < Run(256));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void CompactRunsNarrowInt64KeysOnlyOnDisk(bool withCount)
