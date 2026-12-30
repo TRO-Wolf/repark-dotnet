@@ -16,7 +16,11 @@ internal static partial class RelationalOps
         internal void StagePackedProbe(Relation input, int[] keys, JoinRuntimeFilter? filter, CancellationToken ct)
         {
             using var retained = QueryResources.Current.MemoryAccount("Join probe packing");
-            int limit = Math.Min(4096, Math.Min(options.BatchSize, options.MaxStateRows / 8));
+            // A large date lookup fans every packed input out to 24 or 32
+            // writers. Amortize IPC framing without growing the byte budget.
+            int limit = Math.Min(options.BatchSize, layout.IsLargeDateLookup
+                ? Math.Min(8192, options.MaxStateRows / 4)
+                : Math.Min(4096, options.MaxStateRows / 8));
             var pending = new List<RecordBatch>();
             var tracker = new RetainedSize.BatchTracker();
             int rows = 0;
