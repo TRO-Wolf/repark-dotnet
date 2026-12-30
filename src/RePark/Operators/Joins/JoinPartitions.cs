@@ -23,7 +23,7 @@ internal static partial class RelationalOps
         return new JoinRow(key, CopyRow(row, bytes).Values, bytes);
     }
 
-    // Both layouts have a fixed descriptor bound independent of input size.
+    // All layouts have a fixed descriptor bound independent of input size.
     // Skewed partitions use block replay, which also handles one indivisible key.
     private sealed partial class JoinPartitions : IDisposable
     {

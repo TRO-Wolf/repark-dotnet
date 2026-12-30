@@ -17,7 +17,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
 
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
         bool keyOnly = false, int pageRows = 32, bool exactBuild = false,
-        bool unknownProbe = false, int? estimatedRows = null, bool slicedDays = false)
+        bool unknownProbe = false, int? estimatedRows = null, bool slicedDays = false, int probeRows = 40)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null)
@@ -73,10 +73,10 @@ public sealed class BufferedInnerJoinTests : IDisposable
             token.ThrowIfCancellationRequested();
             Assert.Equal(1, closes);
             Assert.Equal(1, ++probes);
-            var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(0, 40).Select(i => (long)i)).Build();
-            var text = new StringArray.Builder().AppendRange(Enumerable.Range(0, 40)
+            var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(0, probeRows).Select(i => (long)i)).Build();
+            var text = new StringArray.Builder().AppendRange(Enumerable.Range(0, probeRows)
                 .Select(i => wide && i == 0 ? new string('界', 200_000) : i.ToString())).Build();
-            yield return new RecordBatch(probe, [keys, text], 40);
+            yield return new RecordBatch(probe, [keys, text], probeRows);
         }
     }
 
@@ -460,6 +460,46 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Assert.Equal(pageRows * 4, decision.BuildRows);
         if (exact && pageRows == 3072) Assert.Equal(pageRows * 4, metrics.IndexedJoinBuildRows);
         Assert.Equal(Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(pageRows * part, 40)), days.Order());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(16_384, 8)]  // Even 32 partitions cannot hold this build.
+    [InlineData(32_768, 32)]
+    public void LargeDateLookupChecksRowLimitAndReleasesRunsOnCancellation(int limit, int partitions)
+    {
+        var options = Options with { BatchSize = 8192, MaxStateRows = limit, MaxMemoryBytes = 64 << 20 };
+        using var input = Run(options, pageRows: 140_000, exactBuild: true, unknownProbe: true).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var output = input.Current;
+        stop.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        Assert.Equal(partitions, Assert.Single(metrics!.SpillJoinDecisions).SpillPartitions);
+        Clean(options);
+    }
+
+    [Fact]
+    public void LargeDateLookupIndexesAllPartitionsAndPreservesDuplicateNullPayloads()
+    {
+        const int rows = 150_000, probesPerPage = 96;
+        var options = Options with { BatchSize = 8192, MaxStateRows = 32_768, MaxMemoryBytes = 64 << 20 };
+        var days = new List<int?>();
+        foreach (var batch in Run(options, pageRows: rows, exactBuild: true, unknownProbe: true,
+            slicedDays: true, probeRows: probesPerPage))
+        {
+            using (batch)
+            {
+                var values = (Date32Array)batch.Column(2);
+                for (int i = 0; i < batch.Length; i++)
+                    days.Add(values.IsValid(i) ? values.Values[i] : null);
+            }
+        }
+
+        Assert.Equal(32, Assert.Single(metrics!.SpillJoinDecisions).SpillPartitions);
+        Assert.Equal(4 * rows, metrics.IndexedJoinBuildRows);
+        var expected = Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(part * rows, probesPerPage))
+            .Select(day => day == rows + 2 ? (int?)null : day);
+        Assert.Equal(expected.Order(), days.Order());
         Clean(options);
     }
 
