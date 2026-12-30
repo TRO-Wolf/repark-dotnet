@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [compact rows and partial counts study](compact-decimal-rows-and-counts.md) covers Q17 spill at two scales, Q20 startup, concurrent memory limits and the 22-query controls.
+
 The [decimal row buffer study](decimal-row-buffers.md) measures Q17 and Q20 allocation, early and late merge costs, and Q10 variability with two installs of the same wheel.
 
 The [Q1 and decimal spill study](decimal-spill-pages-and-warm-latency.md) compares exact price adjustments and private Arrow buffer reuse. It separates Q17 and Q20 worker allocation from startup, merge and session latency.
