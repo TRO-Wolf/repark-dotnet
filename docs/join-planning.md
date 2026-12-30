@@ -97,7 +97,7 @@ The memory estimate for replay includes the same boxed values and key arrays as 
 
 In a chain such as `facts JOIN prices USING (id) JOIN regions USING (region)`, the join to regions can run first if facts already contains region. If prices supplies the region key, prices must run first. The binder validates every key, type and output name in the submitted order before considering alternatives. Each step keeps the logical left key and appends right payloads. A final Arrow view restores the submitted field order and metadata.
 
-The optimizer keeps the leftmost input fixed and chooses among right inputs whose keys already exist. It moves the cheapest available input forward only when its estimated hash build cost is at least 25% lower than the next original input. It makes this decision afresh at each step. Chains longer than 32 joins retain their original order. The planner can reorder the leading inputs with known costs before the first unknown input. In memory, every right input in that prefix must fit the row cap. Explain reports `costed-prefix` when that changes the order. The unknown input and everything after it retain their positions except in the [shared grouped join](#filtering-a-grouped-join-on-both-sides) below. The optimizer never moves a join across a non-inner operation. This greedy rule can miss better plans, especially when a small table has many duplicate keys.
+The optimizer keeps the leftmost input fixed and chooses among right inputs whose keys already exist. Outside the shared-index cases below, it moves the cheapest available input forward only when its estimated hash build cost is at least 25% lower than the next original input. It makes this decision afresh at each step. Chains longer than 32 joins retain their original order. The planner can reorder the leading inputs with known costs before the first unknown input. In memory, every right input in that prefix must fit the row cap. Explain reports `costed-prefix` when that changes the order. The unknown input and everything after it retain their positions except in the [shared grouped join](#filtering-a-grouped-join-on-both-sides) below. The optimizer never moves a join across a non-inner operation. This greedy rule can miss better plans, especially when a small table has many duplicate keys.
 
 When the leftmost input is a semi join, its row bound can be much smaller than a later fact input. The planner preserves the submitted first step if that step can build the bounded left side within a quarter of configured memory. This avoids widening the subset through a payload join and then building the larger fact input. `joinOrders[].steps[].preservedSubsetProbe` reports the choice. The usual actual row and memory limits still apply. Set `reorder_joins=False` to retain submitted order throughout.
 
@@ -124,12 +124,20 @@ Consider a fact table joined first to filtered part keys and then to shipment to
 The planner reports `filtered-group-keys` and order `[2, 1]` only for two consecutive inner joins with the following properties.
 
 - The first input has an exact row count. The first right input projects one filtered Int32 or Int64 key without a uniqueness proof. Its Parquet footer gives an upper bound at most half the first input's rows. Its estimated build bytes fit the configured memory budget and the state-row limit can hold at least one quarter of the footer row bound. The latter check limits how much selectivity the planner assumes.
-- The second right input is an uncosted aggregate, optionally projected, with two integer join keys and one Decimal128 payload. One join key is the filtered key.
+- The second right input is an uncosted aggregate, optionally projected. It either joins on two integer keys including the filtered key and carries one Decimal128 value, or joins on the filtered key alone with a uniqueness proof and carries one Decimal128 and one Int64 value. The latter shape includes totals with counts.
 - Spill is enabled, the join strategy is automatic and join reordering, runtime filters, Arrow join spill, batch join probing and compact key joins are enabled.
 
 An empty index still evaluates the aggregate so an unmatched decimal overflow remains visible. A partitioned key build never lends a partial index. The engine keeps the reordered joins and evaluates both inputs without that filter. Actual memory, row and spill limits still apply.
 
 In this plan `canFilterInput=0` identifies the base input. The `joinChainFilterRows` and `joinChainFilterRejectedRows` totals include both the base and the grouped input. Compare the group's build row count in `spillJoinDecisions` with a run using `reorder_joins=False`. See [Q20 measurements](../tools/benchmarks/grouped-join-filters.md) for the change in spill and latency.
+
+## Filtering a large two-key lookup
+
+A similar plan can reduce partition writes when the second right input contains detail rows. For example, a filtered list of part keys can narrow both line items and a price lookup on part and supplier. The engine still checks **both** keys and emits all matching prices. It never infers uniqueness from a small index.
+
+The planner reports `filtered-pair-keys` for a fully costed inner chain with the same fact, filtered first input and configuration limits as the grouped case. The second right input must have an exact Parquet footer count above the state-row cap and at least twice the key input's upper bound. It joins on two integer keys including the filtered key and carries a single Decimal128 value. A later single-key join on the same filtered key disables this rule.
+
+When the planner would select the key projection, it selects the pair lookup first if still pending. The key projection adds no columns, so both keys are already available. Other ready joins can still move. A final view restores the logical column order. The original lookup cost remains visible in `joinOrders`, while the filtered build in `spillJoinDecisions` has only an upper bound. If the key index spills, the lookup sees all its usual rows. See the [Parquet tests](../tests/RePark.Tests/ParquetJoinFilterTests.cs) and [spill measurements](../tools/benchmarks/sparse-and-shared-join-filters.md#spill-and-memory).
 
 ## Filtering earlier inputs in a join chain
 
@@ -137,11 +145,19 @@ Consider `parts JOIN suppliers USING (supplier_id) JOIN nations USING (nation_id
 
 This optimization applies to resident and spill-enabled inner chains of at most 32 joins. A later join must use a single Int32 or Int64 key introduced as a payload by an earlier right input. Each producer gets at most one such filter. The filter borrows the completed right-side index while the downstream join reads its probe. A spilled or reversed downstream build leaves the filter inactive. No additional key set is allocated.
 
-A later filtered or unestimated input can also filter the leftmost input on a key that the leftmost input already contains. At most one index is borrowed per base key, from the last eligible join on that key. It activates only after at least one earlier join, so it can reduce intermediate work. `canFilterInput=0` identifies this base-input candidate. Exact unfiltered inputs do not create base-input filters.
+A later filtered or unestimated input can also filter the leftmost input on a key that the leftmost input already contains. At most one index is borrowed per base key, from the last eligible join on that key. This path activates only after at least one earlier join, so it can reduce intermediate work. `canFilterInput=0` identifies this base-input candidate. An exact unfiltered input alone cannot enable this path.
 
 The [chain filter](../src/RePark/Execution/JoinChainFilter.cs) can pass a null-free batch through unchanged when a dense integer index has every slot occupied. This fast path requires at least `batch_size` rows. It uses signed vector comparisons to check the key bounds for each batch and tests trailing keys individually. A miss or a null uses the existing row selection. Sparse indexes and dense indexes with holes always check membership. No batch predicts the next one. `vectorJoinProbeRows` includes positions examined by these vector checks. Set `vectorized_join_probe=False` to keep scalar selection.
 
 Explain and `joinOrders` identify a candidate earlier input with `canFilterInput`. Profile totals `joinChainFilterRows` and `joinChainFilterRejectedRows` measure actual checks and rejected rows. The earlier join's measured output can shrink even when the final result is unchanged. Disable both this optimization and spill Bloom filters with `runtime_join_filters=False`.
+
+## Testing membership before gathering a filtered scan
+
+Consider a date-filtered fact scan joined to suppliers, then to filtered regions. Regions can first narrow the suppliers. If the first join builds a complete, sparse index of the remaining suppliers, the fact scan can test its selected rows against that index **before** copying prices and other output columns. The date predicate still runs first. The join probes the survivors and emits every duplicate.
+
+This path requires automatic, spill-enabled Arrow joins with runtime filters, batch probes and sparse probes enabled. It needs a total scan predicate, no other base filter, an integer first join key, an exact Parquet build and a later filtered Parquet lookup on a key introduced by that build. At execution, the sparse map must have at most half as many distinct keys as the original build had rows. The planner reports `canFilterInput=0` for this candidate even if it stays inactive. Profiling counts the rows tested after the predicate in the chain filter totals.
+
+Column aliases and projections remap the key back to its source ordinal. Shared Parquet replay and active late materialization retain their own selections. Dense indexes, wide domains, swapped builds and partitioned indexes use the ordinary probe. No additional key map is allocated. See the [Q7 comparison](../tools/benchmarks/sparse-and-shared-join-filters.md#q7-selection).
 
 ## Filtering before probe spill
 

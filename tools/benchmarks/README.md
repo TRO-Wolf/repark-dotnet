@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [sparse and shared join filter study](sparse-and-shared-join-filters.md) measures Q7 selection before copying Arrow columns, Q9 price lookup spill and Q17 completed groups. It includes worker sessions, three scales and follow-up checks for individual regressions.
+
 The [grouped join filter study](grouped-join-filters.md) measures Q20 at three scales, 40-call worker sessions, Q17 spill controls and the individual regression checks.
 
 The [compact rows and partial counts study](compact-decimal-rows-and-counts.md) covers Q17 spill at two scales, Q20 startup, concurrent memory limits and the 22-query controls.
