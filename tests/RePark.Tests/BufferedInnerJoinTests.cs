@@ -479,6 +479,21 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Fact]
+    public void LargeDateLookupReleasesPartialPartitionsOnSpillQuotaFailure()
+    {
+        var options = Options with
+        {
+            BatchSize = 8192, MaxStateRows = 32_768, MaxMemoryBytes = 64 << 20, MaxSpillBytes = 1 << 20
+        };
+        using var input = Run(options, pageRows: 140_000, exactBuild: true, unknownProbe: true).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains("maxSpillBytes", error.Message);
+        Assert.Equal(0, probes);
+        Assert.InRange(metrics!.PeakSpillBytes, 1, options.MaxSpillBytes);
+        Clean(options);
+    }
+
+    [Fact]
     public void LargeDateLookupIndexesAllPartitionsAndPreservesDuplicateNullPayloads()
     {
         const int rows = 150_000, probesPerPage = 96;
