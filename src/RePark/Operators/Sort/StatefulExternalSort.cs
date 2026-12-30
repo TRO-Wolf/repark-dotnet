@@ -17,7 +17,7 @@ internal static partial class RelationalOps
     }
 
     private static IEnumerable<RecordBatch> ExternalSort(Relation input, SortKey[] keys, EngineOptions options,
-        CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null)
+        CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null, int[]? sharedKeys = null)
     {
         ct.ThrowIfCancellationRequested();
         foreach (var key in keys)
@@ -25,6 +25,8 @@ internal static partial class RelationalOps
                 throw new NotSupportedException("List/map key operations are not supported.");
         if (limit == 0)
             yield break;
+        // A top-k reduction may reorder or discard the preceding row.
+        if (limit != long.MaxValue) sharedKeys = null;
         var resources = QueryResources.Current;
         using var memory = resources.MemoryAccount("External sort");
         using var files = new SpillWorkspace(options.SpillDirectory!, input.Schema, resources);
@@ -52,6 +54,7 @@ internal static partial class RelationalOps
                 long available = memory.AvailableBytes + rowBytes;
                 long runTarget = Math.Max(1, available / 3);
                 pageTarget = Math.Clamp(available / 12, 1, 1024 * 1024);
+                int runEnd = 0;
                 for (int i = 0; i < batch.Length; i++)
                 {
                     if ((i & 1023) == 0)
@@ -77,7 +80,23 @@ internal static partial class RelationalOps
                     }
                     memory.Reserve(bytes);
                     rowBytes += bytes;
-                    rows.Add(CopyRow(current, bytes, checked(nextPosition++)));
+                    long position = checked(nextPosition++);
+                    if (sharedKeys is not null && i < runEnd && rows.Count > 0)
+                    {
+                        // Only immutable, byte-equal key cells can be shared.
+                        // The prior row must still be in this unsorted buffer.
+                        // Keep each payload, ordinal and full row charge.
+                        var values = new object?[batch.ColumnCount];
+                        System.Array.Copy(rows[^1].Values, values, sharedKeys.Length);
+                        for (int col = sharedKeys.Length; col < values.Length; col++)
+                            values[col] = current.Get(col);
+                        rows.Add(new SpillRow(values, bytes, position));
+                    }
+                    else
+                    {
+                        if (sharedKeys is not null) runEnd = CompositeRunEnd(batch, sharedKeys, i);
+                        rows.Add(CopyRow(current, bytes, position));
+                    }
                 }
             }
         }

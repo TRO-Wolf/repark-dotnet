@@ -97,10 +97,14 @@ internal static partial class RelationalOps
             Accumulator[]? totals = null;
             // Equal sort keys retain their input order through every spill/merge pass.
             bool countPartialFallback = arguments is [{ Kind: AggregateKind.Count }];
+            // Projected grouping columns form a prefix unless a key was
+            // repeated. Only share a complete, verified prefix with the sort.
+            var sharedKeys = CanGroupAdjacent(source.Schema, reductionKeys, reductions, limits) &&
+                reductionKeys.Select((key, index) => key == index).All(same => same) ? reductionKeys : null;
             var sorted = checkOrder ? OrderPartialRuns(source, ordering, limits, ct, countPartialFallback)
                 : CanSortUncombinedCount(source, reductionKeys, reductions, ordering, limits)
                     ? new IntegerPairSort(source, reductionKeys[0], limits, ct).Read().Select(batch => new ReductionPage(batch, false))
-                    : ExternalSort(source, ordering, limits, ct).Select(batch => new ReductionPage(batch, false));
+                    : ExternalSort(source, ordering, limits, ct, sharedKeys: sharedKeys).Select(batch => new ReductionPage(batch, false));
             foreach (var page in sorted)
             {
                 var batch = page.Batch;

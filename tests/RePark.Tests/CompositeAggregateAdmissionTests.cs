@@ -143,6 +143,31 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         Assert.Contains(new Row(null, null, null, 5), actual.Rows);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OrderedSpillPreservesRepeatedKeyPayloadsAcrossRunAndBatchBoundaries(bool adaptive)
+    {
+        // A run of equal keys crosses both the input split and the sort cap.
+        // Change one field at a time while keeping the same leading ID.
+        string label = new string('界', 70);
+        Row[] rows = Enumerable.Range(0, 4).Select(i => new Row(i, "seed", "", i)).Concat(
+            Enumerable.Range(0, 557).Select(i =>
+                new Row(42, i < 145 ? label : label + "ß", i < 280 ? "A" : i < 400 ? "B" : null,
+                    i % 9 == 0 ? null : i - 50, i < 180 ? -1 : 0))).ToArray();
+        Write(rows, split: 113);
+        var options = Options with { BatchSize = 97, MaxStateRows = 64, AdaptiveAggregation = adaptive };
+        var actual = Run(options);
+        Assert.True(actual.Metrics.SpillRuns > 0);
+        Assert.Equal(Run(options with { CompactStringGroups = false }).Rows, actual.Rows);
+        Assert.Equal(9, actual.Rows.Length);
+        foreach (var group in actual.Rows)
+        {
+            var selected = rows.Where(r => r with { Amount = null } == group with { Amount = null });
+            Assert.Equal(selected.Aggregate((Int128)0, (sum, r) => sum + (r.Amount ?? 0)), group.Amount);
+        }
+    }
+
     [Fact]
     public void LeadingKeyFastLookupHandlesCollisionsLongUtf8AndNulls()
     {

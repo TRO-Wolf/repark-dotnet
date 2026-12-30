@@ -91,16 +91,8 @@ internal static partial class RelationalOps
         memory.Reserve(scratch);
         var indices = new int[window];
         allowance -= scratch;
-        // After admission freezes, a missing leading integer proves the
-        // entire composite key must overflow. Hits still compare every field.
         const int words = 1024;
-        long filterBytes = 24L + words * sizeof(ulong);
         ulong[]? leading = null;
-        if (repeated && allowance >= filterBytes + worstCase * capacity && memory.TryReserve(filterBytes))
-        {
-            leading = new ulong[words];
-            allowance -= filterBytes;
-        }
         var compact = options.CompactStringGroups
             ? CompactStringGroupCache.TryCreate(input.Schema, keys, memory, ref allowance)
             : null;
@@ -144,7 +136,7 @@ internal static partial class RelationalOps
                     };
                 var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
-                var firstInteger = pairGroups is null && leading is null ? null : batch.Column(keys[0]);
+                var firstInteger = pairGroups is null && !repeated ? null : batch.Column(keys[0]);
                 var secondInteger = pairGroups is null ? null : batch.Column(keys[1]);
                 int prefix = compact is not null && !frozen && groups.Count != 0 &&
                     metrics.Length >= 2 && options.FuseMultiAggregate && options.BatchDecimalExpressions
@@ -178,11 +170,6 @@ internal static partial class RelationalOps
                             if (state is not null)
                             {
                                 groups.Add(key, state);
-                                if (leading is not null && key[0] is { } id)
-                                {
-                                    long bits = id is int i ? i : (long)id;
-                                    leading[Word(bits)] |= 1UL << (int)(bits & 63);
-                                }
                                 if (singleKey is Int32Array or Int64Array && !key.HasNull)
                                 {
                                     long value = key[0] is int narrow ? narrow : (long)key[0]!;
@@ -250,6 +237,23 @@ internal static partial class RelationalOps
             if (count == capacity || worstCase + payload > allowance || worstCase + payload > memory.AvailableBytes)
             {
                 frozen = true;
+                // Only a frozen table can prove a miss. Build the filter once
+                // from its final keys so all-resident queries pay no bitmap
+                // cost and variable-length keys get their full allowance.
+                const long filterBytes = 24L + words * sizeof(ulong);
+                if (repeated && count > 0 && allowance >= filterBytes &&
+                    filterBytes <= memory.AvailableBytes / 16 && memory.TryReserve(filterBytes))
+                {
+                    leading = new ulong[words];
+                    int scanned = 0;
+                    foreach (var key in groups.Keys)
+                    {
+                        if ((scanned++ & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        if (key[0] is not { } id) continue;
+                        long bits = id is int i ? i : (long)id;
+                        leading[Word(bits)] |= 1UL << (int)(bits & 63);
+                    }
+                }
                 return null;
             }
             memory.Reserve(groupBytes + payload);
