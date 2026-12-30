@@ -107,6 +107,21 @@ public sealed class ParquetJoinFilterTests : IDisposable
         Assert.Equal(15, Assert.Single(metrics.SpillJoinDecisions, d => d.Keys.Count == 2).BuildRows);
     }
 
+    [Fact]
+    public void FilteredPairBuildStillEnforcesItsSpillQuota()
+    {
+        // Seven non-null key rows fit, but eight pair rows pass membership.
+        var options = Options with { MaxStateRows = 7, MaxSpillBytes = 1 };
+        var error = Assert.Throws<StateLimitException>(() => Read(options, below: 9));
+        Assert.Contains("maxSpillBytes", error.Message);
+        Assert.Equal("filtered-pair-keys", Assert.Single(metrics!.JoinOrders).Reason);
+        Assert.False(metrics.SpillJoinDecisions[0].BuildSpilled);
+        Assert.True(metrics.JoinChainFilterRejectedRows > 0);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Empty(root.EnumerateDirectories());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
