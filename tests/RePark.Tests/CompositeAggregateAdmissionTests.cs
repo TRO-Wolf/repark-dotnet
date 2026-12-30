@@ -56,6 +56,47 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         if (rowLimit == 1_000_000) Assert.Equal(0, actual.Metrics.SpillBytesWritten);
     }
 
+    [Theory]
+    [InlineData(1024, true, 1024)]
+    [InlineData(64, true, 1024)]
+    [InlineData(63, true, 256)]
+    [InlineData(1024, false, 256)]
+    public void RepeatedFullKeysAdmitMoreGroupsAndKeepLateRevisits(int split, bool repeated, int capacity)
+    {
+        var rows = Enumerable.Range(0, 1200).SelectMany(i => new Row[]
+        {
+            new(i, "x", "z", 1), new(i, "x", repeated ? "z" : "y", 2)
+        }).Concat([new Row(0, "x", "z", null), new Row(1199, "x", "z", 11)]).ToArray();
+        Write(rows, split: split);
+        var options = Options with { MaxStateRows = 4096, MaxMemoryBytes = 64 << 20 };
+        var actual = Run(options);
+        var ordinary = Run(options with { CompactStringGroups = false });
+        Assert.Equal(Run(options with { AdaptiveAggregation = false }).Rows, actual.Rows);
+        Assert.Equal(ordinary.Rows, actual.Rows);
+        Assert.Equal(256, ordinary.Metrics.AggregateResidentGroups);
+        Assert.Equal(capacity, actual.Metrics.AggregateResidentGroups);
+        int resident = (repeated ? 2 : 1) * capacity + 1;
+        Assert.Equal(resident, actual.Metrics.AggregateResidentRows);
+        Assert.Equal(rows.Length - resident, actual.Metrics.AggregateOverflowRows);
+    }
+
+    [Fact]
+    public void RepeatedPrefixReleasesStateWhenDistinctSuffixExceedsSpillQuota()
+    {
+        var rows = Enumerable.Range(0, 1024).Select(i => new Row(i / 2, "x", "y", 1))
+            .Concat(Enumerable.Range(512, 6000).Select(i => new Row(i, "x", "y", i))).ToArray();
+        Write(rows);
+        var options = Options with { MaxStateRows = 4096, MaxMemoryBytes = 64 << 20, MaxSpillBytes = 1 };
+        QueryMetrics? metrics = null;
+        var error = Assert.Throws<StateLimitException>(() => Read(Bind(options, m => metrics = m)));
+        Assert.Contains("maxSpillBytes", error.Message);
+        AssertClean(metrics, options);
+        var retry = Run(options with { MaxSpillBytes = Options.MaxSpillBytes });
+        Assert.Equal(6512, retry.Rows.Length);
+        Assert.Equal(1024, retry.Metrics.AggregateResidentGroups);
+        Assert.True(retry.Metrics.SpillRuns > 0);
+    }
+
     [Fact]
     public void ExpandedCapKeepsLateResidentAndOverflowRevisitsOnTheirOriginalPaths()
     {

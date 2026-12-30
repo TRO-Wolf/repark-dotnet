@@ -25,7 +25,10 @@ internal static partial class RelationalOps
         bool checkReuse = fixedGroups && options.BatchSize >= 1024 && options.MaxStateRows >= 1024;
         bool checkRuns = (workers > 1 || checkReuse) &&
             PartialAggregateCapacity(input, keys, metrics, options, memory.AvailableBytes) > 0;
-        using var sample = checkRuns || checkReuse ? new AggregateInputSample(input, ct) : null;
+        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
+        bool checkComposite = adjacent && options.BatchSize >= 1024 && options.MaxStateRows is >= 4096 and < 1_048_576 &&
+            memory.AvailableBytes >= 32L << 20;
+        using var sample = checkRuns || checkReuse || checkComposite ? new AggregateInputSample(input, ct) : null;
         if (sample is not null) input = sample.Input;
         var first = sample?.First;
         if (first is not null && checkRuns && HasPartialAggregateRuns(first, keys[0], metrics, ct))
@@ -33,11 +36,13 @@ internal static partial class RelationalOps
             workers = 1;
             checkReuse = false;
         }
-        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
-        // Wide composite groups otherwise copy repeated payloads into ordered overflow.
-        // Leave at least 15/16 of the row cap and 3/4 of available memory for spill fallback.
-        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / 16);
-        long allowance = adjacent && memory.AvailableBytes >= 64L << 20
+        // Repeated wide keys would otherwise copy the entire run into
+        // ordered overflow. Leave at least three quarters of the row cap
+        // and byte budget for the remaining operators.
+        bool repeated = checkComposite && first is not null &&
+            memory.AvailableBytes >= 32L << 20 && HasRepeatedCompositeKeys(first, keys, ct);
+        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / (repeated ? 4 : 16));
+        long allowance = repeated || adjacent && memory.AvailableBytes >= 64L << 20
             ? Math.Min(48L << 20, memory.AvailableBytes / 4)
             : Math.Min(8L << 20, memory.AvailableBytes / 16);
         // Leave headroom for every resident decimal sum to widen. The
@@ -226,6 +231,16 @@ internal static partial class RelationalOps
             allowance -= worstCase + payload;
             return new Accumulator[metrics.Length];
         }
+    }
+
+    private static bool HasRepeatedCompositeKeys(RecordBatch batch, int[] keys, CancellationToken ct)
+    {
+        int rows = Math.Min(batch.Length, 1024);
+        if (rows < 64) return false;
+        ct.ThrowIfCancellationRequested();
+        int runs = 0;
+        for (int i = 0; i < rows; i = CompositeRunEnd(batch, keys, i)) runs++;
+        return 3 * runs <= 2 * rows;
     }
 
     private static bool OutsideRange<T>(ReadOnlySpan<T> values, T minimum, T maximum, CancellationToken token)
