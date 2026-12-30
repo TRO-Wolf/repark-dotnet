@@ -185,6 +185,29 @@ internal static partial class ParquetScan
             parallelism, coalesce: false, streamFactory: streamFactory)) yield return batch;
     }
 
+    // A short filtered scan can use the already-open reader without
+    // handing large batches between workers. This estimate only controls
+    // scheduling. The serial path still checks every row group for pruning.
+    internal static bool PreferSingleReader(Schema schema, int batchSize, long rows)
+    {
+        if (rows <= 0 || batchSize is < 4096 or > 16384) return false;
+        long width = 0;
+        foreach (var field in schema.FieldsList)
+        {
+            // Include a byte per value for validity and padding.
+            int bytes = field.DataType switch
+            {
+                Int32Type or Date32Type => 5,
+                Int64Type => 9,
+                Decimal128Type => 17,
+                _ => 0
+            };
+            if (bytes == 0) return false;
+            width += bytes;
+        }
+        return width * batchSize >= (256 << 10) && rows <= (64L << 20) / width;
+    }
+
     private static IEnumerable<RecordBatch> ReadOpened(FileReader reader, SafeFileHandle? handle, Schema schema,
         JsonElement? predicate, int batchSize, CancellationToken token, IcebergParquetFile? iceberg = null,
         int parallelism = 1, bool coalesce = false, int firstGroup = 0, int? groupCount = null,
@@ -221,6 +244,14 @@ internal static partial class ParquetScan
                     throw new InvalidDataException("An omitted Iceberg row group may match the filter.");
             }
         }
+        if (parallelism > 1 && handle is not null && predicate is not null && iceberg is null &&
+            !coalesce && grouped == GroupRead.None && sharedReaders is null && groupCount is null &&
+            physicalBatchSize is null && endGroup > 1)
+        {
+            using var footer = parquet.FileMetaData;
+            if (PreferSingleReader(schema, batchSize, footer.NumRows)) parallelism = 1;
+        }
+
         // Position and equality deletes need serial physical row positions.
         // Delete-free Iceberg files can share the pinned handle and bounded
         // ordered workers used by ordinary Parquet scans.

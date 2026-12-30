@@ -221,6 +221,12 @@ The reducer retains the previous tuple and current group count across pages. It 
 
 Each initial spill run has an Arrow schema based on the actual range of each column. Nulls retain their validity bits. Every non-null value must fit before the writer narrows a column. The merge accepts different widths across runs and restores the logical schema for consolidation and output. Check `spillBytesWritten` for actual disk traffic. The row counter alone cannot tell how many columns narrowed or how much IPC overhead was incurred.
 
+### Short filtered Parquet scans
+
+For a filtered local file with several row groups, the scan can keep the file reader that opened the footer. This avoids opening extra readers and passing wide batches through worker queues. The choice uses the current footer and projected Arrow schema, including predicate inputs. It does not change the requested batch size or skip row group checks.
+
+The estimate applies to ordinary whole-file scans with a batch size of 4,096 to 16,384. Count 5 bytes per Int32 or Date32, 9 per Int64 and 17 per Decimal128, allowing a byte per value for validity and padding. A logical batch must reach 256 KiB and the full projection must be at most 64 MiB. These estimates guide scheduling only. Missing or nonpositive counts, other types, larger scans, coalesced groups, range readers and Iceberg tasks keep their existing scheduling. The profile reports the actual reader count in `maxParquetReadersPerScan`.
+
 ### Repeated Parquet filters
 
 For repeated scans of one local Parquet path, the engine can reuse the positions selected by an identical predicate. The first scan evaluates the filter and records one bit per physical row. Later scans decode only their projected columns, even when the two projections differ. A complete selection with no matches skips all data pages on replay. The output still follows file order, including across key ranges and parallel row-group readers.
