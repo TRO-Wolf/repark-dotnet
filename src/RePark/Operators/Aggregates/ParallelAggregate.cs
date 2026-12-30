@@ -62,8 +62,9 @@ internal static partial class RelationalOps
 
         // SUM(x) and COUNT(x) have the same validity. Bind the buffers once for
         // non-null windows and leave misses in input order for the spill reducer.
-        internal int AddSumCount<T>(PrimitiveArray<T> keys, Decimal128Array values, int start, int length,
-            int sum, int[] overflow, CancellationToken token) where T : struct, System.Numerics.IBinaryInteger<T>
+        internal static int AddSumCount<T>(AggregateShard[] shards, PrimitiveArray<T> keys,
+            Decimal128Array values, int start, int length, int sum, int[] overflow, CancellationToken token)
+            where T : struct, System.Numerics.IBinaryInteger<T>
         {
             var input = keys.Values;
             var coefficients = values.Data.Buffers[1].Span.Slice(values.Offset * 16, values.Length * 16);
@@ -71,11 +72,13 @@ internal static partial class RelationalOps
             for (int row = start; row < start + length; row++)
             {
                 if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                var state = Find(new IntegerGroup(long.CreateChecked(input[row])), 2);
+                var key = new IntegerGroup(long.CreateChecked(input[row]));
+                var shard = shards[shards.Length == 1 ? 0 : key.Shard(shards.Length)];
+                var state = shard.Find(key, 2);
                 if (state is null) overflow[count++] = row;
                 else
                 {
-                    state[sum].AddPresent(coefficients, row, memory);
+                    state[sum].AddPresent(coefficients, row, shard.memory);
                     state[1 - sum].AddPresentCount();
                 }
             }
@@ -89,7 +92,7 @@ internal static partial class RelationalOps
     private const int MinParallelWindow = 512;
 
     private static IEnumerable<RecordBatch> ParallelAggregate(Relation input, int key, Metric[] metrics,
-        Schema output, EngineOptions options, int capacity, int window, long wideBytes,
+        Schema output, EngineOptions options, int capacity, int window, long wideBytes, bool expanded,
         Func<Relation, EngineOptions, CancellationToken, IEnumerable<RecordBatch>> ordered, CancellationToken ct)
     {
         var resources = QueryResources.Current;
@@ -116,7 +119,10 @@ internal static partial class RelationalOps
             {
                 var parallel = new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = token };
                 int sum = metrics[0].Kind == AggregateKind.Sum ? 0 : 1;
-                bool sumCount = workers == 1 && options.BatchDecimalExpressions && options.FuseMultiAggregate &&
+                // Repeated keys justified a larger resident table. Update the
+                // same shards in input order without routing lists or per-window
+                // tasks. Keep ordinary parallel routing for spill-heavy inputs.
+                bool sumCount = expanded && options.BatchDecimalExpressions && options.FuseMultiAggregate &&
                     metrics.Length == 2 && metrics[sum] is { Kind: AggregateKind.Sum, DecimalInput: not null } &&
                     metrics[1 - sum].Kind == AggregateKind.Count && metrics[0].Input == metrics[1].Input;
                 long resident = 0, overflow = 0;
@@ -133,8 +139,9 @@ internal static partial class RelationalOps
                             batch.Column(metrics[sum].Input) is Decimal128Array { NullCount: 0 } values)
                         {
                             count = column is Int64Array wide
-                                ? shards[0].AddSumCount(wide, values, start, length, sum, next, token)
-                                : shards[0].AddSumCount((Int32Array)column, values, start, length, sum, next, token);
+                                ? AggregateShard.AddSumCount(shards, wide, values, start, length, sum, next, token)
+                                : AggregateShard.AddSumCount(shards, (Int32Array)column, values, start, length,
+                                    sum, next, token);
                         }
                         else if (workers == 1 || length < MinParallelWindow)
                         {

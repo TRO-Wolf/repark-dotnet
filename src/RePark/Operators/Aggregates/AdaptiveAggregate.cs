@@ -70,7 +70,7 @@ internal static partial class RelationalOps
                 memory.TryReserve(overhead + perShard * workers * worstCase))
             {
                 foreach (var batch in ParallelAggregate(input, keys[0], metrics, output, options,
-                    perShard, block, worstCase - groupBytes, ordered, ct))
+                    perShard, block, worstCase - groupBytes, perShard * workers > standard, ordered, ct))
                     yield return batch;
                 yield break;
             }

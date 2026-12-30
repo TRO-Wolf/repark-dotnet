@@ -181,23 +181,30 @@ public sealed class PartialAggregationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void SampledSumCountMatchesUnfusedWithLateNullsWideTotalsAndOverflow(bool countFirst)
+    [InlineData(false, 1, false)]
+    [InlineData(true, 1, false)]
+    [InlineData(false, 3, true)]
+    [InlineData(true, 4, false)]
+    public void SampledSumCountMatchesUnfusedWithLateNullsWideTotalsAndOverflow(bool countFirst, int workers,
+        bool narrowKeys)
     {
+        long minimum = narrowKeys ? int.MinValue : long.MinValue;
         Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
         var rows = Enumerable.Range(0, 4096).Select(i =>
             new Row(i % 1024, i % 1024 == 0 ? i < 2048 ? wide : -wide : i, null))
-            .Concat(Enumerable.Range(10000, 8192).Select(i => new Row(i, i, null)))
-            .Concat([new Row(0, null, null), new Row(null, 1, null), new Row(long.MinValue, null, null),
+            // A full nullable batch switches back to ordinary routing. Key 1
+            // must update the same shard before, during and after that switch.
+            .Concat(Enumerable.Range(0, 4096).Select(i => new Row(1 + i % 1023, i == 0 ? null : 1, null)))
+            .Concat(Enumerable.Range(10000, 8192).Select(i => new Row(i == 10001 ? 1 : i, i, null)))
+            .Concat([new Row(0, null, null), new Row(null, 1, null), new Row(minimum, null, null),
                 new Row(10000, -1, null)]).ToArray();
-        Write(rows, new Decimal128Type(38, 2), split: 4096);
+        Write(rows, new Decimal128Type(38, 2), split: 4096, narrowKeys: narrowKeys);
         string sql = countFirst ? "SELECT k,count(amount) AS n,sum(amount) AS s FROM t GROUP BY k"
             : "SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k";
         var options = Options with
         {
             BatchSize = 4096, MaxStateRows = 4096, MaxMemoryBytes = 16 << 20,
-            ExecutionParallelism = 1, AdaptiveAggregation = true
+            ExecutionParallelism = workers, AdaptiveAggregation = true
         };
         List<(long? Key, Int128? Sum, long Count)> Run(bool fuse)
         {
@@ -208,16 +215,17 @@ public sealed class PartialAggregationTests : IDisposable
             {
                 using (batch)
                 {
-                    var keys = (Int64Array)batch.Column(0);
+                    var keys = batch.Column(0);
                     var sums = (Decimal128Array)batch.Column(countFirst ? 2 : 1);
                     var counts = (Int64Array)batch.Column(countFirst ? 1 : 2);
                     for (int i = 0; i < batch.Length; i++)
-                        results.Add((keys.GetValue(i),
+                        results.Add((keys is Int32Array ints ? ints.GetValue(i) : ((Int64Array)keys).GetValue(i),
                             sums.IsNull(i) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i)),
                             counts.GetValue(i)!.Value));
                 }
             }
-            Assert.True(metrics!.AggregateResidentGroups >= 1024);
+            Assert.Equal(workers == 1 ? 0 : fuse ? 4096 : 16384, metrics!.ParallelAggregateRows);
+            Assert.True(metrics.AggregateResidentGroups >= 1024);
             Assert.True(metrics.AggregateOverflowRows > 0 && metrics.SpillRuns > 0);
             AssertClean(metrics);
             return results;
@@ -226,7 +234,7 @@ public sealed class PartialAggregationTests : IDisposable
         Assert.Equal(Run(false), actual);
         Assert.Contains((0L, (Int128)0, 4L), actual);
         Assert.Contains((10000L, (Int128)9999, 2L), actual);
-        Assert.Contains((long.MinValue, null, 0L), actual);
+        Assert.Contains((minimum, null, 0L), actual);
     }
 
     [Theory]
