@@ -488,8 +488,8 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Theory]
-    [InlineData(22_528, 32, 1)]
-    [InlineData(32_768, 24, 2)]
+    [InlineData(22_528, 32, 4)]
+    [InlineData(32_768, 24, 6)]
     public void LargeDateLookupPacksSlicedProbeWithinRowLimit(int limit, int partitions, int saved)
     {
         const int pageRows = 140_000, probeRows = 7500;
@@ -497,7 +497,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
         var seen = new bool[4, probeRows];
         int matches = 0;
         foreach (var batch in Run(options, pageRows: pageRows, exactBuild: true, unknownProbe: true,
-            probeRows: probeRows, probeBatchSize: 2500))
+            probeRows: probeRows, probeBatchSize: 1000))
         {
             using (batch)
             {
