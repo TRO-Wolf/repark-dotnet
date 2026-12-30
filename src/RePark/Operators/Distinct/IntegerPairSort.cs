@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
@@ -445,7 +446,7 @@ internal static partial class RelationalOps
         }
 
         private IEnumerable<SortPage> Pages(Pair[] buffer, int count, int pageRows, ResourceAccount memory,
-            Schema? schema = null)
+            Schema? schema = null, bool reuseInt32Payload = false)
         {
             schema ??= input.Schema;
             for (int start = 0; start < count; start += pageRows)
@@ -454,23 +455,38 @@ internal static partial class RelationalOps
                 int length = Math.Min(pageRows, count - start);
                 long bytes = PageBytes(length);
                 memory.Reserve(bytes);
+                byte[]? payload = null;
                 try
                 {
+                    // Two Int32 columns, including pool rounding and validity
+                    // maps, fit the existing 32-byte per-row frame reservation.
+                    int width = length * sizeof(int);
+                    if (reuseInt32Payload && length >= 512)
+                    {
+                        payload = ArrayPool<byte>.Shared.Rent(2 * width);
+                        payload.AsSpan(0, 2 * width).Clear(); // Zero null slots.
+                    }
                     var batch = BatchViews.Build(schema, length, column =>
-                        Column(buffer, start, length, column == first, schema[column].DataType is Int64Type));
+                        Column(buffer, start, length, column == first, schema[column].DataType is Int64Type,
+                            payload is null ? default : payload.AsMemory(column * width, width)));
                     yield return new SortPage(batch, bytes);
                 }
-                finally { memory.Release(bytes); }
+                finally
+                {
+                    if (payload is not null) ArrayPool<byte>.Shared.Return(payload);
+                    memory.Release(bytes);
+                }
             }
         }
 
-        private static IArrowArray Column(Pair[] rows, int start, int length, bool key, bool wide)
+        private static IArrowArray Column(Pair[] rows, int start, int length, bool key, bool wide,
+            Memory<byte> data)
         {
-            var data = new byte[length * (wide ? sizeof(long) : sizeof(int))];
+            if (data.IsEmpty) data = new byte[length * (wide ? sizeof(long) : sizeof(int))];
             var mask = new byte[(length + 7) / 8];
             int nulls = 0;
-            var longs = MemoryMarshal.Cast<byte, long>(data);
-            var ints = MemoryMarshal.Cast<byte, int>(data);
+            var longs = MemoryMarshal.Cast<byte, long>(data.Span);
+            var ints = MemoryMarshal.Cast<byte, int>(data.Span);
             for (int i = 0; i < length; i++)
             {
                 ref var row = ref rows[start + i];

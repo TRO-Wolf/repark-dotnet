@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 
 namespace RePark;
 
@@ -66,7 +67,10 @@ internal static partial class RelationalOps
             IEnumerable<SortPage> SortedPages(int length)
             {
                 SortClustered(pairs, length, token);
-                foreach (var page in Pages(pairs, length, pageRows, memory, schema)) yield return page;
+                // TryAppend writes and disposes each batch before advancing.
+                // No result or merge cursor can retain these two columns.
+                bool reuse = schema[0].DataType is Int32Type && schema[1].DataType is Int32Type;
+                foreach (var page in Pages(pairs, length, pageRows, memory, schema, reuse)) yield return page;
             }
         }
 

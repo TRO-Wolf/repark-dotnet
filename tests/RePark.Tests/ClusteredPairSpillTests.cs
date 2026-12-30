@@ -20,6 +20,47 @@ public sealed partial class DirectPairReductionTests
     }
 
     [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public void ReusedSpillPagesPreserveNullsAndHandleLateDisorder(int first, bool lateDecrease)
+    {
+        // Each input slice has an offset. Neither the spill page nor the
+        // generation buffer ends on a seven-row group boundary.
+        var rows = ClusteredRows(1733, first);
+        if (lateDecrease) rows[^1] = rows[10];
+        var schema = PairSchema(true, true);
+        var options = Options with { MaxStateRows = 2048, BatchSize = 701 };
+        QueryMetrics? actual = null, reference = null;
+        var expected = Read(Bind(rows, schema, [first], options with { NarrowPairSpill = false },
+            m => reference = m));
+        Assert.Equal(Expected(rows, [first]), expected);
+        Assert.Equal(expected, Read(Bind(rows, schema, [first], options, m => actual = m)));
+        Assert.True(actual!.NarrowedPairSpillRows > options.MaxStateRows);
+        Assert.True(actual.SpillBytesWritten < reference!.SpillBytesWritten);
+        Assert.Equal(lateDecrease ? 0 : rows.Length, actual.ReplayedPairRows);
+        AssertClean(actual, options);
+        AssertClean(reference, options);
+    }
+
+    [Fact]
+    public void QuotaFailureDuringClusteredWriteDoesNotAffectNextReader()
+    {
+        var options = Options with { BatchSize = 1024, MaxStateRows = 2048 };
+        var rows = ClusteredRows(1000);
+        var schema = PairSchema(true, true);
+        QueryMetrics? metrics = null;
+        var tight = options with { MaxSpillBytes = 14 << 10 };
+        var error = Assert.Throws<StateLimitException>(() =>
+            Read(Bind(rows, schema, [0], tight, m => metrics = m)));
+        Assert.Contains("maxSpillBytes", error.Message);
+        AssertClean(metrics!, tight);
+        Assert.Equal(Expected(rows, [0]), Read(Bind(rows, schema, [0], options, m => metrics = m)));
+        AssertClean(metrics!, options);
+    }
+
+    [Theory]
     [InlineData(false, false, 0)]
     [InlineData(false, true, 1)]
     [InlineData(true, false, 1)]
