@@ -18,7 +18,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
         bool keyOnly = false, int pageRows = 32, bool exactBuild = false,
         bool unknownProbe = false, int? estimatedRows = null, bool slicedDays = false, int probeRows = 40,
-        int? hotKeyStart = null)
+        int? hotKeyStart = null, int? nullPage = null)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null)
@@ -50,7 +50,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
                     for (int i = 0; i < pageRows; i++)
                     {
                         keys.Append(hotKeyStart is int start && i >= start && i < start + 12_000 ? 0 : i);
-                        if (slicedDays && part == 1 && i == 2) days.AppendNull();
+                        if (part == nullPage || (slicedDays && part == 1 && i == 2)) days.AppendNull();
                         else days.Append(DateTime.UnixEpoch.AddDays(pageRows * part + i));
                     }
                     if (cancelBuild && part == 1) stop.Cancel();
@@ -492,6 +492,29 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Assert.Contains("maxSpillBytes", error.Message);
         Assert.Equal(0, probes);
         Assert.InRange(metrics!.PeakSpillBytes, 1, options.MaxSpillBytes);
+        Clean(options);
+    }
+
+    [Fact]
+    public void SlicedPartitionInputsSwitchBetweenFullMixedAndAllNullColumns()
+    {
+        const int rows = 3072, probesPerPage = 96;
+        var options = Options with { BatchSize = 512, MaxStateRows = 1024 };
+        var days = new List<int?>();
+        foreach (var batch in Run(options, pageRows: rows, exactBuild: true, unknownProbe: true,
+            slicedDays: true, probeRows: probesPerPage, nullPage: 2))
+        {
+            using (batch)
+            {
+                var values = (Date32Array)batch.Column(2);
+                for (int i = 0; i < batch.Length; i++)
+                    days.Add(values.IsValid(i) ? values.Values[i] : null);
+            }
+        }
+        var expected = Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(part * rows, probesPerPage))
+            .Select(day => day == rows + 2 || day / rows == 2 ? (int?)null : day);
+        Assert.Equal(expected.Order(), days.Order());
+        Assert.Equal(4 * rows, metrics!.IndexedJoinBuildRows);
         Clean(options);
     }
 
