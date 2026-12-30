@@ -97,7 +97,7 @@ The memory estimate for replay includes the same boxed values and key arrays as 
 
 In a chain such as `facts JOIN prices USING (id) JOIN regions USING (region)`, the join to regions can run first if facts already contains region. If prices supplies the region key, prices must run first. The binder validates every key, type and output name in the submitted order before considering alternatives. Each step keeps the logical left key and appends right payloads. A final Arrow view restores the submitted field order and metadata.
 
-The optimizer keeps the leftmost input fixed and chooses among right inputs whose keys already exist. It moves the cheapest available input forward only when its estimated hash build cost is at least 25% lower than the next original input. It makes this decision afresh at each step. Chains longer than 32 joins retain their original order. The planner can reorder the leading inputs with known costs before the first unknown input. In memory, every right input in that prefix must fit the row cap. Explain reports `costed-prefix` when that changes the order. The unknown input and everything after it retain their positions. The optimizer never moves a join across a non-inner operation. This greedy rule can miss better plans, especially when a small table has many duplicate keys.
+The optimizer keeps the leftmost input fixed and chooses among right inputs whose keys already exist. It moves the cheapest available input forward only when its estimated hash build cost is at least 25% lower than the next original input. It makes this decision afresh at each step. Chains longer than 32 joins retain their original order. The planner can reorder the leading inputs with known costs before the first unknown input. In memory, every right input in that prefix must fit the row cap. Explain reports `costed-prefix` when that changes the order. The unknown input and everything after it retain their positions except in the [shared grouped join](#filtering-a-grouped-join-on-both-sides) below. The optimizer never moves a join across a non-inner operation. This greedy rule can miss better plans, especially when a small table has many duplicate keys.
 
 When the leftmost input is a semi join, its row bound can be much smaller than a later fact input. The planner preserves the submitted first step if that step can build the bounded left side within a quarter of configured memory. This avoids widening the subset through a payload join and then building the larger fact input. `joinOrders[].steps[].preservedSubsetProbe` reports the choice. The usual actual row and memory limits still apply. Set `reorder_joins=False` to retain submitted order throughout.
 
@@ -116,6 +116,20 @@ with Session() as s:
 ```
 
 Right inputs are numbered from one. Here the profile shows order `[2, 1]`. Each step includes `keys`, estimated `cost`, `outputRowsUpperBound` and the measured `outputRows`. A skipped step or a consumer that stops early can leave the measured count null. C# callers can use `relation.ExplainJoinPlan()` for the physical order and individual build choices. Explain reads metadata and does not execute the query.
+
+## Filtering a grouped join on both sides
+
+Consider a fact table joined first to filtered part keys and then to shipment totals on part and supplier. In a right-build plan the second join normally builds the shipment index before the engine sees the part keys. For this shape the planner can move the key-only join to the end. The index of qualifying parts then builds first. Both the fact table and the **completed** shipment groups can borrow the same index. The last join still expands duplicate matches.
+
+The planner reports `filtered-group-keys` and order `[2, 1]` only for two consecutive inner joins with the following properties.
+
+- The first input has an exact row count. The first right input projects one filtered Int32 or Int64 key without a uniqueness proof. Its Parquet footer gives an upper bound at most half the first input's rows. Its estimated build bytes fit the configured memory budget and the state-row limit can hold at least one quarter of the footer row bound. The latter check limits how much selectivity the planner assumes.
+- The second right input is an uncosted aggregate, optionally projected, with two integer join keys and one Decimal128 payload. One join key is the filtered key.
+- Spill is enabled, the join strategy is automatic and join reordering, runtime filters, Arrow join spill, batch join probing and compact key joins are enabled.
+
+An empty index still evaluates the aggregate so an unmatched decimal overflow remains visible. A partitioned key build never lends a partial index. The engine keeps the reordered joins and evaluates both inputs without that filter. Actual memory, row and spill limits still apply.
+
+In this plan `canFilterInput=0` identifies the base input. The `joinChainFilterRows` and `joinChainFilterRejectedRows` totals include both the base and the grouped input. Compare the group's build row count in `spillJoinDecisions` with a run using `reorder_joins=False`. See [Q20 measurements](../tools/benchmarks/grouped-join-filters.md) for the change in spill and latency.
 
 ## Filtering earlier inputs in a join chain
 
