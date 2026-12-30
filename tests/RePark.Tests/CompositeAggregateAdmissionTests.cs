@@ -80,6 +80,31 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         Assert.Equal(rows.Length - resident, actual.Metrics.AggregateOverflowRows);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FrozenCompositeFilterPreservesNullsCollisionsAndNegativeIds(bool narrow)
+    {
+        long min = narrow ? int.MinValue : long.MinValue;
+        long max = narrow ? int.MaxValue : long.MaxValue;
+        var rows = Enumerable.Range(0, 1024).SelectMany(i =>
+        {
+            long? key = i switch { 0 => null, 1 => min, 2 => max, _ => i - 512 };
+            return Enumerable.Repeat(new Row(key, i == 2 ? null : "a", "b", 1), 2);
+        }).Concat([new Row(9000, "a", "b", 3), new Row(null, "a", "b", 5),
+            new Row(min, "a", "b", 7), new Row(max, null, "b", 11),
+            new Row(min + 65536, "a", "b", 13), new Row(-3, "different", "b", 17),
+            new Row(-3, "a", "b", 19), new Row(9000, "a", "b", null)]).ToArray();
+        Write(rows, narrow);
+        var options = Options with { MaxStateRows = 4096, MaxMemoryBytes = 64 << 20 };
+        var actual = Run(options);
+        Assert.Equal(Run(options with { AdaptiveAggregation = false }).Rows, actual.Rows);
+        Assert.Equal(Run(options with { CompactStringGroups = false }).Rows, actual.Rows);
+        Assert.Equal(1024, actual.Metrics.AggregateResidentGroups);
+        Assert.Equal(2052, actual.Metrics.AggregateResidentRows);
+        Assert.Equal(4, actual.Metrics.AggregateOverflowRows);
+    }
+
     [Fact]
     public void RepeatedPrefixReleasesStateWhenDistinctSuffixExceedsSpillQuota()
     {
