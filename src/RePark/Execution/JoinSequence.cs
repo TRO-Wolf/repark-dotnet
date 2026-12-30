@@ -111,8 +111,9 @@ internal static class JoinSequence
                     filteredFirst = filter.Apply(filteredFirst);
                 }
             }
-            string? sharedKey = prefix == 1 && barrier == "unknown-input"
-                ? SharedGroupKey(inputs, estimate!, costs[0]!, links, options) : null;
+            string? sharedKey = prefix == 1 && barrier == "unknown-input" &&
+                estimate is not null && costs[0] is { } dimension
+                ? SharedGroupKey(inputs, estimate, dimension, links, options) : null;
             var current = Snapshot(filteredFirst, estimate);
             long? rows = estimate?.Rows;
             var remaining = Enumerable.Range(0, inputs.Count).ToList();
@@ -231,6 +232,9 @@ internal static class JoinSequence
             !options.ArrowJoinSpill || !options.BatchJoinProbe || !options.CompactKeyJoin ||
             !fact.ExactRows || dimension is not { Source: "parquet-footer", ExactRows: false } ||
             dimension.Rows > fact.Rows / 2 || dimension.BuildBytes > options.MaxMemoryBytes ||
+            // A spilled key index cannot filter either side. Require room for
+            // at least a quarter of the footer bound before changing the order.
+            dimension.Rows > 4L * options.MaxStateRows ||
             inputs is not [{ Keys: [var key], Source: { UniqueKey: null, Schema.FieldsList.Count: 1 } },
                 { Grouped: true, Keys.Length: 2 } grouped] ||
             !links.ContainsKey(key) || !grouped.Keys.Contains(key)) return null;

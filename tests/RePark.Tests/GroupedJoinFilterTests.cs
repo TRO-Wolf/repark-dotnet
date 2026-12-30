@@ -11,7 +11,8 @@ public sealed class GroupedJoinFilterTests : IDisposable
     private EngineOptions Options => new(BatchSize: 8, MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
     private QueryMetrics? metrics;
 
-    private Relation Bind(EngineOptions options, int?[] keys, bool overflow = false, bool filtered = true)
+    private Relation Bind(EngineOptions options, int?[] keys, bool overflow = false, bool filtered = true,
+        List<Func<CancellationToken, JoinExplanation>>? explain = null)
     {
         // The shared key is at three different ordinals. The footer covers
         // the unfiltered dimension, including rows absent from its output.
@@ -67,7 +68,7 @@ public sealed class GroupedJoinFilterTests : IDisposable
             "fact" => fact,
             "dimension" => dimension,
             _ => RelationalOps.Aggregate(node, shipments, options)
-        }, options, [])!;
+        }, options, explain ?? [])!;
     }
 
     private List<(int Id, Int128? Total)> Read(Relation plan, EngineOptions options)
@@ -146,6 +147,19 @@ public sealed class GroupedJoinFilterTests : IDisposable
         Assert.Empty(root.EnumerateFileSystemInfos());
         Assert.Equal(5, Read(plan, options).Count);
         Assert.Equal(21, metrics.JoinChainFilterRows);
+    }
+
+    [Theory]
+    [InlineData(1, "unknown-input", 1)]
+    [InlineData(2, "filtered-group-keys", 2)]
+    [InlineData(int.MaxValue, "filtered-group-keys", 2)]
+    public void FooterBoundRequiresRoomForAtLeastAQuarterOfTheKeys(int limit, string reason, int first)
+    {
+        var explain = new List<Func<CancellationToken, JoinExplanation>>();
+        Bind(Options with { MaxStateRows = limit }, [1], explain: explain);
+        var order = Assert.Single(Assert.Single(explain)(default).Orders);
+        Assert.Equal(reason, order.Reason);
+        Assert.Equal(first, order.Steps[0].Input);
     }
 
     [Fact]
