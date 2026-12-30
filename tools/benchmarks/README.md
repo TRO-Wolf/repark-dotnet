@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [composite grouping and spill replay measurements](composite-groups-and-spill-pages.md) compare Q10 overflow, Q21 private page allocation and Q9 date lookups at three scales. They include two-client results, unchanged-wheel controls and follow-up checks for Q1 and other regressions.
+
 The [short Parquet scan and order lookup study](short-scans-and-order-lookups.md) covers Q6 reader scheduling, Q21 startup and mask replay, Q10 filtered joins and Q9 at 750,000 orders. It includes two concurrent clients, both 22-query modes and unchanged-wheel controls.
 
 The [sparse and shared join filter study](sparse-and-shared-join-filters.md) measures Q7 selection before copying Arrow columns, Q9 price lookup spill and Q17 completed groups. It includes worker sessions, three scales and follow-up checks for individual regressions.
