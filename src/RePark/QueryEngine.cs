@@ -136,6 +136,7 @@ public sealed record Relation(Schema Schema, Func<CancellationToken, IEnumerable
     // iterator owns the pinned file, and ranges are strictly ordered by key.
     internal Func<int, CancellationToken, IEnumerable<Relation>>? KeyRanges { get; init; }
     internal JoinChainFilter? ChainFilter { get; init; }
+    internal Func<ProbeSelection, CancellationToken, IEnumerable<RecordBatch>>? ReadProbe { get; init; }
     internal RelationalOps.DistinctCountPlan? DistinctCount { get; init; }
     internal bool IsFilteredDistinctCount { get; init; }
     internal Func<CancellationToken, JoinDecision>? PredictJoin { get; init; }
@@ -691,20 +692,32 @@ public static partial class QueryEngine
         return new(schema, ct => Read(input, ct))
         {
             UniqueKey = unique >= 0 ? unique : null,
+            ReadProbe = total && !beforeJoin ? (probe, ct) => Read(input, ct, probe) : null,
             KeyRanges = total && input.KeyRanges is { } ranges
-                ? (index, ct) => TransformRanges(ranges(output?.SourceOrdinal(index) ?? index, ct), schema, Read, ct)
+                ? (index, ct) => TransformRanges(ranges(output?.SourceOrdinal(index) ?? index, ct), schema,
+                    (part, token) => Read(part, token), ct)
                 : null,
             Estimate = input.Estimate is { } estimate
                 ? ct => estimate(ct) is { } source ? source with { ExactRows = false } : null
                 : null
         };
 
-        IEnumerable<RecordBatch> Read(Relation source, CancellationToken token)
+        IEnumerable<RecordBatch> Read(Relation source, CancellationToken token, ProbeSelection? probe = null)
         {
+            SelectIndices predicate = select;
+            if (probe is { } active)
+            {
+                int ordinal = output?.SourceOrdinal(active.Ordinal) ?? active.Ordinal;
+                predicate = (batch, rows, ct) =>
+                {
+                    int count = select(batch, rows, ct);
+                    return active.Select(batch.Column(ordinal), rows, count, ct);
+                };
+            }
             foreach (var batch in source.Read(token))
             {
                 using var owner = new BatchOwner(batch);
-                var selected = SelectRows(owner, select, token, output);
+                var selected = SelectRows(owner, predicate, token, output);
                 if (beforeJoin)
                     QueryResources.Current.RecordPreJoinFilter(batch.Length, batch.Length - (selected?.Length ?? 0));
                 if (selected is null) continue;

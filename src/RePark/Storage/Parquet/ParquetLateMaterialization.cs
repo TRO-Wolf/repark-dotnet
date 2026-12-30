@@ -26,9 +26,14 @@ internal static partial class ParquetScan
         var ordinary = FilterKernel.Bind(predicate, raw, options.BatchPredicates);
         var ordinaryOutput = new SelectionOutput(raw,
             fallback.Schema.FieldsList.Select(field => field.Name).ToHashSet(StringComparer.Ordinal));
-        return fallback with { Read = Read };
+        return fallback with
+        {
+            Read = token => Read(token, fallback.Read),
+            ReadProbe = fallback.ReadProbe is { } readProbe
+                ? (probe, token) => Read(token, ct => readProbe(probe, ct)) : null
+        };
 
-        IEnumerable<RecordBatch> Read(CancellationToken token)
+        IEnumerable<RecordBatch> Read(CancellationToken token, Func<CancellationToken, IEnumerable<RecordBatch>> readFallback)
         {
             token.ThrowIfCancellationRequested();
             using var properties = ArrowReaderProperties.GetDefault();
@@ -55,7 +60,7 @@ internal static partial class ParquetScan
                 scratchBytes <= resources.AvailableMemoryBytes / 16 && memory.TryReserve(scratchBytes);
             if (!eligible)
             {
-                foreach (var batch in fallback.Read(token)) yield return batch;
+                foreach (var batch in readFallback(token)) yield return batch;
                 yield break;
             }
             var positions = new int[options.BatchSize];

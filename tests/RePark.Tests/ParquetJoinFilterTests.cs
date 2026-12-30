@@ -5,15 +5,15 @@ using Xunit;
 
 namespace RePark.Tests;
 
-public sealed class PairJoinFilterTests : IDisposable
+public sealed class ParquetJoinFilterTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-pair-filter-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-parquet-filter-");
     private readonly Dictionary<string, string> sources = [];
     private EngineOptions Options => new(BatchSize: 4, MaxStateRows: 8, MaxMemoryBytes: 8 << 20,
         SpillDirectory: root.FullName);
     private QueryMetrics? metrics;
 
-    public PairJoinFilterTests()
+    public ParquetJoinFilterTests()
     {
         var type = new Decimal128Type(38, 3);
         var amounts = new Decimal128Array.Builder(type);
@@ -43,10 +43,12 @@ public sealed class PairJoinFilterTests : IDisposable
         writer.WriteRecordBatch(batch);
     }
 
+    private static object Table(string name) => new { op = "parquet", name };
+    private static object Join(object left, object right, params string[] keys) =>
+        new { op = "join", how = "inner", left, right, keys };
+
     private List<(int Id, Int128? Amount)> Read(EngineOptions options, int below = 3)
     {
-        static object Table(string name) => new { op = "parquet", name };
-        static object Join(object left, object right, params string[] keys) => new { op = "join", how = "inner", left, right, keys };
         var dimension = new { op = "filter", input = Table("dimension"),
             predicate = new { op = "lt", left = new { col = "k" }, right = new { lit = below } } };
         var pairs = Join(Join(Table("fact"), dimension, "k"), Table("pairs"), "k", "supplier");
@@ -103,6 +105,73 @@ public sealed class PairJoinFilterTests : IDisposable
         Assert.True(metrics.SpillJoinDecisions[0].BuildSpilled);
         // The ordinary inner join still skips the null key.
         Assert.Equal(15, Assert.Single(metrics.SpillJoinDecisions, d => d.Keys.Count == 2).BuildRows);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ChecksSelectedRowsBeforeGatheringProjectedColumns(bool profile)
+    {
+        Write("products", ("sku", ArrowValues.Build(Int32Type.Default, [1, 1, 2, 4, 5, 6, 17, 31])),
+            ("region", ArrowValues.Build(Int32Type.Default, [1, 1, 1, 3, 4, 5, 2, 3])));
+        Write("regions", ("region", ArrowValues.Build(Int32Type.Default, [1, 1, 2, 3, 4, 5])));
+        // Drop the predicate column and move the nullable key from raw
+        // ordinal 2 to output ordinal 0. The first fact is filtered out.
+        var selected = new { op = "filter", input = Table("fact"),
+            predicate = new { op = "ge", left = new { col = "id" }, right = new { lit = 1 } } };
+        var fact = new { op = "project", input = selected, columns = new[]
+        {
+            new { name = "sku", expr = new { col = "k" } },
+            new { name = "label", expr = new { col = "supplier" } }
+        } };
+        object Chain(string comparison, int bound = 3)
+        {
+            var regions = new { op = "filter", input = Table("regions"),
+                predicate = new { op = comparison, left = new { col = "region" }, right = new { lit = bound } } };
+            return Join(Join(fact, Table("products"), "sku"), regions, "region");
+        }
+
+        List<int> Run(EngineOptions options, object? plan = null)
+        {
+            var query = QueryEngine.Bind(JsonSerializer.SerializeToElement(plan ?? Chain("lt")),
+                sources, options, m => metrics = m);
+            var rows = new List<int>();
+            foreach (var batch in query.Read(default))
+                using (batch)
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        Assert.Equal(7L, ((Int64Array)batch.Column(1)).GetValue(i));
+                        rows.Add(((Int32Array)batch.Column(0)).GetValue(i)!.Value);
+                    }
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentSpillBytes);
+            return rows.Order().ToList();
+        }
+
+        var options = Options with { ProfileOperators = profile, BatchSize = 8 };
+        var actual = Run(options);
+        Assert.Equal([1, 1, 1, 1, 2, 2, 17], actual);
+        Assert.Equal(0, Assert.Single(metrics!.JoinOrders).Steps[0].CanFilterInput);
+        Assert.Equal(39, metrics.JoinChainFilterRows);
+        Assert.Equal(32, metrics.JoinChainFilterRejectedRows);
+        Assert.Equal(actual, Run(options with { RuntimeJoinFilters = false }));
+        Assert.Equal(0, metrics!.JoinChainFilterRows);
+        Assert.Equal(actual, Run(options with { MaxStateRows = 3 }));
+        Assert.Equal(8, metrics!.JoinChainFilterRows);
+        Assert.Equal(actual, Run(options with { BatchJoinProbe = false }));
+        Assert.Equal(actual, Run(options with { SparseJoinProbe = false }));
+        Assert.Equal(8, metrics!.JoinChainFilterRows);
+
+        // All seven distinct keys fit a sparse map, but exceed half of the
+        // eight input rows. The first join must use ordinary probing.
+        var broad = Chain("lt", 6);
+        var expected = Run(options with { RuntimeJoinFilters = false }, broad);
+        Assert.Equal(expected, Run(options, broad));
+        Assert.Equal(8, metrics!.JoinChainFilterRows);
+
+        // A shared scan must preserve rows rejected by the first consumer.
+        var both = new { op = "union", left = Chain("lt"), right = Chain("ge") };
+        Assert.Equal([1, 1, 1, 1, 2, 2, 4, 5, 6, 17, 31], Run(options, both));
     }
 
     public void Dispose() => root.Delete(true);

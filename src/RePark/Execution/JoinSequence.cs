@@ -204,6 +204,21 @@ internal static class JoinSequence
                         if (inputs[later].Keys is not [var key] || input.Keys.Contains(key)) continue;
                         int column = right.Schema.GetFieldIndex(key, StringComparer.Ordinal);
                         if (column < 0 || right.Schema[column].DataType is not (Int32Type or Int64Type)) continue;
+                        // A later lookup narrows this build. Its sparse index
+                        // can in turn reject rows before the fact scan gathers
+                        // its selected columns. Never replace another base filter.
+                        if (steps.Count == 0 && links.Count == 0 && current.ReadProbe is not null &&
+                            options.SpillDirectory is not null && options.JoinStrategy == JoinStrategy.Auto &&
+                            options.ArrowJoinSpill && options.BatchJoinProbe && options.SparseJoinProbe &&
+                            input.Keys is [var probeKey] && stats[next] is
+                                { Source: "parquet-footer", ExactRows: true } originalBuild &&
+                            stats[later] is { Source: "parquet-footer", ExactRows: false })
+                        {
+                            int ordinal = first.Schema.GetFieldIndex(probeKey, StringComparer.Ordinal);
+                            if (first.Schema[ordinal].DataType is Int32Type or Int64Type)
+                                current = new JoinChainFilter(ordinal, 0, options.BatchSize)
+                                    .ApplyToSelection(current, originalBuild.Rows / 2);
+                        }
                         var filter = new JoinChainFilter(column, next + 1, options.BatchSize);
                         links.Add(key, filter);
                         right = filter.Apply(right);

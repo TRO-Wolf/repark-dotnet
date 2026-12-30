@@ -167,6 +167,11 @@ internal static partial class RelationalOps
         where TKey : struct, IEquatable<TKey>
     {
         if (filter is null) return null;
+        // A fused scan still probes its survivors. Require a sparse index
+        // with substantially fewer keys than the original build had rows.
+        if (filter.SelectionKeyLimit is long limit)
+            return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasSparseIndex: true } indexed &&
+                lookup is not null && lookup.Count <= limit ? filter.ActivateSelection(indexed.SelectSparseRows) : null;
         if (probe is DirectIntJoinProbe<TKey> directInt)
             return filter.ActivateDirect<TKey>(directInt.SelectMatches,
                 directInt.HasContiguousRange ? directInt.ContainsAll : null);
@@ -638,6 +643,7 @@ internal static partial class RelationalOps
         internal override int End => end;
         internal override bool AllMisses => allMisses;
         internal bool HasDirectIndex => dense is not null || sparse is not null;
+        internal bool HasSparseIndex => sparse is not null;
         internal bool HasContiguousRange => vectorEnabled && dense is not null && denseLength == lookup.Count;
 
         internal PrimitiveJoinBatchProbe(Dictionary<TKey, TMatch> lookup, ResourceAccount memory,
@@ -791,6 +797,28 @@ internal static partial class RelationalOps
                 }
             }
             return selected;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int SelectSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct)
+        {
+            var keys = (PrimitiveArray<TKey>)array;
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            var slots = sparse!;
+            long min = minimum;
+            ulong length = (ulong)sparseLength;
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                int row = rows[i];
+                if (nullable && !keys.IsValid(row)) continue;
+                ulong slot = unchecked((ulong)Integer(values[row]) - (ulong)min);
+                if (slot < length && slots[(int)slot] != 0) rows[kept++] = row;
+            }
+            QueryResources.Current.RecordChainFilter(count, count - kept);
+            return kept;
         }
 
         // When every slot is occupied, signed bounds prove membership without

@@ -2,6 +2,11 @@ using Apache.Arrow;
 
 namespace RePark;
 
+// Intersect a scan's completed predicate selection with resident membership
+// in place. A hit must still go through the join to expand duplicate rows.
+internal readonly record struct ProbeSelection(int Ordinal,
+    Func<IArrowArray, int[], int, CancellationToken, int> Select);
+
 // Created afresh for one physical join plan. The downstream join installs
 // its existing resident index only while it pulls batches from the probe.
 // A swapped or spilled downstream build never activates the filter.
@@ -9,6 +14,26 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
 {
     internal int ProducerInput { get; } = producerInput;
     internal bool FiltersBuild { get; private set; }
+
+    internal long? SelectionKeyLimit { get; private set; }
+    private ProbeSelection? probe;
+
+    internal Relation ApplyToSelection(Relation source, long keyLimit)
+    {
+        if (source.ReadProbe is not { } readProbe) return source;
+        SelectionKeyLimit = keyLimit;
+        return source with
+        {
+            ChainFilter = this,
+            Read = ct => probe is { } active ? readProbe(active, ct) : source.Read(ct)
+        };
+    }
+
+    internal JoinChainFilter ActivateSelection(Func<IArrowArray, int[], int, CancellationToken, int> selectMatches)
+    {
+        probe = new(column, selectMatches);
+        return this;
+    }
 
     private delegate int SelectKeys(IArrowArray keys, int[] rows, CancellationToken token);
     private (SelectKeys Rows, Func<IArrowArray, CancellationToken, bool>? All)? select;
@@ -92,5 +117,9 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
         }
     }
 
-    public void Dispose() => select = null;
+    public void Dispose()
+    {
+        probe = null;
+        select = null;
+    }
 }

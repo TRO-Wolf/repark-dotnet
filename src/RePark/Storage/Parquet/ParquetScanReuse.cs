@@ -15,6 +15,9 @@ public static partial class QueryEngine
         return filtered with
         {
             Read = token => Eligible() ? Read(token) : filtered.Read(token),
+            // A shared prefix must contain the same rows for every consumer.
+            ReadProbe = filtered.ReadProbe is { } readProbe
+                ? (probe, token) => Eligible() ? Read(token) : readProbe(probe, token) : null,
             KeyRanges = (key, token) => Eligible() ? Ranges(key, token) : filtered.KeyRanges!(key, token)
         };
 
