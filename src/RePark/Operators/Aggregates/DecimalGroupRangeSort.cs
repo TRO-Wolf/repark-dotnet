@@ -8,6 +8,41 @@ internal static partial class RelationalOps
 {
     private sealed partial class DecimalGroupRuns
     {
+        // The retained map shares the tail with unused rows. Keep a 16-bit
+        // lane per bucket and add a high byte only for larger buffers. Even
+        // at the generation limit (2^20 rows) a one-based slot fits in 24 bits.
+        private readonly ref struct RefillPositions : IPositions
+        {
+            private readonly Span<ushort> low;
+            private readonly Span<byte> high;
+
+            internal static int Width(int rows) => rows <= ushort.MaxValue ? 2 : 3;
+
+            internal RefillPositions(Span<GroupSum> rows, int capacity, int length)
+            {
+                var bytes = MemoryMarshal.AsBytes(rows[capacity..]);
+                low = MemoryMarshal.Cast<byte, ushort>(bytes[..(length * 2)]);
+                high = Width(rows.Length) == 2 ? default : bytes.Slice(length * 2, length);
+            }
+
+            public int Length => low.Length;
+            public int this[int index]
+            {
+                get
+                {
+                    int value = low[index];
+                    if (!high.IsEmpty) value |= high[index] << 16;
+                    return value - 1;
+                }
+                set
+                {
+                    int encoded = value + 1; // Zero is an empty bucket.
+                    low[index] = unchecked((ushort)encoded);
+                    if (!high.IsEmpty) high[index] = (byte)(encoded >> 16);
+                }
+            }
+        }
+
         // Once compaction frees enough rows, keep the position map in
         // their storage. No separate reservation survives the next input pull.
         private struct RefillIndex
@@ -18,22 +53,28 @@ internal static partial class RelationalOps
             internal readonly bool Active => length != 0;
 
             internal void Initialize(Span<GroupSum> rows, int refillLimit,
-                long min, ReadOnlySpan<int> positions)
+                long min, ReadOnlySpan<int> positions, CancellationToken token)
             {
                 // Allow a few unseen keys at either edge of the sampled range.
                 // Buckets past Int64.MaxValue remain empty.
                 const int padding = 32;
                 int size = positions.Length + 2 * padding;
-                int limit = rows.Length - (size * sizeof(int) + RowBytes - 1) / RowBytes;
+                int bytes = size * RefillPositions.Width(rows.Length);
+                int limit = rows.Length - (bytes + RowBytes - 1) / RowBytes;
                 if (limit <= refillLimit) return;
 
                 minimum = Math.Max(long.MinValue + padding, min) - padding;
                 capacity = limit;
                 length = size;
                 var map = Positions(rows);
-                map.Fill(-1);
+                MemoryMarshal.AsBytes(rows[capacity..])[..bytes].Clear();
                 map[0] = positions[0];
-                positions[1..].CopyTo(map[(1 + (int)(min - minimum))..]);
+                int offset = (int)(min - minimum);
+                for (int i = 1; i < positions.Length; i++)
+                {
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                    map[offset + i] = positions[i];
+                }
             }
 
             // Return an existing group, the next free slot, or -1 to fall
@@ -49,20 +90,19 @@ internal static partial class RelationalOps
                     if (offset >= (ulong)(length - 1)) return -1;
                     bucket = (int)offset + 1;
                 }
-                ref int slot = ref Positions(rows)[bucket];
-                if (slot < 0)
-                {
-                    if (count == capacity) return -1;
-                    slot = count;
-                }
-                return slot;
+                var map = Positions(rows);
+                int slot = map[bucket];
+                if (slot >= 0) return slot;
+                if (count == capacity) return -1;
+                map[bucket] = count;
+                return count;
             }
 
             internal readonly void Order(Span<GroupSum> rows, int count, CancellationToken token) =>
                 OrderRange(rows[..count], Positions(rows), token);
 
-            private readonly Span<int> Positions(Span<GroupSum> rows) =>
-                MemoryMarshal.Cast<GroupSum, int>(rows[capacity..])[..length];
+            private readonly RefillPositions Positions(Span<GroupSum> rows) =>
+                new(rows, capacity, length);
         }
 
         // A dense integer range needs only a position per possible key.
@@ -103,8 +143,8 @@ internal static partial class RelationalOps
                     }
                 }
 
-                if (distinct <= refillLimit) refill.Initialize(rows, refillLimit, min, positions);
-                else OrderRange(rows[..distinct], positions, token);
+                if (distinct <= refillLimit) refill.Initialize(rows, refillLimit, min, positions, token);
+                else OrderRange(rows[..distinct], new IntPositions(positions), token);
                 return true;
             }
             finally
@@ -120,7 +160,8 @@ internal static partial class RelationalOps
         // After the last refill, the bucket map is no longer needed. Compact
         // it forward into destination-to-source positions, then pull each
         // permutation cycle with one temporary and one write per moved group.
-        private static void OrderRange(Span<GroupSum> rows, Span<int> positions, CancellationToken token)
+        private static void OrderRange<T>(Span<GroupSum> rows, T positions, CancellationToken token)
+            where T : struct, IPositions, allows ref struct
         {
             int target = 0;
             for (int i = 0; i < positions.Length; i++)
@@ -133,7 +174,7 @@ internal static partial class RelationalOps
                 positions[target++] = source;
             }
 
-            ApplyOrder(rows, positions[..rows.Length], token);
+            ApplyOrder(rows, positions, token);
         }
     }
 }

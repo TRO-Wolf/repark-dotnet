@@ -5,6 +5,30 @@ namespace RePark.Tests;
 
 public sealed partial class PairDecimalGroupTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DecimalRunsFitBothKeyShapesUnderTheGenerationByteBudget(bool withCount)
+    {
+        // A quarter of 1,152 KiB allows 288 KiB for generation. 4,096
+        // compact rows fit, but padding each row to 80 bytes forces a run.
+        const int size = 4096;
+        var rows = new (long? A, long? B, Int128? Value)[size];
+        for (int i = 0; i < size; i++)
+            rows[i] = (i == 0 ? null : size - i, i % 3 == 0 ? null : i, i % 7 == 0 ? null : -i);
+        Write(true, true, rows);
+        var options = SpillOptions with { BatchSize = 128, MaxStateRows = size, MaxMemoryBytes = 1152 << 10 };
+        Relation Plan(EngineOptions settings, Action<QueryMetrics> done) =>
+            withCount ? SumCount(settings, done) : Bind(settings, done);
+        var reference = Plan(options with { BatchDecimalExpressions = false }, _ => { });
+        QueryMetrics? report = null;
+        var candidate = Plan(options, m => report = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        Assert.Equal(Read(reference), Read(candidate));
+        Assert.Equal(0, report!.SpillRuns);
+        AssertCleanSpill(report, options.MaxMemoryBytes);
+    }
+
     [Fact]
     public void AlternatingLimitsInOneSizeClassStillSpillAtTheExactRowLimit()
     {

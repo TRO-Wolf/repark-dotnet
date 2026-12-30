@@ -24,8 +24,10 @@ internal static partial class RelationalOps
         private struct GroupSum(DecimalPairKey key)
         {
             internal readonly DecimalPairKey Key = key;
-            internal DecimalReduction.Total Total;
+            // Use the gap before the Int128-aligned total. On x64 this keeps
+            // the row at 64 bytes in both generation and merge buffers.
             internal long Present;
+            internal DecimalReduction.Total Total;
 
             internal void Combine(in GroupSum other)
             {
@@ -56,9 +58,27 @@ internal static partial class RelationalOps
             }
         }
 
+        private interface IPositions
+        {
+            int Length { get; }
+            int this[int index] { get; set; }
+        }
+
+        private readonly ref struct IntPositions(Span<int> positions) : IPositions
+        {
+            private readonly Span<int> slots = positions;
+            public int Length => slots.Length;
+            public int this[int index]
+            {
+                get => slots[index];
+                set => slots[index] = value;
+            }
+        }
+
         // order[destination] is a source index. Mark a slot fixed as we
         // walk its cycle so a displaced row is written exactly once.
-        private static void ApplyOrder(Span<GroupSum> rows, Span<int> order, CancellationToken token)
+        private static void ApplyOrder<T>(Span<GroupSum> rows, T order, CancellationToken token)
+            where T : struct, IPositions, allows ref struct
         {
             int moves = 0;
             for (int i = 0; i < rows.Length; i++)

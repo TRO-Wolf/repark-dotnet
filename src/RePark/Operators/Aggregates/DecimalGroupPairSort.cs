@@ -62,7 +62,7 @@ internal static partial class RelationalOps
                     int source = byRight[i];
                     order[leftOffsets[(int)(rows[source].Key.Left - minLeft)]++] = source;
                 }
-                ApplyOrder(rows, order, token);
+                ApplyOrder(rows, new IntPositions(order), token);
                 return true;
             }
             finally

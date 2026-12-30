@@ -85,4 +85,49 @@ public sealed partial class PairDecimalGroupTests
         Assert.Equal(0, metrics!.SpillRuns);
         AssertCleanSpill(metrics);
     }
+
+    [Fact]
+    public void WideRefillMapKeepsLateKeysInMemory()
+    {
+        // A 32-bit map over this range would consume more than a fifth
+        // of the compact buffer. The late keys push us past 819 groups,
+        // so falling back to raw rows would spill on the next full buffer.
+        var rows = new (long? A, long? B, Int128? Value)[3072];
+        for (int i = 0; i < 1024; i++)
+            rows[i] = (4 * (i % 800), null, 1);
+        rows[0] = (3500, null, 1);
+        for (int i = 1024; i < rows.Length; i++)
+            rows[i] = (4 * (i % 30) + 1, null, -1);
+        CheckRefill(rows, 1024, 831);
+    }
+
+    [Fact]
+    public void RefillPreservesHighSlotBitsAcrossLateInsertsAndOrdering()
+    {
+        // Fill exactly four fifths of the buffer with distinct keys.
+        // The last initial slot and the late keys need a high byte, both
+        // as bucket entries and as source positions in the permutation.
+        const int size = 81920;
+        var rows = new (long? A, long? B, Int128? Value)[size + 1024];
+        for (int i = 0; i < size; i++)
+            rows[i] = (2 * (65535 - i % 65536), null, i % 5 == 0 ? null : i);
+        for (int i = size; i < rows.Length; i++)
+            rows[i] = (i % 4 == 0 ? null : i % 4 - 1, null, -i);
+        CheckRefill(rows, size, 65538);
+    }
+
+    private void CheckRefill((long? A, long? B, Int128? Value)[] rows, int size, int groups)
+    {
+        Write(true, false, rows);
+        var options = SpillOptions with { BatchSize = 1024, MaxStateRows = size, MaxMemoryBytes = 64 << 20 };
+        QueryMetrics? metrics = null;
+        var reference = SumCount(options with { BatchDecimalExpressions = false }, _ => { });
+        var candidate = SumCount(options with { MaxSpillBytes = 1 }, m => metrics = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        var actual = Read(candidate);
+        Assert.Equal(Read(reference), actual);
+        Assert.Equal(groups, actual.Count);
+        Assert.Equal(0, metrics!.SpillRuns);
+        AssertCleanSpill(metrics, options.MaxMemoryBytes);
+    }
 }
