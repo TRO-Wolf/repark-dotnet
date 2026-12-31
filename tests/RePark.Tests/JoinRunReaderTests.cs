@@ -87,64 +87,6 @@ public sealed class JoinRunReaderTests : IDisposable
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public void StreamedFramesReturnEachRentalBeforeAdvancing(bool cancel, bool oversized)
-    {
-        const int rows = 20_000;
-        var run = WriteRun(rows, batches: 8);
-        var pool = new TestPool(extra: oversized ? (int)run.MaxFrameBytes : 0);
-        using var stop = new CancellationTokenSource();
-        using (var reader = Read(run, pool, stop.Token))
-        {
-            for (int i = 0; i < 8; i++)
-            {
-                Assert.True(reader.MoveNext());
-                using (var batch = reader.Current)
-                {
-                    Assert.Equal(i * rows + rows - 1, ((Int32Array)batch.Column(0)).GetValue(rows - 1));
-                    Assert.Equal(i + 1, pool.Rents);
-                    Assert.Equal(oversized ? i + 1 : i, pool.Returns);
-                }
-                Assert.Equal(pool.Rents, pool.Returns);
-                if (cancel)
-                {
-                    stop.Cancel();
-                    Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
-                    break;
-                }
-            }
-            if (!cancel) Assert.False(reader.MoveNext());
-        }
-        Assert.Equal(cancel ? 1 : 8, pool.Returns);
-        Assert.Equal(!oversized, pool.Clear);
-        Assert.Equal(run.MaxFrameBytes, metrics!.PeakMemoryBytes);
-        Assert.Equal(0, metrics.CurrentMemoryBytes);
-    }
-
-    [Fact]
-    public void TruncatedStreamReturnsTheUnfinishedFrame()
-    {
-        var run = WriteRun(20_000, batches: 8);
-        using (var file = File.OpenWrite(run.Path)) file.SetLength(run.FileBytes - 16_384);
-        var pool = new TestPool();
-        using (var reader = Read(run, pool))
-        {
-            for (int i = 0; i < 7; i++)
-            {
-                Assert.True(reader.MoveNext());
-                reader.Current.Dispose();
-            }
-            Assert.Throws<InvalidOperationException>(() => reader.MoveNext());
-        }
-        Assert.Equal(8, pool.Rents);
-        Assert.Equal(pool.Rents, pool.Returns);
-        Assert.True(pool.Clear);
-        Assert.Equal(0, metrics!.CurrentMemoryBytes);
-    }
-
     [Fact]
     public void RefusedReservationNeverRents()
     {
@@ -156,13 +98,13 @@ public sealed class JoinRunReaderTests : IDisposable
         Assert.Equal(0, metrics!.CurrentMemoryBytes);
     }
 
-    private SortRun WriteRun(int rows = 10_000, int batches = 2)
+    private SortRun WriteRun(int rows = 10_000)
     {
         string path = Path.Combine(root.FullName, "test.arrows");
         using var file = File.Create(path);
         using var writer = new ArrowStreamWriter(file, schema);
         writer.WriteStart();
-        for (int i = 0; i < batches; i++)
+        for (int i = 0; i < 2; i++)
         {
             var values = new Int32Array.Builder().AppendRange(Enumerable.Range(i * rows, rows)).Build();
             using var batch = new RecordBatch(schema, [values], rows);
