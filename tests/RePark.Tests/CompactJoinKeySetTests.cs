@@ -1,4 +1,5 @@
 using System.Reflection;
+using Apache.Arrow;
 using Xunit;
 
 namespace RePark.Tests;
@@ -123,6 +124,50 @@ public sealed class CompactJoinKeySetTests
             Assert.Equal(set.Count, replay.Length);
             Assert.True(expected.SetEquals(replay));
             Assert.True(resources.Snapshot.PeakMemoryBytes > set.HeldBytes);
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReplayHintKeepsZeroSeparateAndPreservesGrowthAtTheLoadBoundary(bool includeZero)
+    {
+        const int rows = 769;
+        var options = new EngineOptions(MaxStateRows: rows, MaxMemoryBytes: 1 << 20);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options))
+        {
+            using var first = new Int32Array.Builder().AppendRange(Enumerable.Range(1, rows - 1)).Build();
+            Assert.True(set.TryAddReplay(first, rows, default));
+            long initial = set.HeldBytes;
+            Assert.Equal(initial, resources.Snapshot.PeakMemoryBytes);
+            using var last = new Int64Array.Builder().AppendNull().Append(includeZero ? 0 : long.MinValue).Build();
+            Assert.True(set.TryAddReplay(last, rows, default));
+            Assert.Equal(includeZero, set.HeldBytes == initial);
+            Assert.Equal(rows, set.Count);
+            Assert.Equal(includeZero, set.Contains(0));
+            Assert.Equal(!includeZero, set.Contains(long.MinValue));
+            Assert.Throws<InvalidOperationException>(() => set.TryAddReplay(last, rows, default));
+            Assert.False(set.TryAdd(long.MaxValue));
+            for (int i = 1; i < rows; i++) Assert.True(set.Contains(i));
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void ReplayHintCanBeRefusedWithoutLosingTheIncrementalPath()
+    {
+        var options = new EngineOptions(MaxStateRows: 4096, MaxMemoryBytes: 4096);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options))
+        {
+            using var page = new Int64Array.Builder().Append(long.MaxValue).Append(0).Build();
+            Assert.Throws<OperationCanceledException>(() => set.TryAddReplay(page, 4096, new CancellationToken(true)));
+            Assert.Equal(0, set.HeldBytes);
+            Assert.True(set.TryAddReplay(page, 4096, default));
+            Assert.Equal([0L, long.MaxValue], set.Keys().Order());
+            Assert.InRange(set.HeldBytes, 1, options.MaxMemoryBytes / 3);
         }
         Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
     }

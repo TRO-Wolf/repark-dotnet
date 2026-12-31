@@ -33,13 +33,46 @@ internal sealed class CompactJoinKeySet : IDisposable
     internal int Count { get; private set; }
     internal long HeldBytes => memory.HeldBytes;
 
+    // A unique partition has at least rows - 1 nonzero keys. Keep the
+    // usual 3/4 load factor. A declined hint or a zero-free partition at
+    // the exact growth boundary can still take the incremental path.
+    internal bool TryAddReplay(IArrowArray column, long rows, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        token.ThrowIfCancellationRequested();
+        if (keys.Length == 0 && !allowDuplicates && !allowBitmap && rows > 1 && rows <= maxRows)
+        {
+            long required = ((rows - 1) * 4 + 2) / 3;
+            if (required is > InitialCapacity and <= MaximumCapacity)
+                Grow(0, token, (int)BitOperations.RoundUpToPowerOf2((uint)required));
+        }
+        return column is Int64Array longs ? AddValues(longs, token) : AddValues((Int32Array)column, token);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool AddValues<T>(PrimitiveArray<T> column, CancellationToken token)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        var values = column.Values;
+        bool nullable = column.NullCount != 0;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            if (nullable && !column.IsValid(row)) continue;
+            if (!TryAdd(long.CreateChecked(values[row]), token)) return false;
+        }
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryAdd(long key, CancellationToken token = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         token.ThrowIfCancellationRequested();
         // An existence test needs only one copy. A duplicate in an inner
         // join still breaks the uniqueness proof, even when the set is full.
-        if (Contains(key))
+        int slot = key != 0 && !IsBitmap && keys.Length != 0 ? FindSlot(keys, key, token) : -1;
+        if (slot >= 0 ? keys[slot] != 0 : Contains(key))
         {
             if (allowDuplicates) return true;
             throw new InvalidOperationException("Compact join build keys must be unique.");
@@ -48,11 +81,15 @@ internal sealed class CompactJoinKeySet : IDisposable
 
         int occupied = Count - (hasZero ? 1 : 0);
         bool full = IsBitmap ? Offset(key) >= (ulong)keys.Length * 64 : occupied >= keys.Length * 3L / 4;
-        if ((keys.Length == 0 || key != 0 && full) && !Grow(key, token)) return false;
+        if (keys.Length == 0 || key != 0 && full)
+        {
+            if (!Grow(key, token)) return false;
+            slot = -1;
+        }
 
         if (key == 0) hasZero = true;
         else if (IsBitmap) Mark(keys, Offset(key));
-        else Insert(keys, key, token);
+        else keys[slot >= 0 ? slot : FindSlot(keys, key, token)] = key;
         Count++;
         return true;
     }
@@ -177,10 +214,10 @@ internal sealed class CompactJoinKeySet : IDisposable
 
     private static void Mark(long[] words, ulong bit) => words[bit >> 6] |= 1L << (int)(bit & 63);
 
-    private bool Grow(long key, CancellationToken token)
+    private bool Grow(long key, CancellationToken token, int initialCapacity = InitialCapacity)
     {
         if (keys.Length == MaximumCapacity) return false;
-        int capacity = keys.Length == 0 ? InitialCapacity : keys.Length * 2;
+        int capacity = keys.Length == 0 ? initialCapacity : keys.Length * 2;
         long start = key;
         bool bitmap = false;
         if (IsBitmap)
@@ -261,17 +298,21 @@ internal sealed class CompactJoinKeySet : IDisposable
         }
     }
 
-    private static void Insert(long[] table, long key, CancellationToken token)
+    private static void Insert(long[] table, long key, CancellationToken token) =>
+        table[FindSlot(table, key, token)] = key;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FindSlot(long[] table, long key, CancellationToken token)
     {
         int mask = table.Length - 1;
         int slot = (int)(Hash(key) & (uint)mask);
         int probes = 0;
-        while (table[slot] != 0)
+        while (table[slot] != 0 && table[slot] != key)
         {
             if ((++probes & 1023) == 0) token.ThrowIfCancellationRequested();
             slot = (slot + 1) & mask;
         }
-        table[slot] = key;
+        return slot;
     }
 
     private static ulong Hash(long key)

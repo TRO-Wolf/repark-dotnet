@@ -101,7 +101,7 @@ internal static partial class RelationalOps
                         // compact attempt never emits until its build is complete,
                         // so a refused allocation can replay the original runs.
                         using var keys = compact && options.CompactJoinReplay
-                            ? TryBuildCompactReplay(rightRun, rightKeys[0], leftRun.MaxFrameBytes, options, ct)
+                            ? TryBuildCompactReplay(rightRun, rightKeys[0], leftRun.MaxFrameBytes, rows, options, ct)
                             : null;
                         if (keys is not null)
                         {

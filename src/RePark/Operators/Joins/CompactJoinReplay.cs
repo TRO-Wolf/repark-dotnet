@@ -51,7 +51,7 @@ internal static partial class RelationalOps
     // Only called with the unique, integer-only build proof used by compact
     // staging. Read IPC columns directly rather than capturing scalar rows.
     // A failed attempt has no output or diagnostics and leaves both runs intact.
-    private static CompactJoinKeySet? TryBuildCompactReplay(SortRun? run, int key, long probeFrameBytes,
+    private static CompactJoinKeySet? TryBuildCompactReplay(SortRun? run, int key, long probeFrameBytes, long rows,
         EngineOptions options, CancellationToken ct)
     {
         using var headroom = QueryResources.Current.MemoryAccount("Compact join replay probe headroom");
@@ -64,12 +64,8 @@ internal static partial class RelationalOps
             {
                 using (batch)
                 {
-                    var column = batch.Column(key);
-                    for (int row = 0; row < batch.Length; row++)
-                    {
-                        if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                        if (IntegerKey(column, row) is long value && !keys.TryAdd(value, ct)) return null;
-                    }
+                    // Size the set only once both frame reservations are live.
+                    if (!keys.TryAddReplay(batch.Column(key), rows, ct)) return null;
                 }
             }
             ct.ThrowIfCancellationRequested();
