@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [decimal range and join replay study](decimal-ranges-and-join-replay.md) separates Q6 filter time, Q9 block output, Q21 bitmap admission and Q17 spill controls. It includes paired 22-query sweeps and unchanged-wheel controls.
+
 The [compact replay and short filter study](compact-frames-and-short-filters.md) measures Q21 replay CPU, Q9 allocation over different session lengths, Q17 first actions and serial Q19. It includes 22-query comparisons in both orders and an unchanged-wheel control.
 
 The [replay and overflow routing study](replay-and-overflow-routing.md) measures Q21 counted replay, Q17 calls 49–96 and spill, and Q9 probe staging at 24 and 32 partitions. It includes the short sweep regressions and their longer checks.
