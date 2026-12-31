@@ -114,6 +114,36 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         AssertClean(metrics, options);
     }
 
+    [Theory]
+    [InlineData("inner", false)]
+    [InlineData("inner", true)]
+    [InlineData("left", false)]
+    [InlineData("left", true)]
+    public void SingleBatchIdsFollowBuildRowsOnlyWithoutSkippedKeys(string mode, bool gap)
+    {
+        // A null key creates a hole before a duplicate. A missing probe in
+        // the left join must still produce nulls for both payload columns.
+        long?[] build = [2, gap ? null : 3, 4, 2, 6, 2];
+        long?[] probe = [2, 3, 6, null, 4, 99, 2];
+        Write("right", true, build);
+        Write("left", true, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: 64, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: mode == "inner" ? Spill : null) { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? metrics = null;
+        var actual = Snapshot(Bind(options, m => metrics = m, mode));
+        var expected = probe.SelectMany((key, index) =>
+        {
+            var prefix = $"{key?.ToString() ?? "null"}|{index}|{Text("left", index)}|";
+            var matches = Enumerable.Range(0, build.Length).Where(i => key.HasValue && key == build[i])
+                .Select(i => $"{prefix}{i}|{Text("right", i)}");
+            return mode == "left" ? matches.DefaultIfEmpty(prefix + "null|null") : matches;
+        });
+        Assert.Equal(expected, actual);
+        AssertClean(metrics, options);
+
+        static string Text(string side, int i) => i % 5 == 0 ? "null" : $"界𝄞{side}{i}";
+    }
+
     [Fact]
     public void BufferedHandlesGatherNullableStringsAfterBuildAndProbeDisposal()
     {

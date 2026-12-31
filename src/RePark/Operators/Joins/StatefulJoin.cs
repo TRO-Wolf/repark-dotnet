@@ -656,8 +656,14 @@ internal static partial class RelationalOps
     }
 
     private static IArrowArray GatherJoinBuildIds(IArrowType type, List<RecordBatch> batches,
-        PooledPages<BuildRowEntry> entries, ReadOnlySpan<int> matchIds, int column, CancellationToken ct) =>
-        type switch
+        PooledPages<BuildRowEntry> entries, ReadOnlySpan<int> matchIds, int column, CancellationToken ct)
+    {
+        // IDs follow input order, including duplicates. In a single batch
+        // they are row positions if every build row entered the index.
+        if (batches.Count == 1 && entries.Count == batches[0].Length && !matchIds.Contains(-1))
+            return ArrowValues.Gather(batches[0].Column(column), matchIds, ct);
+
+        return type switch
         {
             Int32Type => GatherJoinFixedIds<int>(batches, entries, matchIds, column, ct, static (values, validity, count, nulls) =>
                 new Int32Array(values, validity, count, nulls, 0)),
@@ -677,6 +683,7 @@ internal static partial class RelationalOps
             StringType => GatherJoinStringsIds(batches, entries, matchIds, column, ct),
             _ => ArrowValues.Build(type, JoinValuesIds(batches, entries, matchIds.ToArray(), column, ct))
         };
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static StringArray GatherJoinStringsIds(List<RecordBatch> batches, PooledPages<BuildRowEntry> entries,
