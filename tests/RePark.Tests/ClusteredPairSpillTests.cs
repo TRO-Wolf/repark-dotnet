@@ -77,6 +77,30 @@ public sealed partial class DirectPairReductionTests
     }
 
     [Theory]
+    [InlineData(0, (long)int.MinValue - 1)]
+    [InlineData(1, (long)int.MaxValue + 1)]
+    [InlineData(0, long.MaxValue)]
+    [InlineData(1, long.MinValue)]
+    public void NarrowingChecksEveryBlockAndKeepsWideValuesDistinct(int first, long outside)
+    {
+        // The outlier appears after a full block of narrow values. Truncation
+        // would collapse two distinct values in the same first-key group.
+        var rows = Enumerable.Range(0, 2500).SelectMany(i =>
+        {
+            long value = i == 512 ? outside : i;
+            long other = i == 512 ? unchecked((int)outside) : -i;
+            return first == 0 ? new[] { new Row(i, value), new Row(i, other) }
+                : new[] { new Row(value, i), new Row(other, i) };
+        }).ToArray();
+        var options = Options with { MaxStateRows = 2048, BatchSize = 701 };
+        QueryMetrics? metrics = null;
+        var actual = Read(Bind(rows, PairSchema(true, true), [first], options, m => metrics = m));
+        Assert.Equal(Expected(rows, [first]), actual);
+        Assert.True(metrics!.NarrowedPairSpillRows > 0);
+        AssertClean(metrics, options);
+    }
+
+    [Theory]
     [InlineData(0, false)]
     [InlineData(1, false)]
     [InlineData(0, true)]

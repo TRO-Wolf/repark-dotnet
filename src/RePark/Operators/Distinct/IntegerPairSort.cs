@@ -62,8 +62,8 @@ internal static partial class RelationalOps
             internal long? Key => hasKey ? keyData : null;
             internal long? Value => hasValue ? valueData : null;
             // Nulls store zero, which can always be narrowed.
-            internal bool KeyFitsInt32 => keyData is >= int.MinValue and <= int.MaxValue;
-            internal bool ValueFitsInt32 => valueData is >= int.MinValue and <= int.MaxValue;
+            internal ulong KeyOffset => unchecked((ulong)(keyData - int.MinValue));
+            internal ulong ValueOffset => unchecked((ulong)(valueData - int.MinValue));
             internal bool ValueAfter(in Pair other) => hasValue && (!other.hasValue || valueData > other.valueData);
             internal bool SameKey(in Pair other) => keyData == other.keyData && hasKey == other.hasKey;
             internal bool SameValue(in Pair other) => valueData == other.valueData && hasValue == other.hasValue;

@@ -17,11 +17,20 @@ internal static partial class RelationalOps
             if (!options.NarrowPairSpill) return source;
             bool key = source[first].DataType is Int64Type;
             bool value = source[1 - first].DataType is Int64Type;
-            for (int i = 0; i < count && (key || value); i++)
+            // Bias the signed Int32 range to [0, uint.MaxValue]. Any
+            // outlier sets a high bit, including values below int.MinValue.
+            ulong keyBits = 0, valueBits = 0;
+            for (int start = 0; start < count && (key || value);)
             {
-                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (key && !buffer[i].KeyFitsInt32) key = false;
-                if (value && !buffer[i].ValueFitsInt32) value = false;
+                token.ThrowIfCancellationRequested();
+                int end = start + Math.Min(1024, count - start);
+                for (; start < end; start++)
+                {
+                    keyBits |= buffer[start].KeyOffset;
+                    valueBits |= buffer[start].ValueOffset;
+                }
+                key &= keyBits <= uint.MaxValue;
+                value &= valueBits <= uint.MaxValue;
             }
             if (!key && !value) return source;
             var fields = source.FieldsList.ToArray();
