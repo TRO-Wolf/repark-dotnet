@@ -183,6 +183,61 @@ public sealed class CompactJoinKeySetTests
     }
 
     [Theory]
+    [InlineData(0L)]
+    [InlineData(63L)]
+    [InlineData(1048575L)]
+    public void LargeReplayChecksBitmapBoundariesAndRehashesLateOutliers(long duplicate)
+    {
+        var options = new EngineOptions(MaxStateRows: 16384, MaxMemoryBytes: 4 << 20);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options))
+        {
+            const int rows = 10000;
+            using var source = new Int32Array.Builder().Append(-1).AppendRange(Enumerable.Range(0, 128)).Append(-2).Build();
+            using var first = ArrowArrayFactory.SliceShared(source, 1, 128);
+            Assert.True(set.TryAddReplay(first, rows, default));
+            Assert.True(set.IsBitmap);
+            long held = set.HeldBytes;
+            using var edge = new Int64Array.Builder().Append(1048575).Build();
+            Assert.True(set.TryAddReplay(edge, rows, default));
+            Assert.Equal(held, set.HeldBytes);
+            Assert.True(set.Contains(1048575));
+            Assert.False(set.Contains(1048576));
+            using var repeated = new Int64Array.Builder().Append(duplicate).Build();
+            Assert.Throws<InvalidOperationException>(() => set.TryAddReplay(repeated, rows, default));
+            Assert.Equal(129, set.Count);
+
+            using var late = new Int64Array.Builder().Append(128).Append(1048576).Append(long.MinValue).Build();
+            Assert.Throws<OperationCanceledException>(() => set.TryAddReplay(late, rows, new CancellationToken(true)));
+            Assert.True(set.IsBitmap);
+            Assert.True(set.TryAddReplay(late, rows, default));
+            Assert.False(set.IsBitmap);
+            Assert.Equal(Enumerable.Range(0, 129).Select(i => (long)i).Append(1048575).Append(1048576)
+                .Append(long.MinValue).Order(), set.Keys().Order());
+            Assert.Throws<InvalidOperationException>(() => set.TryAddReplay(repeated, rows, default));
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Theory]
+    [InlineData(4096, 0L)]
+    [InlineData(10000, -1L)]
+    [InlineData(10000, 1048576L)]
+    public void SmallOrWideReplayKeepsItsOriginalHashTable(int rows, long last)
+    {
+        var options = new EngineOptions(MaxStateRows: rows, MaxMemoryBytes: 4 << 20);
+        using var resources = new Resources(options);
+        using var set = new CompactJoinKeySet(options);
+        using var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(1, 127).Select(i => (long)i))
+            .Append(last).Build();
+        Assert.True(set.TryAddReplay(keys, rows, default));
+        Assert.False(set.IsBitmap);
+        Assert.Equal(128, set.Count);
+        Assert.True(set.Contains(last));
+        Assert.Equal(set.HeldBytes, resources.Snapshot.PeakMemoryBytes);
+    }
+
+    [Theory]
     [InlineData(4096)]
     [InlineData(32768)]
     public void ReplayTablesStayIndependentAcrossReuseAndGrowth(int capacity)

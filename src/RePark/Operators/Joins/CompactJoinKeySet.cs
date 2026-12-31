@@ -47,23 +47,36 @@ internal sealed class CompactJoinKeySet : IDisposable
             if (required is > InitialCapacity and <= MaximumCapacity)
                 Grow(0, token, (int)BitOperations.RoundUpToPowerOf2((uint)required));
         }
-        // Prove the entire frame fits before skipping the incremental growth
-        // checks. A hint alone does not guarantee capacity (including zero).
-        if (!allowDuplicates && !allowBitmap && column.NullCount == 0 &&
-            column.Length <= maxRows - Count &&
-            column.Length <= keys.Length * 3L / 4 - Count + (hasZero ? 1 : 0))
+        // Prove the entire frame fits before skipping incremental row checks.
+        // A hint alone does not guarantee capacity (including zero).
+        if (!allowDuplicates && !allowBitmap && column.NullCount == 0 && column.Length <= maxRows - Count)
         {
-            if (column is Int64Array longs) AddReplayValues(longs, token);
-            else AddReplayValues((Int32Array)column, token);
-            return true;
+            if (column is Int64Array longs) return AddReplayValues(longs, token);
+            return AddReplayValues((Int32Array)column, token);
         }
         return AddPrefix(column, token) == column.Length;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void AddReplayValues<T>(PrimitiveArray<T> column, CancellationToken token)
+    private bool AddReplayValues<T>(PrimitiveArray<T> column, CancellationToken token)
         where T : unmanaged, IBinaryInteger<T>
     {
+        // Only speculate with a large rented table. Check each frame before
+        // writing any bits. A later outlier takes the accounted transition
+        // back to hashing through TryAdd, with the prefix still intact.
+        if (rented && keys.Length >= 16_384 && column.Length <= keys.Length &&
+            (IsBitmap || Count == 0 && column.Length >= 64))
+        {
+            if (column.Values.IndexOfAnyExceptInRange(T.Zero, T.CreateChecked(keys.Length * 64 - 1)) < 0)
+            {
+                IsBitmap = true;
+                AddReplayBits(column.Values, token);
+                return true;
+            }
+        }
+        if (IsBitmap || column.Length > keys.Length * 3L / 4 - Count + (hasZero ? 1 : 0))
+            return AddValues(column, token) == column.Length;
+
         var table = keys;
         var values = column.Values;
         for (int row = 0; row < values.Length; row++)
@@ -80,6 +93,32 @@ internal sealed class CompactJoinKeySet : IDisposable
                 int slot = FindSlot(table, key, token);
                 if (table[slot] != 0) throw new InvalidOperationException("Compact join build keys must be unique.");
                 table[slot] = key;
+            }
+            Count++;
+        }
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void AddReplayBits<T>(ReadOnlySpan<T> values, CancellationToken token)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        var table = keys;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            int bit = int.CreateChecked(values[row]);
+            if (bit == 0)
+            {
+                if (hasZero) throw new InvalidOperationException("Compact join build keys must be unique.");
+                hasZero = true;
+            }
+            else
+            {
+                ref long word = ref table[bit >> 6];
+                long mask = 1L << (bit & 63);
+                if ((word & mask) != 0) throw new InvalidOperationException("Compact join build keys must be unique.");
+                word |= mask;
             }
             Count++;
         }
