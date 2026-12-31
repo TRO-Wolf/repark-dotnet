@@ -182,6 +182,38 @@ public sealed class CompactJoinKeySetTests
         Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(4096)]
+    [InlineData(32768)]
+    public void ReplayTablesStayIndependentAcrossReuseAndGrowth(int capacity)
+    {
+        var options = new EngineOptions(MaxStateRows: capacity, MaxMemoryBytes: 4 << 20);
+        using var resources = new Resources(options);
+        // A zero-free partition can exhaust the initial hint by one key.
+        int prefix = capacity * 3 / 4;
+        using var page = new Int64Array.Builder().AppendRange(Enumerable.Range(1, prefix).Select(i => (long)i)).Build();
+        using var different = new Int64Array.Builder().Append(0).Append(-7).AppendNull().Build();
+        using (var first = new CompactJoinKeySet(options))
+        {
+            Assert.True(first.TryAddReplay(page, prefix + 1, default));
+            long charge = first.HeldBytes;
+            Assert.Throws<InvalidOperationException>(() => first.TryAdd(1));
+            Assert.True(first.TryAdd(long.MaxValue));
+            Assert.True(first.HeldBytes > charge);
+            using var second = new CompactJoinKeySet(options);
+            Assert.True(second.TryAddReplay(different, prefix + 1, default));
+            Assert.Equal(charge, second.HeldBytes);
+            Assert.Equal([-7L, 0L], second.Keys().Order());
+            Assert.False(second.Contains(1));
+            second.Dispose();
+            Assert.Equal(first.HeldBytes, resources.Snapshot.CurrentMemoryBytes);
+            Assert.True(first.Contains(1));
+            Assert.True(first.Contains(long.MaxValue));
+            Assert.False(first.Contains(-7));
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
     [Fact]
     public void ReplayHintCanBeRefusedWithoutLosingTheIncrementalPath()
     {

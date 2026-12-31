@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
@@ -18,7 +19,7 @@ internal sealed class CompactJoinKeySet : IDisposable
     private readonly bool allowDuplicates;
     private readonly bool allowBitmap;
     private long[] keys = [];
-    private bool hasZero, disposed;
+    private bool hasZero, disposed, rented;
     private long minimum;
     internal bool IsBitmap { get; private set; }
 
@@ -263,9 +264,22 @@ internal sealed class CompactJoinKeySet : IDisposable
         if (nextHeldBytes > (memory.HeldBytes + memory.AvailableBytes) / 3) return false;
         long reservation = nextArrayBytes + (keys.Length == 0 ? OverheadBytes : 0);
         if (!memory.TryReserve(reservation)) return false;
+        long[]? borrowed = null;
         try
         {
-            var next = new long[capacity];
+            // Only a replay hint supplies a larger initial capacity. Keep the
+            // hash mask and reservation exact even if the pool returns more.
+            if (initialCapacity is >= 4096 and <= 32768)
+            {
+                var candidate = ArrayPool<long>.Shared.Rent(capacity);
+                if (candidate.Length == capacity)
+                {
+                    borrowed = candidate;
+                    System.Array.Clear(borrowed);
+                }
+                else ArrayPool<long>.Shared.Return(candidate);
+            }
+            var next = borrowed ?? new long[capacity];
             if (!IsBitmap)
             {
                 for (int slot = 0; slot < keys.Length; slot++)
@@ -293,7 +307,10 @@ internal sealed class CompactJoinKeySet : IDisposable
             }
             token.ThrowIfCancellationRequested();
             long previousBytes = keys.Length == 0 ? 0 : ArrayHeaderBytes + keys.Length * (long)sizeof(long);
+            if (rented) ArrayPool<long>.Shared.Return(keys, clearArray: true);
             keys = next;
+            rented = borrowed is not null;
+            borrowed = null;
             minimum = start;
             IsBitmap = bitmap;
             if (previousBytes != 0) memory.Release(previousBytes);
@@ -303,6 +320,7 @@ internal sealed class CompactJoinKeySet : IDisposable
         finally
         {
             // Allocation or cancellation leaves the original table usable.
+            if (borrowed is not null) ArrayPool<long>.Shared.Return(borrowed, clearArray: true);
             if (reservation != 0) memory.Release(reservation);
         }
     }
@@ -336,6 +354,7 @@ internal sealed class CompactJoinKeySet : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        if (rented) ArrayPool<long>.Shared.Return(keys, clearArray: true);
         keys = [];
         IsBitmap = false;
         hasZero = false;
