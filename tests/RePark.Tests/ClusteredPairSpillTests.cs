@@ -7,6 +7,46 @@ public sealed partial class DirectPairReductionTests
 {
     private EngineOptions SpillOptions => Options with { MaxStateRows = 64, BatchSize = 13 };
 
+    [Fact]
+    public void RepeatedSortsReuseOnlyExactCapacitiesAndNeverReadStalePairs()
+    {
+        foreach (int limit in new[] { 8192, 4096, 4097, 8192, 4096 })
+        {
+            foreach (int length in new[] { limit + 777, limit / 2 + 1 })
+            {
+                var rows = Enumerable.Range(0, length).Select(i =>
+                    new Row(i / 3, i % 19 == 0 ? null : (long)limit * length - i % 13)).ToArray();
+                var options = Options with { MaxStateRows = limit, BatchSize = 257 };
+                QueryMetrics? metrics = null;
+                var result = Read(Bind(rows, PairSchema(false, true), [0], options, m => metrics = m));
+                Assert.Equal(Expected(rows, [0]), result);
+                Assert.Equal(length > limit, metrics!.SpillRuns > 0);
+                Assert.Equal(length, metrics.IntegerPairSortRows);
+                AssertClean(metrics, options);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentSortsKeepTheirOwnPairValuesAndReservations()
+    {
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
+        {
+            var options = Options with { BatchSize = 512, MaxStateRows = 8192, SpillDirectory = null };
+            for (int pass = 0; pass < 3; pass++)
+            {
+                long offset = (worker * 10L + pass) << 32;
+                var rows = Enumerable.Range(0, 5000 + worker).Select(i =>
+                    new Row(offset + (i * 37) % 103, i % 41 == 0 ? null : offset + i % 7)).ToArray();
+                QueryMetrics? metrics = null;
+                var result = Read(Bind(rows, PairSchema(true, true), [0], options, m => metrics = m));
+                Assert.Equal(Expected(rows, [0]), result);
+                Assert.Equal(rows.Length, metrics!.DirectPairReductionRows);
+                AssertClean(metrics, options);
+            }
+        })));
+    }
+
     private static Row[] ClusteredRows(int keys, int first = 0)
     {
         // Neither the 17-row input batches nor the 64-row sort buffer

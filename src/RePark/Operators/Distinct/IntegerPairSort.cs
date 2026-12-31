@@ -167,10 +167,7 @@ internal static partial class RelationalOps
                     // Upstream may have acquired state while producing its first
                     // batch. Do not let idle capacity force a spill under pressure.
                     if (reused && count == 0 && !BufferFits(memory, buffer.Length, options))
-                    {
-                        memory.Release(32L + buffer.Length * RowBytes);
-                        buffer = [];
-                    }
+                        ReleaseBuffer();
                     if (batch.Length > 0) reused = false;
                     for (int i = 0; i < batch.Length;)
                     {
@@ -245,8 +242,12 @@ internal static partial class RelationalOps
                     else
                         foreach (var page in Pages(buffer, count, pageRows, memory)) yield return page.Batch;
                 }
-                resident?.Keep(buffer, memory, options);
-                buffer = [];
+                if (resident is null) Recycle(ref buffer);
+                else
+                {
+                    resident.Keep(buffer, memory, options);
+                    buffer = [];
+                }
                 yield break;
             }
 
@@ -283,8 +284,14 @@ internal static partial class RelationalOps
                 int size = (int)Math.Min(target, Math.Max(1024L, buffer.Length * 2L));
                 if (size <= buffer.Length || !memory.TryReserve(32L + size * RowBytes)) return false;
                 int old = buffer.Length;
-                System.Array.Resize(ref buffer, size);
-                if (old > 0) memory.Release(32L + old * RowBytes);
+                var larger = AcquireBuffer(size);
+                if (old > 0)
+                {
+                    buffer.AsSpan(0, count).CopyTo(larger);
+                    Recycle(ref buffer);
+                    memory.Release(32L + old * RowBytes);
+                }
+                buffer = larger;
                 return true;
             }
 
@@ -328,8 +335,9 @@ internal static partial class RelationalOps
 
             void ReleaseBuffer()
             {
-                memory.Release(32L + buffer.Length * RowBytes);
-                buffer = [];
+                int capacity = buffer.Length;
+                Recycle(ref buffer);
+                memory.Release(32L + capacity * RowBytes);
                 count = 0;
                 clustered = checkClustered;
                 multipleKeys = false;
