@@ -87,6 +87,33 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
     }
 
+    [Theory]
+    [InlineData("inner", true)]
+    [InlineData("left", false)]
+    public void InterleavedDuplicatesKeepBuildOrderAcrossPagesAndOutputBoundaries(string mode, bool accelerated)
+    {
+        // Break a proven distinct prefix, then revisit both its first and
+        // last keys across several build pages. Include a singleton and misses.
+        long?[] build = [.. Enumerable.Range(0, 512).Select(i => (long?)i),
+            .. Enumerable.Range(0, 5000).Select(i => i % 3 == 0 ? (long?)null : i % 2 == 0 ? 511 : 0)];
+        long?[] probe = [511, 12, null, 0, 512, 511];
+        Write("right", true, build);
+        Write("left", true, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: build.Length, MaxMemoryBytes: 4 << 20)
+            { JoinStrategy = JoinStrategy.BuildRight, BatchJoinProbe = accelerated };
+        QueryMetrics? metrics = null;
+        var actual = Snapshot(Bind(options, m => metrics = m, mode))
+            .Select(row => row.Split('|')).Select(parts => $"{parts[1]}:{parts[3]}").ToArray();
+        var expected = probe.SelectMany((key, index) =>
+        {
+            var matches = Enumerable.Range(0, build.Length)
+                .Where(i => key.HasValue && key == build[i]).Select(i => $"{index}:{i}");
+            return mode == "left" ? matches.DefaultIfEmpty($"{index}:null") : matches;
+        });
+        Assert.Equal(expected, actual);
+        AssertClean(metrics, options);
+    }
+
     public static IEnumerable<object[]> ProbeCases =>
         from wide in new[] { false, true }
         from path in new[] { "hash", "resident", "disk", "replay" }

@@ -331,7 +331,7 @@ internal static partial class RelationalOps
             var batches = new List<RecordBatch>();
             using var buildEntries = new PooledPages<BuildRowEntry>();
             var lookup = new Dictionary<TKey, int>();
-            Dictionary<int, int>? duplicateTails = null;
+            bool hasDuplicates = false;
             var probeRows = new List<int>();
             var buildMatchIds = new List<int>();
             bool contiguous = true;
@@ -403,7 +403,8 @@ internal static partial class RelationalOps
                         if ((i & 1023) == 0)
                             ct.ThrowIfCancellationRequested();
                         if (!reader.TryRead(i, out var key)) continue;
-                        if (!lookup.TryGetValue(key, out int head))
+                        ref int tail = ref CollectionsMarshal.GetValueRefOrNullRef(lookup, key);
+                        if (Unsafe.IsNullRef(ref tail))
                         {
                             // Includes the hash entry, capacity slack and a
                             // possible overflow link. Unmanaged int handles keep
@@ -415,11 +416,14 @@ internal static partial class RelationalOps
                         else
                         {
                             memory.Reserve(JoinPlanner.RowBytes);
-                            int id = buildEntries.Append(new BuildRowEntry(batchIndex, i, -1));
-                            duplicateTails ??= [];
-                            int tail = duplicateTails.GetValueOrDefault(head, head);
+                            // A singleton (including an ordered prefix) has Next = -1.
+                            // For duplicates the index stores the tail and its link
+                            // points back to the first row in build order.
+                            int first = buildEntries[tail].Next;
+                            int id = buildEntries.Append(new BuildRowEntry(batchIndex, i, first < 0 ? tail : first));
                             buildEntries[tail].Next = id;
-                            duplicateTails[head] = id;
+                            tail = id;
+                            hasDuplicates = true;
                         }
                     }
                 }
@@ -457,7 +461,7 @@ internal static partial class RelationalOps
                     ? TryCreateKeyBitsetFilter(lookup, options, ct) : null;
                 using var filter = mode == JoinMode.Inner && !buildLeft
                     ? ActivateChainFilter(left.ChainFilter, lookup, batchProbe, bitset) : null;
-                bool directFast = mode == JoinMode.Inner && output is null && duplicateTails is null;
+                bool directFast = mode == JoinMode.Inner && output is null && !hasDuplicates;
                 foreach (var batch in probe.Read(ct))
                 {
                     using (var owner = new BatchOwner(batch))
@@ -533,10 +537,12 @@ internal static partial class RelationalOps
                                     lookup.TryGetValue(key, out matchId);
                             if (found)
                             {
-                                for (int cur = matchId; cur >= 0; cur = buildEntries[cur].Next)
+                                int first = hasDuplicates ? buildEntries[matchId].Next : -1;
+                                for (int cur = first < 0 ? matchId : first; ; cur = buildEntries[cur].Next)
                                 {
                                     if (AddMatchId(owner, i, cur) is { } ready)
                                         yield return ready;
+                                    if (cur == matchId) break;
                                 }
                             }
                             else if (mode == JoinMode.Left && AddMatchId(owner, i, -1) is { } miss)
