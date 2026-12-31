@@ -124,6 +124,9 @@ internal static partial class RelationalOps
             QueryResources.Current.RecordAggregation(groups, resident, overflow);
         }
 
+        // A single resident reduction can revisit this loop hundreds of
+        // thousands of times before the first output batch.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         int Reduce<T>(PrimitiveArray<T> column, Decimal128Array amounts, int start, int length,
             CancellationToken token) where T : unmanaged, IBinaryInteger<T>
         {
