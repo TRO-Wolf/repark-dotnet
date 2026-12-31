@@ -61,7 +61,10 @@ public sealed class PartialAggregationTests : IDisposable
         // Fill the shards, send mostly misses, then switch to resident hits.
         // The same accumulator widens on a direct update and narrows again.
         var rows = Enumerable.Range(0, size).Select(i => new Row(i, i == 0 ? large : i, null))
-            .Concat(Enumerable.Range(0, size).Select(i => new Row(i == 0 ? 0 : size + i, i == 0 ? large : -i, null)))
+            // Both multiples of this stride collide with zero in the resident
+            // filter. Neither is a resident key, so both must still spill.
+            .Concat(Enumerable.Range(0, size).Select(i => new Row(
+                i switch { 0 => 0, 1 => 131072, 2 => 262144, _ => size + i }, i == 0 ? large : -i, null)))
             .Concat(Enumerable.Range(0, size).Select(i => new Row(i % 32, i == 0 ? -large : 0, null)))
             .Concat(Enumerable.Range(0, size).Select(i => new Row(i == 1 ? null : i % 32,
                 i == 0 ? -large : i == 2 ? null : 0, null))).ToArray();
@@ -95,6 +98,8 @@ public sealed class PartialAggregationTests : IDisposable
         var actual = Run(true, out var direct);
         Assert.Equal(Run(false, out var ordinary), actual);
         Assert.Contains((0L, (Int128)0, 258L), actual);
+        Assert.Contains((131072L, (Int128)(-1), 1L), actual);
+        Assert.Contains((262144L, (Int128)(-2), 1L), actual);
         Assert.Equal(2 * size, direct.ParallelAggregateRows);
         Assert.Equal(4 * size, ordinary.ParallelAggregateRows);
         Assert.Equal(ordinary.AggregateOverflowRows, direct.AggregateOverflowRows);
