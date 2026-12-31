@@ -313,6 +313,38 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     }
 
     [Fact]
+    public void IndexedReplayRebuildsLinksAfterUniquePartitionsAndLateDuplicates()
+    {
+        // Each low three-bit partition has 1,024 rows. Alternate a late
+        // duplicate chain with entirely unique keys on the same buffers.
+        const int rows = 8192;
+        var key = new Field("k", Int32Type.Default, false);
+        var build = new Int32Array.Builder();
+        var values = new Int64Array.Builder();
+        for (int i = 0; i < rows; i++)
+        {
+            int part = i % 8;
+            bool duplicate = part % 2 == 0 && i / 8 >= 1022;
+            build.Append(duplicate ? part : i);
+            if (duplicate && i / 8 == 1022) values.AppendNull();
+            else values.Append(i);
+        }
+        Write("right", new Schema([key, new Field("value", Int64Type.Default, true)], null),
+            build.Build(), values.Build());
+        Write("left", new Schema([key], null), new Int32Array.Builder().AppendRange(Enumerable.Range(0, rows)).Build());
+        var options = ReplayOptions with { BatchSize = 256, ExecutionParallelism = 1, ParquetParallelism = 1 };
+        QueryMetrics? reference = null, indexed = null;
+        var expected = Snapshot(Bind("inner", options with { BatchJoinProbe = false }, m => reference = m));
+        var actual = Snapshot(Bind("inner", options, m => indexed = m));
+        Assert.Equal(rows, actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.Equal(rows, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(7 * 1024, indexed.ReusedJoinIndexRows);
+        AssertClean(indexed, options);
+        AssertClean(reference, options);
+    }
+
+    [Fact]
     public void ReusedBuffersRespectCapacityAndReleaseBeforeFallback()
     {
         // The second partition fits the first allocation by one row. The

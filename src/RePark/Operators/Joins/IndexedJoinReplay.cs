@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -52,13 +53,14 @@ internal static partial class RelationalOps
     // (<=1) fit the existing 128-byte charge even with 25% spare capacity.
     private sealed class PayloadReplayBuffers(int capacity, int width)
     {
-        internal readonly int[] Next = new int[capacity];
+        private int[]? next;
+        internal int[] Links => next ??= new int[capacity];
         internal readonly byte[] Data = new byte[capacity * width];
         internal readonly byte[] Valid = new byte[(capacity + 7) / 8];
         private object? tails;
 
         private static int MaxCapacity(int count) => count + count / 4;
-        internal bool Fits(int count) => count <= Next.Length && Next.Length <= MaxCapacity(count);
+        internal bool Fits(int count) => count <= capacity && capacity <= MaxCapacity(count);
 
         internal static PayloadReplayBuffers Create(int count, long[] partitions, int width, int rowLimit)
         {
@@ -73,7 +75,7 @@ internal static partial class RelationalOps
             reused = tails is not null;
             if (tails is null)
             {
-                var created = new Dictionary<TKey, int>(Next.Length);
+                var created = new Dictionary<TKey, int>(capacity);
                 tails = created;
                 return created;
             }
@@ -108,8 +110,7 @@ internal static partial class RelationalOps
         {
             bool reused = false;
             var tails = buffers?.Reset<TKey>(out reused) ?? new Dictionary<TKey, int>(count);
-            var next = buffers?.Next ?? new int[count];
-            using var payload = ReadPayload(tails, next);
+            using var payload = ReadPayload(tails, out var next);
             if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused);
             else onBufferedBuild(count, 0);
             // Resident probe batches can lend their buffers to contiguous output.
@@ -143,6 +144,11 @@ internal static partial class RelationalOps
                         if (!lookup.TryGetNextValue(ref row, out tail)) continue;
                     }
 
+                    if (next is null)
+                    {
+                        if (selected.AppendIndexed(owner, row, tail) is { } single) yield return single;
+                        continue;
+                    }
                     for (int match = next[tail]; ; match = next[match])
                     {
                         if (selected.AppendIndexed(owner, row, match) is { } ready) yield return ready;
@@ -153,9 +159,10 @@ internal static partial class RelationalOps
             }
         }
 
-        IArrowArray ReadPayload<TKey>(Dictionary<TKey, int> tails, int[] next)
+        IArrowArray ReadPayload<TKey>(Dictionary<TKey, int> tails, out int[]? next)
             where TKey : struct, IEquatable<TKey>
         {
+            next = null;
             var data = buffers?.Data ?? new byte[count * width];
             byte[]? valid = buffers?.Valid;
             bool validityReady = false;
@@ -173,34 +180,8 @@ internal static partial class RelationalOps
                             .CopyTo(data.AsSpan(position * width));
                         if (validityReady) SetValidRange(valid!, position, batch.Length);
                     }
-                    if (typeof(TKey) == typeof(int) && batch.Column(rightKeys[0]) is Int32Array { NullCount: 0 } intKeys)
-                    {
-                        var keyValues = intKeys.Values;
-                        var typedTails = (Dictionary<int, int>)(object)tails;
-                        for (int row = 0; row < batch.Length; row++, position++)
-                        {
-                            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(typedTails, keyValues[row], out bool present);
-                            if (present) { next[position] = next[tail]; next[tail] = position; }
-                            else next[position] = position;
-                            tail = position;
-                            if (!complete) CopyNullablePayload(values, row, position, width, data, ref valid, ref validityReady, ref nulls, count);
-                        }
-                    }
-                    else if (typeof(TKey) == typeof(long) && batch.Column(rightKeys[0]) is Int64Array { NullCount: 0 } longKeys)
-                    {
-                        var keyValues = longKeys.Values;
-                        var typedTails = (Dictionary<long, int>)(object)tails;
-                        for (int row = 0; row < batch.Length; row++, position++)
-                        {
-                            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(typedTails, keyValues[row], out bool present);
-                            if (present) { next[position] = next[tail]; next[tail] = position; }
-                            else next[position] = position;
-                            tail = position;
-                            if (!complete) CopyNullablePayload(values, row, position, width, data, ref valid, ref validityReady, ref nulls, count);
-                        }
-                    }
+                    if (complete && batch.Column(rightKeys[0]) is PrimitiveArray<TKey> { NullCount: 0 } keys)
+                        IndexValues(tails, keys.Values, ref next, ref position);
                     else
                     {
                         var reader = new JoinKeyBatch<TKey>(batch, rightKeys, null);
@@ -209,14 +190,7 @@ internal static partial class RelationalOps
                             if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
                             if (!reader.TryRead(row, out var key))
                                 throw new InvalidDataException("Null key in inner join build partition.");
-                            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(tails, key, out bool present);
-                            if (present)
-                            {
-                                next[position] = next[tail];
-                                next[tail] = position;
-                            }
-                            else next[position] = position;
-                            tail = position;
+                            IndexValue(tails, key, position, ref next);
                             if (!complete) CopyNullablePayload(values, row, position, width, data, ref valid, ref validityReady, ref nulls, count);
                         }
                     }
@@ -226,6 +200,45 @@ internal static partial class RelationalOps
             return ArrowArrayFactory.BuildArray(new ArrayData(right[columns[0]].DataType, count, nulls, 0,
                 [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(valid!.AsMemory(0, (count + 7) / 8)),
                  new ArrowBuffer(data.AsMemory(0, count * width))]));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        void IndexValues<TKey>(Dictionary<TKey, int> tails, ReadOnlySpan<TKey> keys, ref int[]? next, ref int position)
+            where TKey : struct, IEquatable<TKey>
+        {
+            for (int row = 0; row < keys.Length; row++, position++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                IndexValue(tails, keys[row], position, ref next);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void IndexValue<TKey>(Dictionary<TKey, int> tails, TKey key, int position, ref int[]? next)
+            where TKey : struct, IEquatable<TKey>
+        {
+            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(tails, key, out bool present);
+            if (present)
+            {
+                // Before the first duplicate every row is its own circular list.
+                // Recreate that prefix even when the previous partition had links.
+                next ??= InitializeLinks(position);
+                next[position] = next[tail];
+                next[tail] = position;
+            }
+            else if (next is not null) next[position] = position;
+            tail = position;
+        }
+
+        int[] InitializeLinks(int position)
+        {
+            var links = buffers?.Links ?? new int[count];
+            for (int i = 0; i < position; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                links[i] = i;
+            }
+            return links;
         }
     }
 
