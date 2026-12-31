@@ -6,6 +6,31 @@ namespace RePark.Tests;
 public sealed partial class DirectPairReductionTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void NullFreeWindowsCheckTheRetainedPrefixAndLateDisorder(bool reverse, bool regress)
+    {
+        // Bind emits sliced 17-row chunks. Move from a full null-key page
+        // to the smallest signed key and cross several partial spill pages.
+        var rows = Enumerable.Range(0, 611).Select(i =>
+        {
+            long? key = i < 17 ? null : long.MinValue + (i - 17) / 5;
+            return reverse ? new Row(i % 3, key) : new Row(key, i % 3);
+        }).ToArray();
+        if (regress) rows[^1] = rows[17];
+        int[] keys = [reverse ? 1 : 0];
+        var options = SpillOptions;
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(rows, PairSchema(!reverse, reverse), keys, options, m => metrics = m));
+        Assert.Equal(Expected(rows, keys), result);
+        Assert.True(metrics!.SpillRuns > 0);
+        Assert.Equal(!regress, metrics.ReplayedPairRows > 0);
+        AssertClean(metrics, options);
+    }
+
+    [Theory]
     [InlineData(4096, false)]
     [InlineData(4096, true)]
     [InlineData(64, false)]

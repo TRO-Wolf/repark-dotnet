@@ -33,6 +33,24 @@ internal static partial class RelationalOps
                 var valueData = valueColumn.Values.Slice(start, length);
                 bool keyNulls = keyColumn.NullCount != 0, valueNulls = valueColumn.NullCount != 0;
                 long? previous = count == 0 ? null : buffer[count - 1].Key;
+                if (!keyNulls && !valueNulls && length > 0)
+                {
+                    // A retained null prefix sorts before every non-null key,
+                    // including the minimum signed value. An empty prefix does
+                    // not establish a second group.
+                    long last = previous ?? long.CreateChecked(keyData[0]);
+                    if (count != 0 && !previous.HasValue) multipleKeys = true;
+                    for (int row = 0; row < length; row++)
+                    {
+                        if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                        long key = long.CreateChecked(keyData[row]);
+                        clustered &= last <= key;
+                        multipleKeys |= last < key;
+                        buffer[count + row] = new Pair(key, long.CreateChecked(valueData[row]));
+                        last = key;
+                    }
+                    return;
+                }
                 for (int row = 0; row < length; row++)
                 {
                     if ((row & 1023) == 0 && row > 0) token.ThrowIfCancellationRequested();
