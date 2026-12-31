@@ -274,6 +274,32 @@ public sealed partial class PairDecimalGroupTests
         AssertCleanSpill(metrics);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompactCountWindowsPreserveSparseTailsAndPartialPages(bool countFirst)
+    {
+        const int size = 4096;
+        // A full carry spans several IPC pages. The sparse tail switches to
+        // head comparisons with completed groups still in the output page.
+        var rows = Enumerable.Range(0, size * 9).Select(i =>
+        {
+            int slot = i % size;
+            long key = slot < 3100 ? (long)int.MinValue + slot : int.MaxValue - (size - 1L - slot) * 8192;
+            Int128? amount = slot % 17 == 0 || i / size == 5 ? null : slot % 2 == 0 ? int.MaxValue : int.MinValue;
+            return ((long?)key, (long?)null, amount);
+        }).ToArray();
+        Write(true, false, rows);
+        var options = SpillOptions with { BatchSize = 1537, MaxStateRows = size, MaxMemoryBytes = 32 << 20 };
+        QueryMetrics? metrics = null;
+        var expected = SumCount(options with { BatchDecimalExpressions = false }, _ => { }, countFirst);
+        var actual = SumCount(options, m => metrics = m, countFirst);
+        Assert.True(QueryEngine.SchemaMatches(expected.Schema, actual.Schema));
+        Assert.Equal(Read(expected), Read(actual));
+        Assert.Equal(10, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
     [Fact]
     public void CompactCountsReduceSpillEvenAcrossConsolidation()
     {

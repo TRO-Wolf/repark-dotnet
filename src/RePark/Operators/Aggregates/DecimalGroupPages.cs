@@ -173,6 +173,39 @@ internal static partial class RelationalOps
                 }
             }
 
+            // Each run has one immutable physical schema and sorts null keys
+            // first. A non-null first page therefore excludes null keys later.
+            internal bool CanMergeRange => left32 is not null && leftNoNulls && low32 is not null &&
+                (count8 is not null || count32 is not null);
+
+            [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+            internal long AddRange(long first, Span<GroupSum> slots, CancellationToken token)
+            {
+                while (HasBatch)
+                {
+                    var keys = left32!.Values;
+                    var amounts = low32!.Values;
+                    var small = count8 is null ? default : count8.Values;
+                    var counts = count32 is null ? default : count32.Values;
+                    for (; Index < Length; Index++)
+                    {
+                        long key = keys[Index];
+                        long offset = key - first;
+                        if (offset >= slots.Length) return key;
+                        ref var group = ref slots[(int)offset];
+                        if (group.Key.Valid == 0) group = new(new DecimalPairKey(key, 0, 3));
+                        // Private partials have count zero exactly for null sums.
+                        // At most FanIn Int32 amounts contribute to each total.
+                        int count = small.IsEmpty ? counts[Index] : small[Index];
+                        if (count == 0) continue;
+                        group.Present = checked(group.Present + count);
+                        group.Total.Low += amounts[Index];
+                    }
+                    Load(token);
+                }
+                return long.MaxValue;
+            }
+
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal byte ReadSingleKey(out long key)
             {

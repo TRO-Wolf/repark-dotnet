@@ -318,11 +318,67 @@ internal static partial class RelationalOps
             }
         }
 
+        // Use unfilled output slots as a direct index. Consuming each run
+        // once per window avoids comparing every head for every output key.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private int MergeRange(RunCursor[] readers, Span<GroupSum> slots, ref long first)
+        {
+            slots.Clear();
+            long next = long.MaxValue;
+            foreach (var reader in readers)
+            {
+                token.ThrowIfCancellationRequested();
+                next = Math.Min(next, reader.AddRange(first, slots, token));
+            }
+            first = next;
+            int used = 0;
+            for (int i = 0; i < slots.Length; i++)
+            {
+                ref var group = ref slots[i];
+                if (group.Key.Valid == 0) continue;
+                group.Total.High = group.Total.Low < 0 ? -1 : 0;
+                slots[used++] = group;
+            }
+            return used;
+        }
+
         // Single-key sums often have one partial in nearly every run.
         // Consume all matching heads and select the next key in one pass.
         private IEnumerable<SortPage> MergeCounts(RunCursor[] readers, GroupSum[] groups, Schema schema,
             ResourceAccount memory)
         {
+            int used = 0;
+            if (groups.Length >= 512 && readers.All(reader => reader.CanMergeRange))
+            {
+                long first = long.MaxValue;
+                foreach (var reader in readers)
+                {
+                    reader.ReadSingleKey(out long key);
+                    first = Math.Min(first, key);
+                }
+                while (first != long.MaxValue)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int length = Math.Min(1024, groups.Length - used);
+                    int added = MergeRange(readers, groups.AsSpan(used, length), ref first);
+                    used += added;
+                    if (used == groups.Length)
+                    {
+                        foreach (var page in Pages(groups, used, used, schema, memory)) yield return page;
+                        used = 0;
+                    }
+                    // Finish sparse tails with the ordinary head comparison.
+                    // It appends to any partial page so frame sizes stay fixed.
+                    if (length >= 128 && added * 4 < length) break;
+                }
+                if (first == long.MaxValue)
+                {
+                    if (used > 0)
+                        foreach (var page in Pages(groups, used, groups.Length, schema, memory)) yield return page;
+                    yield break;
+                }
+            }
+
             int n = readers.Length;
             var states = new byte[n]; // 0 = exhausted, 1 = null key, 2 = non-null key
             var keys = new long[n];
@@ -340,7 +396,6 @@ internal static partial class RelationalOps
                     bestKey = k;
                 }
             }
-            int used = 0;
             while (bestState != 0)
             {
                 if ((used & 1023) == 0) token.ThrowIfCancellationRequested();
