@@ -283,6 +283,35 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         AssertClean(scalar, options);
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(255)]
+    [InlineData(256)]
+    [InlineData(511)]
+    [InlineData(768)]
+    public void IndexedReplayAppendsConsecutiveBlocksAndPreservesGaps(int miss)
+    {
+        const int size = 8192, length = 831;
+        var key = new Field("k", Int32Type.Default, false);
+        Write("right", new Schema([key, new Field("v", Int64Type.Default, false)], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, size)).Build(),
+            new Int64Array.Builder().AppendRange(Enumerable.Range(0, size).Select(i => long.MaxValue - i)).Build());
+
+        // Keep every probe in one partition. Three full blocks and a tail
+        // share a frame, including the first complete block after a gap.
+        var rows = Enumerable.Range(0, length).ToArray();
+        Write("left", new Schema([key, new Field("position", Int32Type.Default, false)], null),
+            new Int32Array.Builder().AppendRange(rows.Select(i => i == miss ? size : 8 * i)).Build(),
+            new Int32Array.Builder().AppendRange(rows).Build());
+
+        QueryMetrics? metrics = null;
+        var actual = Snapshot(Bind("inner", ReplayOptions, m => metrics = m));
+        Assert.Equal(rows.Where(i => i != miss).Select(i => $"{8 * i}|{i}|{long.MaxValue - 8 * i}"), actual);
+        Assert.Equal(size / 8, metrics!.IndexedJoinBuildRows);
+        Assert.Equal(length, metrics.BatchJoinProbeRows);
+        AssertClean(metrics, ReplayOptions);
+    }
+
     private EngineOptions ReplayOptions => Options with
     {
         BatchSize = 1024, MaxStateRows = 4096, MaxMemoryBytes = 32 << 20, RuntimeJoinFilters = false

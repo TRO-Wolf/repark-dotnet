@@ -156,25 +156,31 @@ internal static partial class RelationalOps
 
         // One resolved block, one build row per key. Check every handle
         // before changing the selection so a miss can replay this same block.
-        internal bool TryAppendComplete(RecordBatch batch, JoinBatchProbe<int> lookup)
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal bool TryAppendComplete(RecordBatch batch, int first, JoinBatchProbe<int> lookup)
         {
-            int count = batch.Length;
-            if (count is < 32 or > 256 || count > options.BatchSize || fixedPayloadBytes < 0 || rows.Count != 0) return false;
+            int count = lookup.End - first;
+            if (count is < 32 or > 256 || count > options.BatchSize - rows.Count || fixedPayloadBytes < 0) return false;
             Span<int> handles = stackalloc int[count];
             for (int i = 0; i < count; i++)
-                if (!lookup.TryGetValue(i, out handles[i])) return false;
+                if (!lookup.TryGetValue(first + i, out handles[i])) return false;
 
             // Use the same final capacity, row charges and frame target as
             // AppendCore. Leave split pages and tight budgets to that path.
-            var sizer = RetainedSize.RowSizer.Create(batch);
+            if (!hasProbeSizer)
+            {
+                probeSizer = RetainedSize.RowSizer.Create(batch);
+                hasProbeSizer = true;
+            }
             long bytes = count * (32 + 8L * rightColumns.Length + fixedPayloadBytes);
             long target = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 8, 1, 1024 * 1024);
             for (int i = 0; i < count; i++)
             {
-                bytes = checked(bytes + sizer.Row(batch, i));
+                bytes = checked(bytes + probeSizer.Row(batch, first + i));
                 if (bytes > target - memory.HeldBytes) return false;
             }
-            int capacity = Math.Min(options.BatchSize, (int)BitOperations.RoundUpToPowerOf2((uint)count));
+            int capacity = (int)Math.Min((uint)options.BatchSize,
+                BitOperations.RoundUpToPowerOf2((uint)(rows.Count + count)));
             long growth = capacity > rows.Capacity ? SelectionGrowth(capacity) : 0;
             if (bytes + growth > target - memory.HeldBytes || !memory.TryReserve(bytes + growth)) return false;
             if (growth > 0)
@@ -182,7 +188,8 @@ internal static partial class RelationalOps
                 rows.Capacity = payloadRows!.Capacity = capacity;
                 selectionBytes += growth;
             }
-            for (int i = 0; i < count; i++) rows.Add(i);
+            if (contiguous && rows.Count != 0 && rows[^1] + 1 != first) contiguous = false;
+            for (int i = 0; i < count; i++) rows.Add(first + i);
             payloadRows!.AddRange(handles);
             return true;
         }

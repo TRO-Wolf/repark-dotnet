@@ -138,8 +138,12 @@ internal static partial class RelationalOps
                         {
                             lookup.Read(batch, leftKeys[0], row);
                             if (lookup.AllMisses) { row = lookup.End - 1; continue; }
-                            if (row == 0 && onBufferedBuild is null && tails.Count == count &&
-                                lookup.End == batch.Length && selected.TryAppendComplete(batch, lookup)) break;
+                            if (onBufferedBuild is null && tails.Count == count &&
+                                selected.TryAppendComplete(batch, row, lookup))
+                            {
+                                row = lookup.End - 1;
+                                continue;
+                            }
                         }
                         if (!lookup.TryGetNextValue(ref row, out tail)) continue;
                     }
