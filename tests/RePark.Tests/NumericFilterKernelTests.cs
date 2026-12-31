@@ -159,6 +159,9 @@ public sealed class NumericFilterKernelTests
         const string gate = "day >= DATE '1970-01-01'";
         foreach (string predicate in new[] { "d < -0.015BD", "d <= 0", "0.05BD >= d", "d > 1",
             "d = 0.015BD", "d != 0.015BD", "d >= -0.05BD AND d <= 0.07BD",
+            "d <= 0.07BD AND d >= -0.05BD", "d >= 0.05BD AND d <= 0.05BD",
+            "d >= 0.07BD AND d <= 0.05BD", "d >= 0.015BD AND d <= 0.07BD",
+            "d >= -999999999999999999999999999999999999.99BD AND d <= 999999999999999999999999999999999999.99BD",
             "d < 99999999999999999999999999999999999999BD" })
         {
             MatchesScalar(input, Expression($"{gate} AND {predicate}"));
@@ -390,10 +393,13 @@ public sealed class NumericFilterKernelTests
         const string overflowing = "d * 99999999999999999999999999999999999999BD > 0BD";
         MatchesScalar(input, Expression($"d < 0BD AND ({overflowing})"), supported: false);
         MatchesScalar(input, Expression($"d >= 0BD OR ({overflowing})"), supported: false);
+        MatchesScalar(input, Expression($"d < 0BD AND ({overflowing}) AND d >= 1BD AND d <= 3BD"), supported: false);
         foreach (bool enabled in new[] { false, true })
         {
             var expression = Expression($"d >= 0BD AND ({overflowing})");
             Assert.Throws<OverflowException>(() => Select(input, expression, enabled, out _));
+            var emptyRange = Expression($"({overflowing}) AND d >= 3BD AND d <= 1BD");
+            Assert.Throws<OverflowException>(() => Select(input, emptyRange, enabled, out _));
         }
     }
 }

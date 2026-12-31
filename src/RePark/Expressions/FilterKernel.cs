@@ -95,7 +95,15 @@ internal static partial class FilterKernel
             EvaluateMask? typed = op is "eq" or "ne" or "or" ? StringMask(node, schema) : null;
             if (op is "like" or "startsWith" or "endsWith" or "contains") typed = StringSearch(node, schema, op);
             if (op is "in" or "between") typed = MembershipMask(node, schema);
-            if (typed is null && op == "and") typed = NumericRangeMask(node, schema);
+            if (op == "and")
+            {
+                if (TryDecimalRange(node, schema, out var range))
+                {
+                    if (TryMask(range.Prefix, schema, batchPredicates, ref extended) is not { } prefix) return null;
+                    typed = DecimalRangeMask(prefix, range.Index, range.Minimum, range.Maximum);
+                }
+                else typed = NumericRangeMask(node, schema);
+            }
             if (typed is null && op is "eq" or "ne" or "lt" or "le" or "gt" or "ge")
                 typed = NumericMask(node, schema);
             if (typed is not null)
