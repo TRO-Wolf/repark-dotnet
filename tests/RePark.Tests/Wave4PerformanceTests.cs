@@ -53,6 +53,48 @@ public sealed class Wave4PerformanceTests : IDisposable
         Assert.Equal(general, fast);
     }
 
+    [Theory]
+    [InlineData("left_semi", true)]
+    [InlineData("left_anti", false)]
+    [InlineData("inner", true)]
+    public void LeftBuildNarrowsOnlyTheSelectedRightKeysAndAcceptsAnOrdinaryTail(string mode, bool wide)
+    {
+        long min = wide ? long.MinValue : int.MinValue;
+        using var leftBatch = BuildBatch([null, 0, 7, min, 7, 42], wide, includePayload: true);
+        using var rightBatch = BuildBatch([99, null, min, 7, 0, 13], wide, includePayload: false);
+        var left = new Relation(leftBatch.Schema, _ => [CloneBatch(leftBatch)])
+        {
+            Estimate = _ => new RelationEstimate(6, 1024, ExactRows: true, Source: "test")
+        };
+        int reads = 0;
+        var right = new Relation(rightBatch.Schema, _ => throw new InvalidOperationException("Expected a filtered scan."))
+        {
+            UniqueKey = mode == "inner" ? 0 : null,
+            Estimate = _ => new RelationEstimate(100_000, 800_000, ExactRows: false, Source: "test"),
+            ReadProbe = ReadSelected
+        };
+        var opts = new EngineOptions(BatchSize: 512, MaxMemoryBytes: 64L << 20, MaxStateRows: 8192,
+            SpillDirectory: Spill) { RuntimeJoinFilters = true };
+        var actual = CollectAll(Join(mode, left, right, opts), opts);
+        Assert.Equal(1, reads);
+        Assert.Equal(mode == "left_anti" ? new long[] { 0, 5 } : [1, 2, 3, 4],
+            actual.Select(row => row.Payload));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
+
+        IEnumerable<RecordBatch> ReadSelected(ProbeSelection probe, CancellationToken ct)
+        {
+            reads++;
+            // Predicate excluded row 3. Drop misses, preserve order and
+            // respect both the Arrow offset and the active selection length.
+            using var sliced = ArrowArrayFactory.SliceShared(rightBatch.Column(0), 1, 5);
+            int[] indices = [0, 1, 3, 4, 2];
+            int count = probe.Select(sliced, indices, 4, ct);
+            Assert.Equal(new[] { 1, 3 }, indices[..count]);
+            yield return new RecordBatch(rightBatch.Schema, [ArrowValues.Gather(sliced, indices.AsSpan(0, count), ct)], count);
+            yield return BuildBatch([7], wide, includePayload: false);
+        }
+    }
+
     [Fact]
     public void LeftBuiltExistenceJoinHandlesEmptyInputsAndAllNullLeftWithoutReadingRight()
     {

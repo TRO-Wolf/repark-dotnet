@@ -154,7 +154,13 @@ internal static partial class RelationalOps
             bool wide = right.Schema[rightKey].DataType is Int64Type;
             if (state.KeyMap.DistinctCount > 0)
             {
-                foreach (var batch in right.Read(ct))
+                // A total filter can drop definite misses before gathering the
+                // selected key column. Only emitted batches may mark left keys,
+                // including when the source falls back to its ordinary reader.
+                var input = options.RuntimeJoinFilters && right.ReadProbe is { } readProbe
+                    ? readProbe(new ProbeSelection(rightKey, state.KeyMap.SelectCandidates), ct)
+                    : right.Read(ct);
+                foreach (var batch in input)
                 {
                     using (batch)
                     {
@@ -319,6 +325,28 @@ internal static partial class RelationalOps
                 memory.Release(nextBytes);
                 throw;
             }
+        }
+
+        internal int SelectCandidates(IArrowArray column, int[] rows, int count, CancellationToken ct) =>
+            column is Int64Array longs ? Select(longs, rows, count, ct) : Select((Int32Array)column, rows, count, ct);
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private int Select<TKey>(PrimitiveArray<TKey> column, int[] rows, int count, CancellationToken ct)
+            where TKey : unmanaged, IBinaryInteger<TKey>
+        {
+            var values = column.Values;
+            bool nullable = column.NullCount != 0;
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                int row = rows[i];
+                if (nullable && !column.IsValid(row)) continue;
+                long key = long.CreateChecked(values[row]);
+                if (key == 0 ? hasZero : keys.Length != 0 && ContainsNonZero(key))
+                    rows[kept++] = row;
+            }
+            return kept;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
