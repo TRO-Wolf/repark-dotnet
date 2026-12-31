@@ -126,6 +126,27 @@ public sealed class DecimalReductionTests : IDisposable
         Assert.Equal(0, counters!.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void SmallDecimalBatchesCarryAHighLimbAcrossNullsAndOppositeSigns(int batchSize)
+    {
+        Int128 large = (Int128)Wide;
+        Int128?[] amounts = [large, null, large, 17, null, null, -3, large,
+            null, -large, 7, -large, null, -large, 2, null, -11];
+        Write(amounts.Select(value => (1, value)).ToArray());
+        QueryMetrics? counters = null;
+        var relation = QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(
+            "SELECT count(amount) AS n,sum(amount) AS s,avg(amount) AS a FROM t")),
+            new Dictionary<string, string> { ["t"] = InputPath }, new EngineOptions(BatchSize: batchSize),
+            m => counters = m);
+        using var result = Assert.Single(relation.Read(default));
+        Assert.Equal(Expected(amounts), Read(result, 0, 0));
+        Assert.Equal(0, counters!.CurrentMemoryBytes);
+        Assert.Equal(0, counters.CurrentSpillBytes);
+    }
+
     [Fact]
     public void ScalarGroupsAndMaskedSplitsKeepWideTotalsIndependent()
     {

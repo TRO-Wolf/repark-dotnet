@@ -565,7 +565,17 @@ internal static partial class RelationalOps
         private void AddDecimals(Decimal128Array input, int start, int end, CancellationToken ct, ResourceAccount memory)
         {
             var current = DecimalTotal();
-            SetDecimalTotal(DecimalReduction.Sum(input, start, end, current.Low, current.High, ct), memory);
+            // A selective input can produce only a handful of rows per
+            // batch. Keep these on the precompiled scalar path. Commit the
+            // widened total once, just like the block reducer.
+            if (end - start <= 8)
+            {
+                ct.ThrowIfCancellationRequested();
+                for (int row = start; row < end; row++)
+                    if (DecimalMath.Read(input, row) is { } value) current.Add(value);
+            }
+            else current = DecimalReduction.Sum(input, start, end, current.Low, current.High, ct);
+            SetDecimalTotal(current, memory);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
