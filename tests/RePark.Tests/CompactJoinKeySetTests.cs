@@ -155,6 +155,33 @@ public sealed class CompactJoinKeySetTests
         Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrefixIncludesSkippedNullsAndDuplicatesButStopsBeforeTheRefusedRow(bool wide)
+    {
+        var options = new EngineOptions(MaxStateRows: 2, MaxMemoryBytes: 1 << 20);
+        using var resources = new Resources(options);
+        using var source = wide
+            ? (IArrowArray)new Int64Array.Builder().Append(9).AppendNull().Append(long.MinValue).Append(0)
+                .AppendNull().Append(0).Append(long.MaxValue).Append(3).Build()
+            : new Int32Array.Builder().Append(9).AppendNull().Append(int.MinValue).Append(0)
+                .AppendNull().Append(0).Append(int.MaxValue).Append(3).Build();
+        using var column = ArrowArrayFactory.SliceShared(source, 1, 7);
+        using (var set = new CompactJoinKeySet(options, allowDuplicates: true))
+        {
+            Assert.Throws<OperationCanceledException>(() => set.AddPrefix(column, new CancellationToken(true)));
+            Assert.Equal(0, set.Count);
+            Assert.Equal(5, set.AddPrefix(column, default));
+            Assert.Equal(2, set.Count);
+            Assert.True(set.Contains(wide ? long.MinValue : int.MinValue));
+            Assert.True(set.Contains(0));
+            Assert.False(set.Contains(wide ? long.MaxValue : int.MaxValue));
+            Assert.False(set.Contains(3));
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
     [Fact]
     public void ReplayHintCanBeRefusedWithoutLosingTheIncrementalPath()
     {

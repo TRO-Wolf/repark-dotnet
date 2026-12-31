@@ -1,3 +1,5 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 
@@ -19,14 +21,8 @@ internal static partial class RelationalOps
             {
                 if (batch.Length > remaining) throw new InvalidDataException("Unexpected join partition length.");
                 remaining -= batch.Length;
-                var keys = batch.Column(0);
-                for (int row = 0; row < batch.Length; row++)
-                {
-                    if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                    if (IntegerKey(keys, row) is not long value)
-                        throw new InvalidDataException("Null key in inner join build partition.");
-                    CollectionsMarshal.GetValueRefOrAddDefault(counts, value, out _)++;
-                }
+                if (batch.Column(0) is Int64Array longs) CountKeys(longs, counts, ct);
+                else CountKeys((Int32Array)batch.Column(0), counts, ct);
             }
         }
         if (remaining != 0) throw new InvalidDataException("Incomplete join partition.");
@@ -45,6 +41,21 @@ internal static partial class RelationalOps
                     if (output.Append(owner, row, null) is { } selected) yield return selected;
             }
             if (output.Drain(owner) is { } last) yield return last;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void CountKeys<TKey>(PrimitiveArray<TKey> column, Dictionary<long, int> counts, CancellationToken ct)
+        where TKey : unmanaged, IBinaryInteger<TKey>
+    {
+        var values = column.Values;
+        bool nullable = column.NullCount != 0;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+            if (nullable && !column.IsValid(row))
+                throw new InvalidDataException("Null key in inner join build partition.");
+            CollectionsMarshal.GetValueRefOrAddDefault(counts, long.CreateChecked(values[row]), out _)++;
         }
     }
 

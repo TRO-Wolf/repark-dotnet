@@ -46,11 +46,20 @@ internal sealed class CompactJoinKeySet : IDisposable
             if (required is > InitialCapacity and <= MaximumCapacity)
                 Grow(0, token, (int)BitOperations.RoundUpToPowerOf2((uint)required));
         }
+        return AddPrefix(column, token) == column.Length;
+    }
+
+    // Include skipped nulls in the consumed prefix. The first refused
+    // row belongs to the overflow stream and must be replayed exactly once.
+    internal int AddPrefix(IArrowArray column, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        token.ThrowIfCancellationRequested();
         return column is Int64Array longs ? AddValues(longs, token) : AddValues((Int32Array)column, token);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool AddValues<T>(PrimitiveArray<T> column, CancellationToken token)
+    private int AddValues<T>(PrimitiveArray<T> column, CancellationToken token)
         where T : unmanaged, IBinaryInteger<T>
     {
         var values = column.Values;
@@ -59,9 +68,9 @@ internal sealed class CompactJoinKeySet : IDisposable
         {
             if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
             if (nullable && !column.IsValid(row)) continue;
-            if (!TryAdd(long.CreateChecked(values[row]), token)) return false;
+            if (!TryAdd(long.CreateChecked(values[row]), token)) return row;
         }
-        return true;
+        return values.Length;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
