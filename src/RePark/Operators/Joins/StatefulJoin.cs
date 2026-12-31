@@ -560,6 +560,7 @@ internal static partial class RelationalOps
 
                         var activeProbe = batchProbe?.CanRead(batch) == true ? batchProbe : null;
                         var reader = new JoinKeyBatch<TKey>(batch, probeKeys, readKey);
+                        var bitsetKeys = bitset is null ? null : (PrimitiveArray<TKey>)batch.Column(probeKeys[0]);
                         for (int i = 0; i < batch.Length; i++)
                         {
                             if ((i & 1023) == 0)
@@ -569,12 +570,15 @@ internal static partial class RelationalOps
                                 activeProbe.Read(batch, probeKeys[0], i);
                                 if (activeProbe.AllMisses) { i = activeProbe.End - 1; continue; }
                             }
+                            if (bitset is not null)
+                            {
+                                i = bitset.NextCandidate(bitsetKeys!, i, ct);
+                                if (i == batch.Length) break;
+                            }
                             int matchId = -1;
                             bool found = activeProbe is not null
                                 ? activeProbe.TryGetNextValue(ref i, out matchId)
-                                : reader.TryRead(i, out var key) &&
-                                    (bitset is null || bitset.Contains(key)) &&
-                                    lookup.TryGetValue(key, out matchId);
+                                : reader.TryRead(i, out var key) && lookup.TryGetValue(key, out matchId);
                             if (found)
                             {
                                 int first = hasDuplicates ? buildEntries[matchId].Next : -1;

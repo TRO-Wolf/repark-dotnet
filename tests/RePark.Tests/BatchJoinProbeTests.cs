@@ -137,6 +137,36 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         static string Text(string side, int i) => i % 5 == 0 ? "null" : $"界𝄞{side}{i}";
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void SparseBitsetSkipsMissesWithoutDroppingDuplicateOutputs(bool wide, bool buffered)
+    {
+        // Too sparse for the direct map, small enough for the exact bitset.
+        long min = wide ? long.MinValue : int.MinValue;
+        long max = wide ? long.MaxValue : int.MaxValue;
+        long?[] build = [.. Enumerable.Range(0, 1024).Select(i => (long?)(min + 257L * i)),
+            .. Enumerable.Repeat<long?>(min, 513)];
+        long?[] probe = [.. Enumerable.Repeat<long?>(min + 1, 2050), null, max, min, min,
+            min + 257, null, build[1023], min + 257L * 1024, .. Enumerable.Repeat<long?>(max, 1100)];
+        Write("right", wide, build);
+        Write("left", wide, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: build.Length,
+            MaxMemoryBytes: 8 << 20, SpillDirectory: buffered ? Spill : null)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? control = null, metrics = null;
+        var expected = Snapshot(Bind(options with { BatchJoinProbe = false }, m => control = m));
+        var actual = Snapshot(Bind(options, m => metrics = m));
+        Assert.Equal(2 * 514 + 2, actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.Equal(buffered ? build.Length : 0, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertClean(control, options);
+        AssertClean(metrics, options);
+    }
+
     public static IEnumerable<object[]> ProbeCases =>
         from wide in new[] { false, true }
         from path in new[] { "hash", "resident", "disk", "replay" }

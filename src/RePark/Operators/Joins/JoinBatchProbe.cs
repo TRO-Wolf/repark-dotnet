@@ -282,6 +282,21 @@ internal static partial class RelationalOps
             return total;
         }
 
+        // Skip misses in a tight typed loop. Only matching positions need
+        // to resume the join iterator for lookup, duplicate expansion and output.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int NextCandidate(PrimitiveArray<TKey> keys, int start, CancellationToken ct)
+        {
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            for (int i = start; i < values.Length; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if ((!nullable || keys.IsValid(i)) && Contains(values[i])) return i;
+            }
+            return values.Length;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool Contains(TKey key)
         {
