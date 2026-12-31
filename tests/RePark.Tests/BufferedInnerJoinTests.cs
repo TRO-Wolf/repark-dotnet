@@ -539,11 +539,15 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Theory]
+    [InlineData(32_768, 8, -1, 0)]
+    [InlineData(32_768, 8, 2500, 4)]
+    [InlineData(16_384, 16, -1, 0)]
+    [InlineData(16_384, 16, 2500, 3)]
     [InlineData(22_528, 32, 0, 4)]
     [InlineData(32_768, 24, 0, 6)]
     [InlineData(22_528, 32, -1, 0)]
     [InlineData(32_768, 24, 2500, 4)]
-    public void LargeDateLookupPacksSlicedProbeWithinRowLimit(int limit, int partitions, int longRow, int saved)
+    public void DateLookupPacksSlicedProbeWithinRowLimit(int limit, int partitions, int longRow, int saved)
     {
         // Use UTF-8 byte lengths at both sides of the 32-byte cutoff.
         // An oversized value redirects its entire batch and every later one.
@@ -554,10 +558,14 @@ public sealed class BufferedInnerJoinTests : IDisposable
             2 => new string('é', 16),
             _ => $"行{i}"
         };
-        const int pageRows = 140_000;
+        int pageRows = partitions <= 16 ? 40_000 : 140_000;
         // Cross a page boundary in every partition when staging stays active.
         int probeRows = longRow < 0 ? 30_000 : 7500;
-        var options = Options with { BatchSize = 8192, MaxStateRows = limit, MaxMemoryBytes = 64 << 20 };
+        var options = Options with
+        {
+            BatchSize = 8192, MaxStateRows = limit, MaxMemoryBytes = 64 << 20,
+            ExecutionParallelism = 4, ParquetParallelism = 4
+        };
         var seen = new bool[4, probeRows];
         int matches = 0;
         foreach (var batch in Run(options, pageRows: pageRows, exactBuild: true, unknownProbe: true,
@@ -583,6 +591,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Assert.Equal(4 * probeRows, matches);
         Assert.Equal(partitions, Assert.Single(metrics!.SpillJoinDecisions).SpillPartitions);
         Assert.Equal(saved, metrics.JoinProbeBatchesSaved);
+        Assert.Equal(partitions >= 24 || longRow < 0, metrics.ReusedJoinIndexRows > 0);
         Clean(options);
     }
 

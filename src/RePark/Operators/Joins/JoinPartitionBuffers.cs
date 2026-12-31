@@ -108,7 +108,9 @@ internal static partial class RelationalOps
             bool reserved = false;
             try
             {
-                long bufferBudget = Math.Min((textColumn < 0 ? 4L : 2L) << 20, staging.AvailableBytes / 16);
+                // Scale text staging with fan-out, up to 2 MiB in total.
+                long bufferLimit = textColumn < 0 ? 4L << 20 : Math.Min(2L << 20, count * (64L << 10));
+                long bufferBudget = Math.Min(bufferLimit, staging.AvailableBytes / 16);
                 long overhead = 128L * colCount + (textColumn < 0 ? 0 : sizeof(int));
                 long perPartAvail = bufferBudget / count - overhead;
                 if (perPartAvail <= colCount) return null;

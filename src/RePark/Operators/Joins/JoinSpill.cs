@@ -62,16 +62,22 @@ internal static partial class RelationalOps
         else
         {
             using var probe = new JoinPartitions(left.Schema, options, layout, forceSpill: true);
+            bool stagedText = false;
             if (mode == JoinMode.Inner && probe.CanPackProbe())
-                probe.StagePackedProbe(left, leftKeys, build.Filter, ct);
+            {
+                bool dateLookup = rightKeys.Length == 1 && rightColumns.Length == 1 &&
+                    right.Schema[rightKeys[0]].DataType is Int32Type or Int64Type &&
+                    right.Schema[rightColumns[0]].DataType is Date32Type;
+                stagedText = probe.StagePackedProbe(left, leftKeys, build.Filter, ct, dateLookup);
+            }
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
-            // Replay is sequential even with multiple scan workers. Smaller
-            // parallel builds regressed with reuse. Share the index only for
-            // large date layouts or consistently oversized partitions.
+            // Replay is sequential even with multiple scan workers. Reuse
+            // the index on smaller date layouts only for probes that stayed
+            // on direct text staging. Keep the usual limits after fallback.
             bool reusePayload = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
-                layout.IsLargeDateLookup || build.RowCounts.Min() > StandardPayloadIndexLimit;
+                layout.IsLargeDateLookup || stagedText || build.RowCounts.Min() > StandardPayloadIndexLimit;
             using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
             PayloadReplayBuffers? buffers = null;
             Dictionary<long, int>? counts = null;

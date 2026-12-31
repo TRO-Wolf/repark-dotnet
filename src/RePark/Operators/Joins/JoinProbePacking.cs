@@ -13,17 +13,19 @@ internal static partial class RelationalOps
             options.MaxStateRows >= 4096 && memory.AvailableBytes >= 4L << 20 &&
             schema.FieldsList.All(f => ArrowValues.IsSupported(f.DataType) && f.DataType is not NullType);
 
-        internal void StagePackedProbe(Relation input, int[] keys, JoinRuntimeFilter? filter, CancellationToken ct)
+        // Return true only when direct text staging handled every nonempty batch.
+        internal bool StagePackedProbe(Relation input, int[] keys, JoinRuntimeFilter? filter, CancellationToken ct,
+            bool dateLookup)
         {
             using var retained = QueryResources.Current.MemoryAccount("Join probe packing");
             int limit = Math.Min(4096, Math.Min(options.BatchSize, options.MaxStateRows / 8));
             var pending = new List<RecordBatch>();
             var tracker = new RetainedSize.BatchTracker();
             int rows = 0;
-            // At high fan-out each packed input can still produce dozens
-            // of small string pages. Stage directly across input boundaries
-            // while a bounded short-string buffer is available.
-            bool direct = layout.IsLargeDateLookup && schema.FieldsList.Any(f => f.DataType is StringType);
+            // Stage date lookup probes across input boundaries while a
+            // bounded short-string buffer is available. Avoid concatenating
+            // batches only to split them by partition again.
+            bool direct = dateLookup && schema.FieldsList.Any(f => f.DataType is StringType);
             try
             {
                 foreach (var batch in input.Read(ct))
@@ -75,6 +77,7 @@ internal static partial class RelationalOps
                 }
                 Drain();
                 CompleteRuns(ct);
+                return direct && fixedChecked;
             }
             finally { Release(); }
 
