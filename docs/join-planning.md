@@ -93,6 +93,8 @@ For a spilled input with one or two Int32 or Int64 keys, the [partition reader](
 
 The [fixed-width partition writer](../src/RePark/Operators/Joins/JoinPartitionBuffers.cs) reads each column at its Arrow offset and copies selected rows before releasing the source batch. An all-null input column contributes only null slots. The [sliced date tests](../tests/RePark.Tests/BufferedInnerJoinTests.cs) cover full, mixed and all-null inputs in one join.
 
+When the first column is the sole join key and the batch has no nulls, the writer can stage an Int32 or Int64 key and up to one fixed-width payload directly. It binds the Arrow spans once per batch. This path requires no active probe filter. It updates any build filter, preserves validity bits when an earlier batch contained nulls and shares the ordinary page limits and byte accounting. See the [staging CPU measurements](../tools/benchmarks/integer-staging-and-resident-filter.md#stage-cpu).
+
 The memory estimate for replay includes the same boxed values and key arrays as scalar staging. A batch can reuse a single payload estimate only when all columns have a supported fixed width and no nulls. Otherwise each selected row is charged separately.
 
 `integerJoinPartitionRows` counts selected rows routed by this reader on both sides. It is a subset of `arrowJoinPartitionRows`. Neither counter includes the initial scalar buffer or rejected probes. Rows already staged count even if a later page write fails. Set `arrow_join_spill=False` to exercise scalar spill and compare the complete output. Both counters are zero in that mode.
