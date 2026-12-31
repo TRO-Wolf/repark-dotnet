@@ -214,6 +214,46 @@ public sealed class CompactJoinKeySetTests
         Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(long.MinValue)]
+    [InlineData(17)]
+    public void PresizedReplayRejectsDuplicatesAcrossSlicesWithoutCorruptingPrefix(long duplicate)
+    {
+        var options = new EngineOptions(MaxStateRows: 128, MaxMemoryBytes: 1 << 20);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options))
+        {
+            using var narrow = new Int32Array.Builder().Append(3).Append(17).Append(0).Append(3).Build();
+            using var first = (Int32Array)narrow.Slice(1, 2);
+            Assert.True(set.TryAddReplay(first, 128, default));
+            long charge = set.HeldBytes;
+            using var wide = new Int64Array.Builder().Append(17).Append(long.MinValue)
+                .Append(long.MaxValue).Append(duplicate).Append(23).Build();
+            using var second = (Int64Array)wide.Slice(1, 4);
+            Assert.Throws<InvalidOperationException>(() => set.TryAddReplay(second, 128, default));
+            Assert.Equal([long.MinValue, 0L, 17L, long.MaxValue], set.Keys().Order());
+            Assert.Equal(4, set.Count);
+            Assert.Equal(charge, set.HeldBytes);
+            Assert.False(set.Contains(3));
+            Assert.False(set.Contains(23));
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void OversizedReplayFrameStopsAtTheRowLimitEvenWithSpareSlots()
+    {
+        var options = new EngineOptions(MaxStateRows: 25, MaxMemoryBytes: 1 << 20);
+        using var resources = new Resources(options);
+        using var set = new CompactJoinKeySet(options);
+        using var input = new Int32Array.Builder().AppendRange(Enumerable.Range(1, 26)).Build();
+        Assert.False(set.TryAddReplay(input, 25, default));
+        Assert.Equal(25, set.Count);
+        Assert.False(set.Contains(26));
+        Assert.Throws<InvalidOperationException>(() => set.TryAddReplay(input, 25, default));
+    }
+
     [Fact]
     public void ReplayHintCanBeRefusedWithoutLosingTheIncrementalPath()
     {

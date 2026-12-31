@@ -260,6 +260,8 @@ A partition of proven unique integer keys may fit in memory even when the whole 
 
 For a proven-unique partition, a row-count hint can pre-size the [compact table](../src/RePark/Operators/Joins/CompactJoinKeySet.cs). Hints for 4,096 through 32,768 slots can borrow a cleared array from the shared .NET pool after the normal reservation succeeds. The rental must match the exact slot count. Otherwise it goes back and the set allocates the requested capacity. Growth or disposal returns the cleared array. The resource account covers the live table. The runtime pool can retain idle arrays after the query completes. See the [Q21 replay measurements](../tools/benchmarks/replay-tables-and-fixed-width-gathers.md#q21-compact-replay).
 
+A non-null replay batch can insert directly when all rows fit both the remaining row limit and the current table at three-quarter load. The check assumes every incoming key needs a slot. Zero still has its own flag. A repeated key still fails the uniqueness check. Nullable batches and batches that might need growth use the incremental path.
+
 `compactReplayBuildRows` and `compactReplayProbeRows` count keys and probes processed by successful compact replays. These counters cover only sets with a uniqueness proof.
 
 A spilled inner join with one Int32 or Int64 build key and no payload can also [count matches per key](../src/RePark/Operators/Joins/CompactJoinReplay.cs) without a uniqueness proof. Every duplicate produces another copy of the same probe row. The engine builds the complete count dictionary before reading any probe row, preserves probe order within each partition and gathers independent Arrow output. `countedReplayBuildRows` counts build rows represented by the dictionary, including duplicates.

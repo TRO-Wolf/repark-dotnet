@@ -47,7 +47,42 @@ internal sealed class CompactJoinKeySet : IDisposable
             if (required is > InitialCapacity and <= MaximumCapacity)
                 Grow(0, token, (int)BitOperations.RoundUpToPowerOf2((uint)required));
         }
+        // Prove the entire frame fits before skipping the incremental growth
+        // checks. A hint alone does not guarantee capacity (including zero).
+        if (!allowDuplicates && !allowBitmap && column.NullCount == 0 &&
+            column.Length <= maxRows - Count &&
+            column.Length <= keys.Length * 3L / 4 - Count + (hasZero ? 1 : 0))
+        {
+            if (column is Int64Array longs) AddReplayValues(longs, token);
+            else AddReplayValues((Int32Array)column, token);
+            return true;
+        }
         return AddPrefix(column, token) == column.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void AddReplayValues<T>(PrimitiveArray<T> column, CancellationToken token)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        var table = keys;
+        var values = column.Values;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            long key = long.CreateChecked(values[row]);
+            if (key == 0)
+            {
+                if (hasZero) throw new InvalidOperationException("Compact join build keys must be unique.");
+                hasZero = true;
+            }
+            else
+            {
+                int slot = FindSlot(table, key, token);
+                if (table[slot] != 0) throw new InvalidOperationException("Compact join build keys must be unique.");
+                table[slot] = key;
+            }
+            Count++;
+        }
     }
 
     // Include skipped nulls in the consumed prefix. The first refused
