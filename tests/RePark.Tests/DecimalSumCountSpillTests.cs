@@ -300,6 +300,36 @@ public sealed partial class PairDecimalGroupTests
         AssertCleanSpill(metrics);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompactPagesMergeByteAndIntCountsWithIndependentNulls(bool countFirst)
+    {
+        // Alternate 255 and 256 non-null amounts for the null key. Each
+        // private run also has all-null sums, zeros and a short last page.
+        const int size = 767;
+        var rows = new (long? A, long? B, Int128? Value)[3 * size];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int slot = i % size;
+            rows[i] = slot < 255 + (i / size % 2) ? (null, null, -1)
+                : (slot, null, slot % 9 == 0 ? null : slot % 5 - 2);
+        }
+        Write(true, false, rows);
+        var options = SpillOptions with { BatchSize = 73, MaxStateRows = size, MaxMemoryBytes = 32 << 20 };
+        QueryMetrics? metrics = null;
+        var expected = SumCount(options with { BatchDecimalExpressions = false }, _ => { }, countFirst);
+        var candidate = SumCount(options, m => metrics = m, countFirst);
+        Assert.True(QueryEngine.SchemaMatches(expected.Schema, candidate.Schema));
+        var actual = Read(candidate);
+        Assert.Equal(Read(expected), actual);
+        Assert.Equal(countFirst ? "|766|-766" : "|-766|766", actual[0]);
+        Assert.Contains(countFirst ? "261|0|" : "261||0", actual);
+        Assert.Contains(countFirst ? "257|3|0" : "257|0|3", actual);
+        Assert.Equal(3, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
     [Fact]
     public void CompactCountsReduceSpillEvenAcrossConsolidation()
     {

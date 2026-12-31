@@ -315,19 +315,25 @@ internal static partial class RelationalOps
                 byte[]? payload = null;
                 try
                 {
-                    // Private compact pages use three Int32-sized slots.
-                    // A byte count uses only the prefix of its slot.
-                    // Their synchronous IPC writer consumes and disposes each
-                    // batch before requesting another. Output pages may escape.
-                    if (ReferenceEquals(schema, compactKeys) || ReferenceEquals(schema, byteCounts))
+                    // Only the synchronous IPC writer can borrow a pooled
+                    // payload. Output pages may escape this iterator.
+                    RecordBatch batch;
+                    if (ReferenceEquals(schema, byteCounts))
                     {
-                        int size = 3 * sizeof(int) * length;
-                        // Even after pool rounding this fits the page charge.
-                        payload = ArrayPool<byte>.Shared.Rent(size);
-                        payload.AsSpan(0, size).Clear(); // Keep null payloads zero.
+                        payload = ArrayPool<byte>.Shared.Rent(checked((2 * sizeof(int) + 1) * length));
+                        batch = BuildByteCountPage(rows.AsSpan(start, length), schema, payload);
                     }
-                    var batch = BatchViews.Build(schema, length, column =>
-                        BuildColumn(rows, start, length, schema, column, payload));
+                    else
+                    {
+                        if (ReferenceEquals(schema, compactKeys))
+                        {
+                            int size = checked(3 * sizeof(int) * length);
+                            payload = ArrayPool<byte>.Shared.Rent(size);
+                            payload.AsSpan(0, size).Clear(); // Keep null payloads zero.
+                        }
+                        batch = BatchViews.Build(schema, length, column =>
+                            BuildColumn(rows, start, length, schema, column, payload));
+                    }
                     yield return new SortPage(batch, bytes);
                 }
                 finally
@@ -338,22 +344,64 @@ internal static partial class RelationalOps
             }
         }
 
+        // Visit the row buffer once. Keep the Int32 columns aligned, and
+        // overwrite every byte exposed to the writer, including null slots.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private RecordBatch BuildByteCountPage(ReadOnlySpan<GroupSum> rows, Schema schema, byte[] payload)
+        {
+            int length = rows.Length;
+            int size = length * sizeof(int);
+            var keyData = payload.AsMemory(0, size);
+            var sumData = payload.AsMemory(size, size);
+            var countData = payload.AsMemory(2 * size, length);
+            var keys = MemoryMarshal.Cast<byte, int>(keyData.Span);
+            var sums = MemoryMarshal.Cast<byte, int>(sumData.Span);
+            var counts = countData.Span;
+            byte[]? keyValid = null, sumValid = null;
+            int nullKeys = 0, nullSums = 0;
+            for (int i = 0; i < length; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                ref readonly var group = ref rows[i];
+                if ((group.Key.Valid & 1) == 0)
+                {
+                    keyValid ??= InitValidity(length, i);
+                    nullKeys++;
+                    keys[i] = 0;
+                }
+                else
+                {
+                    if (keyValid is not null) SetBit(keyValid, i);
+                    keys[i] = checked((int)group.Key.Left);
+                }
+                counts[i] = checked((byte)group.Present);
+                if (group.Present == 0)
+                {
+                    sumValid ??= InitValidity(length, i);
+                    nullSums++;
+                    sums[i] = 0;
+                }
+                else
+                {
+                    if (sumValid is not null) SetBit(sumValid, i);
+                    sums[i] = checked((int)group.Total.Low);
+                }
+            }
+            return BatchViews.Build(schema, length, column => column switch
+            {
+                0 => new Int32Array(new ArrowBuffer(keyData),
+                    keyValid is null ? ArrowBuffer.Empty : new ArrowBuffer(keyValid), length, nullKeys, 0),
+                1 => new UInt8Array(new ArrowBuffer(countData), ArrowBuffer.Empty, length, 0, 0),
+                _ => new Int32Array(new ArrowBuffer(sumData),
+                    sumValid is null ? ArrowBuffer.Empty : new ArrowBuffer(sumValid), length, nullSums, 0)
+            });
+        }
+
         private IArrowArray BuildColumn(GroupSum[] rows, int start, int length, Schema schema, int column,
             byte[]? payload)
         {
             if (schema[column].DataType is Decimal128Type target)
                 return BuildDecimalColumn(rows, start, length, target);
-
-            if (schema[column].DataType is UInt8Type)
-            {
-                var counts = payload!.AsMemory(length * sizeof(int), length);
-                for (int i = 0; i < length; i++)
-                {
-                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                    counts.Span[i] = checked((byte)rows[start + i].Present);
-                }
-                return new UInt8Array(new ArrowBuffer(counts), ArrowBuffer.Empty, length, 0, 0);
-            }
 
             bool count = WithCount && column == (ReferenceEquals(schema, output) ? countColumn : 1);
             int kind = count ? 5 : column;
