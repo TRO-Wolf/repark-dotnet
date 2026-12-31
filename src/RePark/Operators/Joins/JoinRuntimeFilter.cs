@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace RePark;
 
 internal static partial class RelationalOps
@@ -52,6 +54,9 @@ internal static partial class RelationalOps
             if (!key.HasNull) AddHash(key.GetHashCode());
         }
 
+        // Spill builds often finish before the JIT can promote these loops.
+        // Keep both integer mixes in the optimized four-bit probe.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal void AddHash(int hashCode)
         {
             var (hash, step) = Hashes(hashCode);
@@ -64,6 +69,7 @@ internal static partial class RelationalOps
 
         internal bool MayContain(GroupKey key) => MayContainHash(key.GetHashCode(), key.HasNull);
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal bool MayContainHash(int hashCode, bool hasNull)
         {
             probeRows++;
@@ -85,6 +91,7 @@ internal static partial class RelationalOps
             return false;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static (uint Hash, uint Step) Hashes(int hashCode)
         {
             // Reuse GroupKey's equality-compatible hash rather than hashing raw
@@ -93,6 +100,7 @@ internal static partial class RelationalOps
             return (Mix(value), Mix(value ^ 0x9e3779b9U) | 1U);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static uint Mix(uint value)
         {
             value ^= value >> 16;

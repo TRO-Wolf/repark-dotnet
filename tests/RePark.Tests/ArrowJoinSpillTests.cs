@@ -312,6 +312,48 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         AssertClean(metrics, ReplayOptions);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IntegerStagingKeepsValidityWhenLaterBatchesContainNoNulls(bool wide)
+    {
+        const int length = 8192, block = 1024;
+        var key = new Field("k", wide ? Int64Type.Default : Int32Type.Default, false);
+        var schema = new Schema([key, new Field("v", Int64Type.Default, true)], null);
+        IArrowArray Keys(int start, int count) => wide
+            ? new Int64Array.Builder().AppendRange(Enumerable.Range(start, count).Select(i => (long)i)).Build()
+            : new Int32Array.Builder().AppendRange(Enumerable.Range(start, count)).Build();
+
+        // Each page adds 128 values per partition. A null starts a validity
+        // bitmap before the following null-free pages take the typed path.
+        using (var stream = File.Create(Path.Combine(root.FullName, "right.arrows")))
+        using (var writer = new ArrowStreamWriter(stream, schema))
+        {
+            writer.WriteStart();
+            for (int start = 0; start < length; start += block)
+            {
+                var payload = new Int64Array.Builder();
+                for (int i = start; i < start + block; i++)
+                    if (i == 5 * block + 7) payload.AppendNull();
+                    else payload.Append(long.MinValue + i);
+                using var batch = new RecordBatch(schema, [Keys(start, block), payload.Build()], block);
+                writer.WriteRecordBatch(batch);
+            }
+            writer.WriteEnd();
+        }
+        Write("left", new Schema([key], null), Keys(0, length));
+        QueryMetrics? actual = null, reference = null;
+        var expected = Snapshot(Bind("inner", ReplayOptions with { ArrowJoinSpill = false }, m => reference = m));
+        var result = Snapshot(Bind("inner", ReplayOptions, m => actual = m));
+        Assert.Equal(expected, result);
+        Assert.Equal(length, result.Count);
+        Assert.Single(result, row => row.EndsWith("|null", StringComparison.Ordinal));
+        Assert.Equal(length, actual!.IndexedJoinBuildRows);
+        Assert.Equal(actual.ArrowJoinPartitionRows, actual.IntegerJoinPartitionRows);
+        AssertClean(actual, ReplayOptions);
+        AssertClean(reference, ReplayOptions);
+    }
+
     private EngineOptions ReplayOptions => Options with
     {
         BatchSize = 1024, MaxStateRows = 4096, MaxMemoryBytes = 32 << 20, RuntimeJoinFilters = false

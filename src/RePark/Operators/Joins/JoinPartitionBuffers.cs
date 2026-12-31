@@ -160,8 +160,91 @@ internal static partial class RelationalOps
             return new StringArray(new ArrayData(StringType.Default, rows, nullCount, 0, [validity, offsets, values]));
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal void StageBatch(RecordBatch batch, int first, int[] keys, bool keepNulls,
+            JoinRuntimeFilter? probeFilter, JoinRuntimeFilter? buildFilter, JoinPartitionLayout layout,
+            SpillWorkspace.RunWriter?[] writers, SpillWorkspace files, long[] rowCounts, long[] estimatedBytes,
+            CancellationToken ct, bool firstAccepted)
+        {
+            // A single integer key and at most one fixed-width payload have
+            // constant row charges on null-free input. Bind their buffers once.
+            if (probeFilter is null && keys is [0] && textColumn < 0 && colCount <= 2 &&
+                batch.Column(0).NullCount == 0 && (colCount == 1 || batch.Column(1).NullCount == 0))
+            {
+                if (batch.Column(0) is Int64Array wide)
+                {
+                    StageInteger(wide.Values, batch, first, buildFilter, layout, writers, files, rowCounts, estimatedBytes, ct);
+                    return;
+                }
+                if (batch.Column(0) is Int32Array narrow)
+                {
+                    StageInteger(narrow.Values, batch, first, buildFilter, layout, writers, files, rowCounts, estimatedBytes, ct);
+                    return;
+                }
+            }
+            StageGeneral(batch, first, keys, keepNulls, probeFilter, buildFilter, layout,
+                writers, files, rowCounts, estimatedBytes, ct, firstAccepted);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private void StageInteger<T>(ReadOnlySpan<T> keys, RecordBatch batch, int first, JoinRuntimeFilter? filter,
+            JoinPartitionLayout layout, SpillWorkspace.RunWriter?[] writers, SpillWorkspace files, long[] rowCounts,
+            long[] estimatedBytes, CancellationToken ct) where T : unmanaged
+        {
+            int width = colCount == 1 ? 0 : widths[1];
+            var payload = width == 0 ? default : batch.Column(1).Data.Buffers[1].Span
+                .Slice(batch.Column(1).Offset * width, batch.Length * width);
+            long bytes = JoinRowBytes(fullRowRetained, RetainedSize.BoxedPrimitiveBytes);
+            long delta = FrameRowBytes(bytes);
+            int row = first;
+            try
+            {
+                for (; row < batch.Length; row++)
+                {
+                    if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    T key = keys[row];
+                    int hash = key.GetHashCode();
+                    int p = layout.Partition(hash);
+                    int dst = NextSlot(p, delta, writers, files, ct);
+                    MemoryMarshal.Write(data[p][0].AsSpan(dst * Unsafe.SizeOf<T>()), in key);
+                    // A previous batch may have started a validity bitmap.
+                    if (nulls[p][0] != 0) valid[p][0]![dst >> 3] |= (byte)(1 << (dst & 7));
+                    if (width != 0)
+                    {
+                        payload.Slice(row * width, width).CopyTo(data[p][1].AsSpan(dst * width));
+                        if (nulls[p][1] != 0) valid[p][1]![dst >> 3] |= (byte)(1 << (dst & 7));
+                    }
+                    CommitSlot(p, dst, bytes, delta, hash, filter, rowCounts, estimatedBytes);
+                }
+            }
+            finally
+            {
+                QueryResources.Current.RecordArrowJoinSpill(row - first, 0, row - first);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int NextSlot(int p, long delta, SpillWorkspace.RunWriter?[] writers, SpillWorkspace files,
+            CancellationToken ct)
+        {
+            int dst = counts[p];
+            if (dst < capacity && (dst == 0 || delta <= pageTarget - frames[p])) return dst;
+            FlushPartition(p, writers, files, ct);
+            return 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void CommitSlot(int p, int dst, long bytes, long delta, int hash, JoinRuntimeFilter? filter,
+            long[] rowCounts, long[] estimatedBytes)
+        {
+            counts[p] = dst + 1;
+            frames[p] = checked((frames[p] == 0 ? header : frames[p]) + delta);
+            filter?.AddHash(hash);
+            rowCounts[p]++;
+            estimatedBytes[p] = checked(estimatedBytes[p] + bytes + ReplayEntryBytes);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private void StageGeneral(RecordBatch batch, int first, int[] keys, bool keepNulls,
             JoinRuntimeFilter? probeFilter, JoinRuntimeFilter? buildFilter, JoinPartitionLayout layout,
             SpillWorkspace.RunWriter?[] writers, SpillWorkspace files, long[] rowCounts, long[] estimatedBytes,
             CancellationToken ct, bool firstAccepted)
@@ -247,12 +330,7 @@ internal static partial class RelationalOps
                     long bytes = JoinRowBytes(rowRetained, keyPayload);
                     long delta = FrameRowBytes(bytes);
                     int p = layout.Partition(hash);
-                    int dst = counts[p];
-                    if (dst == capacity || (dst > 0 && delta > pageTarget - frames[p]))
-                    {
-                        FlushPartition(p, writers, files, ct);
-                        dst = 0;
-                    }
+                    int dst = NextSlot(p, delta, writers, files, ct);
 
                     var pData = data[p];
                     var pValid = valid[p];
@@ -291,11 +369,7 @@ internal static partial class RelationalOps
                         }
                     }
 
-                    counts[p] = dst + 1;
-                    frames[p] = checked((frames[p] == 0 ? header : frames[p]) + delta);
-                    if (!hasNull) buildFilter?.AddHash(hash);
-                    rowCounts[p]++;
-                    estimatedBytes[p] = checked(estimatedBytes[p] + bytes + ReplayEntryBytes);
+                    CommitSlot(p, dst, bytes, delta, hash, hasNull ? null : buildFilter, rowCounts, estimatedBytes);
                     staged++;
                 }
             }
