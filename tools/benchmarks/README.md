@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [resident join and worker latency study](resident-joins-and-worker-latency.md) isolates Q7 selection costs, checks Q21 through 96 calls and reports startup and full-suite regressions alongside the warm gains.
+
 The [worker, join replay and serial regression study](worker-pair-buffers-and-replay.md) compares 48-call Q21 sessions, separates Q9 frame reading from selection and output, and retests Q13–Q15 against two earlier builds.
 
 The [clustered sorting and lookup batch measurements](clustered-sort-and-lookup-batches.md) cover Q21 worker lifetime and sort CPU, Q10 key copying, Q9 probe batches and the memory and latency trade-offs in both execution orders.
