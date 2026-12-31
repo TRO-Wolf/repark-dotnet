@@ -32,10 +32,13 @@ public sealed class FilteredParquetQueueTests
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public void ShortWideScansPreservePruningOrderAndOwnership(bool filtered, bool cancel)
+    [InlineData(true, false, 3)]
+    [InlineData(true, true, 3)]
+    [InlineData(false, false, 3)]
+    [InlineData(true, false, 8)]
+    [InlineData(true, true, 8)]
+    [InlineData(false, false, 8)]
+    public void WideScansPreservePruningOrderAndOwnership(bool filtered, bool cancel, int groups)
     {
         const int size = 8192, rows = size + 3;
         string path = Path.GetTempFileName();
@@ -43,7 +46,7 @@ public sealed class FilteredParquetQueueTests
         {
             using (var writer = new FileWriter(path, Wide))
             {
-                for (int group = 0; group < 3; group++)
+                for (int group = 0; group < groups; group++)
                 {
                     var ids = Enumerable.Range(group * rows, rows);
                     Int64Array Values() => new Int64Array.Builder().AppendRange(ids.Select(i => (long)i)).Build();
@@ -78,18 +81,33 @@ public sealed class FilteredParquetQueueTests
                     Assert.Equal(Enumerable.Range(next, batch.Length), ((Int32Array)batch.Column(0)).Values.ToArray());
                     next += batch.Length;
                 }
-                Assert.Equal(3 * rows, next);
+                Assert.Equal(groups * rows, next);
             }
             reader.Dispose();
             Assert.Equal(Enumerable.Range(start, first.Length), ((Int32Array)first.Column(0)).Values.ToArray());
             Assert.True(first.Column(1).IsNull(0));
-            Assert.Equal(filtered ? 1 : 3, metrics!.MaxParquetReadersPerScan);
+            Assert.Equal(groups == 8 ? 4 : filtered ? 1 : 3, metrics!.MaxParquetReadersPerScan);
             Assert.Equal(filtered ? 1 : 0, metrics.ParquetRowGroupsSkipped);
-            if (filtered) Assert.Equal(0, metrics.ParquetQueuedBatches);
+            if (filtered && groups == 3) Assert.Equal(0, metrics.ParquetQueuedBatches);
+            if (groups == 8) Assert.InRange(metrics.PeakParquetQueuedBatches, 1, 8);
             Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
             Assert.Equal(0, metrics.CurrentMemoryBytes);
         }
         finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void WideReadAheadRequiresTwoGroupsPerReaderAndOneBatchOfHeadroom()
+    {
+        const int batch = 8192;
+        const long budget = batch * 32L * 4 * 32;
+        Assert.Equal(batch * 32, ParquetScan.WideSlotBytes(Wide, batch, 4, 8, budget));
+        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch, 4, 8, budget - 1));
+        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch, 4, 7, budget));
+        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch, 1, 8, budget));
+        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch - 1, 4, 8, budget));
+        Assert.Equal(0, ParquetScan.WideSlotBytes(Schema, batch, 4, 8, budget));
+        Assert.Equal(1 << 20, ParquetScan.WideSlotBytes(Wide, batch, 4, 8, long.MaxValue));
     }
 
     [Fact]

@@ -190,6 +190,10 @@ internal sealed class ParquetParallelScan : IDisposable
     // its group, using at most 1/32 of scan headroom across all extra slots.
     // As in GroupDecodeSize, this bounds scan payload, not operator state.
     private const int ExtraSlots = 3;
+    internal readonly record struct ReadAhead(int Slots, int Bytes)
+    {
+        internal static ReadAhead Filtered(int bytes) => bytes > 0 ? new(ExtraSlots, bytes) : default;
+    }
 
     internal static int FilterSlotBytes(Schema schema, int batchSize, int parallelism, long available)
     {
@@ -217,7 +221,7 @@ internal sealed class ParquetParallelScan : IDisposable
     // The driver consumes each job completely before yielding from the next.
     // Workers never access thread-local resources.
     internal IEnumerable<RecordBatch> Read(IEnumerator<ParquetGroup> groups, int[] columns,
-        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, int slotBytes = 0)
+        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, ReadAhead ahead = default)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = new Queue<Job>(parallelism);
@@ -301,7 +305,7 @@ internal sealed class ParquetParallelScan : IDisposable
 
         void Start(FileReader reader)
         {
-            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null,
+            var job = new Job(reader, runs.Current, columns, ahead, resources.ParquetDecoder is not null,
                 resources.ParquetQueue, cancel.Token);
             pending.Enqueue(job);
         }
@@ -316,12 +320,12 @@ internal sealed class ParquetParallelScan : IDisposable
         private readonly ParquetDecoderProfile? profile;
         private readonly ParquetQueueProfile? queueProfile;
 
-        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, bool profiling,
+        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, ReadAhead ahead, bool profiling,
             ParquetQueueProfile? queueProfile, CancellationToken token)
         {
             profile = profiling ? new() : null;
             this.queueProfile = queueProfile;
-            int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
+            int capacity = 1 + ahead.Slots;
             Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
                 new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
             Reader = reader;
@@ -345,7 +349,7 @@ internal sealed class ParquetParallelScan : IDisposable
                             TaskCompletionSource? consumed = null;
                             try
                             {
-                                if (slotBytes > 0 && !FitsSlot(batch, slotBytes))
+                                if (ahead.Slots > 0 && !FitsSlot(batch, ahead.Bytes))
                                     consumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
                                 bool written = queueProfile is null
                                     ? Batches.Writer.TryWrite((batch, consumed))
