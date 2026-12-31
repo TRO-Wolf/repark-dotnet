@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [compact replay and short filter study](compact-frames-and-short-filters.md) measures Q21 replay CPU, Q9 allocation over different session lengths, Q17 first actions and serial Q19. It includes 22-query comparisons in both orders and an unchanged-wheel control.
+
 The [replay and overflow routing study](replay-and-overflow-routing.md) measures Q21 counted replay, Q17 calls 49–96 and spill, and Q9 probe staging at 24 and 32 partitions. It includes the short sweep regressions and their longer checks.
 
 The [dense decimal grouping and streamed frame study](dense-sums-and-streamed-frames.md) isolates Q17 admission and Arrow output, checks Q21 across 96 profiles and explains why the Q9 reader experiment was reverted.
