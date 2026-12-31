@@ -268,7 +268,13 @@ public static partial class QueryEngine
         if (HasNestedAccess(root)) return null;
         string operation = isProject ? "project" : "aggregate";
         string sourceOp = leafOp.ValueEquals("iceberg"u8) ? "iceberg" : leafOp.ValueEquals("snapshot"u8) ? "snapshot" : "parquet";
+        return BindComputedScanStages(root, operation, sourceOp, sources, options, icebergDeletes, stage, getExtraVirtuals);
+    }
 
+    private static Relation? BindComputedScanStages(JsonElement root, string operation, string sourceOp,
+        IReadOnlyDictionary<string, string> sources, EngineOptions options, IcebergDeletePlan icebergDeletes,
+        Func<Relation, string, Relation>? stage, Func<HashSet<string>?>? getExtraVirtuals)
+    {
         if (operation == "project")
         {
             var rootCols = root.GetProperty("columns");

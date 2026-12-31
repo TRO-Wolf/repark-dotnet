@@ -44,6 +44,24 @@ public static partial class QueryEngine
                 _ => false
             })) return null;
 
+        return BindNestedProjectionStages(root, operation, stages, source, sources, options, icebergDeletes);
+
+        static bool HasStar(JsonElement columns) => columns.EnumerateArray().Any(column => column.TryGetProperty("star", out _));
+        static bool HasAccess(JsonElement expression) => expression.ValueKind switch
+        {
+            JsonValueKind.Array => expression.EnumerateArray().Any(HasAccess),
+            JsonValueKind.Object => expression.TryGetProperty("op", out var op) &&
+                op.GetString() is "getField" or "getItem" or "get" or "element_at" or "try_element_at" or "inline" or "inline_outer" ||
+                expression.EnumerateObject().Any(property => HasAccess(property.Value)),
+            _ => false
+        };
+    }
+
+    // Keep schema binding and rewriting off the JIT path for flat scans.
+    private static Relation? BindNestedProjectionStages(JsonElement root, string operation,
+        List<JsonElement> stages, JsonElement source, IReadOnlyDictionary<string, string> sources,
+        EngineOptions options, IcebergDeletePlan icebergDeletes)
+    {
         // Every expression in the innermost projection must bind, including
         // unused aliases. Unreferenced source roots need no Arrow conversion.
         var metadataRoots = new HashSet<string>(StringComparer.Ordinal);
@@ -266,7 +284,6 @@ public static partial class QueryEngine
             _ => throw new InvalidOperationException("Unknown nested projection stage.")
         };
 
-        static bool HasStar(JsonElement columns) => columns.EnumerateArray().Any(column => column.TryGetProperty("star", out _));
         static bool Inline(JsonElement expression) => IsGenerator(expression) &&
             expression.GetProperty("op").GetString() is "inline" or "inline_outer";
         static JsonElement? InlineAliases(JsonElement columns, Schema original, Schema narrowed)
@@ -293,13 +310,5 @@ public static partial class QueryEngine
         }
         static bool TotalAlias(JsonElement expression) => expression.GetPropertyCount() == 1 && expression.TryGetProperty("col", out _) ||
             expression.TryGetProperty("op", out var op) && op.GetString() == "getField" && TotalAlias(expression.GetProperty("arg"));
-        static bool HasAccess(JsonElement expression) => expression.ValueKind switch
-        {
-            JsonValueKind.Array => expression.EnumerateArray().Any(HasAccess),
-            JsonValueKind.Object => expression.TryGetProperty("op", out var op) &&
-                op.GetString() is "getField" or "getItem" or "get" or "element_at" or "try_element_at" or "inline" or "inline_outer" ||
-                expression.EnumerateObject().Any(property => HasAccess(property.Value)),
-            _ => false
-        };
     }
 }
