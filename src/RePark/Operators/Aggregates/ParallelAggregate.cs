@@ -119,10 +119,10 @@ internal static partial class RelationalOps
             {
                 var parallel = new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = token };
                 int sum = metrics[0].Kind == AggregateKind.Sum ? 0 : 1;
-                // Repeated keys justified a larger resident table. Update the
-                // same shards in input order without routing lists or per-window
-                // tasks. Keep ordinary parallel routing for spill-heavy inputs.
-                bool sumCount = expanded && options.BatchDecimalExpressions && options.FuseMultiAggregate &&
+                // The same shards can be updated in input order. Skip building
+                // parallel routing lists after a window of mostly misses.
+                bool overflowHeavy = false;
+                bool sumCount = options.BatchDecimalExpressions && options.FuseMultiAggregate &&
                     metrics.Length == 2 && metrics[sum] is { Kind: AggregateKind.Sum, DecimalInput: not null } &&
                     metrics[1 - sum].Kind == AggregateKind.Count && metrics[0].Input == metrics[1].Input;
                 long resident = 0, overflow = 0;
@@ -135,7 +135,7 @@ internal static partial class RelationalOps
                         token.ThrowIfCancellationRequested();
                         int length = Math.Min(window, batch.Length - start);
                         int count = 0;
-                        if (sumCount && column.NullCount == 0 &&
+                        if (sumCount && (expanded || overflowHeavy) && column.NullCount == 0 &&
                             batch.Column(metrics[sum].Input) is Decimal128Array { NullCount: 0 } values)
                         {
                             count = column is Int64Array wide
@@ -156,6 +156,7 @@ internal static partial class RelationalOps
                             }
                         }
                         else count = ReduceShards(batch, column, start, length);
+                        overflowHeavy = count * 4 >= length * 3;
                         resident += length - count;
                         overflow += count;
                         if (count > 0)

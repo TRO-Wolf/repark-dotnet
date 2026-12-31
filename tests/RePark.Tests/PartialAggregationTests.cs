@@ -50,6 +50,59 @@ public sealed class PartialAggregationTests : IDisposable
         AssertClean(partial);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void OverflowHeavyWindowsReturnToParallelRoutingWithoutLosingResidentSums(
+        bool narrow, bool countFirst)
+    {
+        const int size = 4096;
+        Int128 large = Int128.Parse("90000000000000000000000000000000000000");
+        // Fill the shards, send mostly misses, then switch to resident hits.
+        // The same accumulator widens on a direct update and narrows again.
+        var rows = Enumerable.Range(0, size).Select(i => new Row(i, i == 0 ? large : i, null))
+            .Concat(Enumerable.Range(0, size).Select(i => new Row(i == 0 ? 0 : size + i, i == 0 ? large : -i, null)))
+            .Concat(Enumerable.Range(0, size).Select(i => new Row(i % 32, i == 0 ? -large : 0, null)))
+            .Concat(Enumerable.Range(0, size).Select(i => new Row(i == 1 ? null : i % 32,
+                i == 0 ? -large : i == 2 ? null : 0, null))).ToArray();
+        Write(rows, new Decimal128Type(38, 2), split: size, narrowKeys: narrow);
+        string sql = countFirst ? "SELECT k,count(amount) AS n,sum(amount) AS s FROM t GROUP BY k"
+            : "SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k";
+        var options = Options with { BatchSize = size, MaxStateRows = 4096, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = 4, AdaptiveAggregation = true };
+        List<(long? Key, Int128? Sum, long Count)> Run(bool fuse, out QueryMetrics receipt)
+        {
+            QueryMetrics? metrics = null;
+            var result = new List<(long?, Int128?, long)>();
+            foreach (var batch in Bind(sql, options with { FuseMultiAggregate = fuse }, m => metrics = m).Read(default))
+            {
+                using (batch)
+                {
+                    var keys = batch.Column(0);
+                    var sums = (Decimal128Array)batch.Column(countFirst ? 2 : 1);
+                    var counts = (Int64Array)batch.Column(countFirst ? 1 : 2);
+                    for (int row = 0; row < batch.Length; row++)
+                        result.Add((keys is Int32Array ints ? ints.GetValue(row) : ((Int64Array)keys).GetValue(row),
+                            sums.IsNull(row) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(row)),
+                            counts.GetValue(row)!.Value));
+                }
+            }
+            AssertClean(metrics);
+            receipt = metrics!;
+            return result;
+        }
+
+        var actual = Run(true, out var direct);
+        Assert.Equal(Run(false, out var ordinary), actual);
+        Assert.Contains((0L, (Int128)0, 258L), actual);
+        Assert.Equal(2 * size, direct.ParallelAggregateRows);
+        Assert.Equal(4 * size, ordinary.ParallelAggregateRows);
+        Assert.Equal(ordinary.AggregateOverflowRows, direct.AggregateOverflowRows);
+        Assert.True(direct.SpillRuns > 0);
+        // Disabling fusion also selects a different ordered spill encoding.
+        Assert.True(ordinary.SpillRuns > 0);
+    }
+
     [Fact]
     public void FrozenIntegerGroupsHandleDisjointPagesAndLateResidentHits()
     {
