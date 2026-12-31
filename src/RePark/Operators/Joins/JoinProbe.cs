@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -178,8 +179,46 @@ internal static partial class RelationalOps
         internal RecordBatch? AppendIndexed(BatchOwner owner, int row, int payloadRow) =>
             AppendCore(owner, row, null, payloadRow);
 
+        // One resolved block, one build row per key. Check every handle
+        // before changing the selection so a miss can replay this same block.
+        internal bool TryAppendComplete(RecordBatch batch, JoinBatchProbe<int> lookup)
+        {
+            int count = batch.Length;
+            if (count is < 32 or > 256 || count > options.BatchSize || fixedPayloadBytes < 0 || rows.Count != 0) return false;
+            Span<int> handles = stackalloc int[count];
+            for (int i = 0; i < count; i++)
+                if (!lookup.TryGetValue(i, out handles[i])) return false;
+
+            // Use the same final capacity, row charges and frame target as
+            // AppendCore. Leave split pages and tight budgets to that path.
+            var sizer = RetainedSize.RowSizer.Create(batch);
+            long bytes = count * (32 + 8L * rightColumns.Length + fixedPayloadBytes);
+            long target = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 8, 1, 1024 * 1024);
+            for (int i = 0; i < count; i++)
+            {
+                bytes = checked(bytes + sizer.Row(batch, i));
+                if (bytes > target - memory.HeldBytes) return false;
+            }
+            int capacity = Math.Min(options.BatchSize, (int)BitOperations.RoundUpToPowerOf2((uint)count));
+            long growth = capacity > rows.Capacity ? SelectionGrowth(capacity) : 0;
+            if (bytes + growth > target - memory.HeldBytes || !memory.TryReserve(bytes + growth)) return false;
+            if (growth > 0)
+            {
+                rows.Capacity = payloadRows!.Capacity = capacity;
+                selectionBytes += growth;
+            }
+            for (int i = 0; i < count; i++) rows.Add(i);
+            payloadRows!.AddRange(handles);
+            return true;
+        }
+
         internal RecordBatch? AppendReference(BatchOwner owner, int row, RowRef? reference) =>
             AppendCore(owner, row, null, -1, reference);
+
+        // A nullable Arrow reference stores a batch and two indices inline.
+        // Include the probe index, alignment and both list headers.
+        private long SelectionGrowth(int capacity) =>
+            (references is null ? 12L : 32L) * (capacity - rows.Capacity) + (rows.Capacity == 0 ? 112 : 0);
 
         private RecordBatch? AppendCore(BatchOwner owner, int row, JoinRow? match, int payloadRow,
             RowRef? reference = null)
@@ -210,10 +249,7 @@ internal static partial class RelationalOps
                 if (rows.Count == rows.Capacity)
                 {
                     int capacity = (int)Math.Min(options.BatchSize, Math.Max(4, rows.Capacity * 2L));
-                    // A nullable Arrow row reference holds a batch and two
-                    // indices inline. Allow for the probe index and alignment.
-                    long stride = references is null ? 12 : 32;
-                    long growth = stride * (capacity - rows.Capacity) + (rows.Capacity == 0 ? 112 : 0);
+                    long growth = SelectionGrowth(capacity);
                     memory.Reserve(growth);
                     rows.Capacity = capacity;
                     if (references is not null) references.Capacity = capacity;
@@ -263,9 +299,22 @@ internal static partial class RelationalOps
             IArrowArray BuildColumn(int column)
             {
                 if (column < leftWidth)
-                    return share
-                        ? ArrowArrayFactory.SliceShared(owner.Batch.Column(column), rows[0], rows.Count)
-                        : ArrowValues.Gather(owner.Batch.Column(column), CollectionsMarshal.AsSpan(rows), token);
+                {
+                    var probeColumn = owner.Batch.Column(column);
+                    if (share) return ArrowArrayFactory.SliceShared(probeColumn, rows[0], rows.Count);
+                    // The IPC cursor owns the frame. Copy contiguous fixed-width
+                    // values in bulk without retaining the cursor or its buffers.
+                    if (contiguous && !shareProbe && rows.Count is >= 32 and <= 4096 && probeColumn.NullCount == 0 &&
+                        IndexedPayloadWidth(owner.Batch.Schema, column) is > 0 and var width)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int offset = checked((probeColumn.Offset + rows[0]) * width);
+                        var data = probeColumn.Data.Buffers[1].Span.Slice(offset, rows.Count * width);
+                        return ArrowArrayFactory.BuildArray(new ArrayData(probeColumn.Data.DataType, rows.Count, 0, 0,
+                            [ArrowBuffer.Empty, new ArrowBuffer(data.ToArray())]));
+                    }
+                    return ArrowValues.Gather(probeColumn, CollectionsMarshal.AsSpan(rows), token);
+                }
                 if (payload is not null)
                     return ArrowValues.Gather(payload, CollectionsMarshal.AsSpan(payloadRows), token);
                 int source = rightColumns[column - leftWidth];

@@ -245,6 +245,44 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         writer.WriteEnd();
     }
 
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("miss")]
+    [InlineData("duplicate")]
+    [InlineData("null")]
+    public void IndexedBlocksOwnCompleteFramesAndFallBackOnLateChanges(string tail)
+    {
+        const int size = 8192;
+        var key = new Field("k", Int32Type.Default, false);
+        var build = Enumerable.Range(0, size).ToArray();
+        if (tail == "duplicate") build[^1] = 7;
+        var values = new Int64Array.Builder();
+        foreach (int i in Enumerable.Range(0, size))
+            if (tail == "null" && i == size - 1) values.AppendNull();
+            else values.Append(long.MinValue + i);
+        Write("right", new Schema([key, new Field("v", Int64Type.Default, true)], null),
+            new Int32Array.Builder().AppendRange(build).Build(), values.Build());
+
+        var probe = Enumerable.Range(0, 1536).ToArray();
+        probe[^1] = tail == "miss" ? size + 7 : size - 1;
+        Write("left", new Schema([key, new Field("tag", StringType.Default, true),
+                new Field("bits", DoubleType.Default, false)], null),
+            new Int32Array.Builder().AppendRange(probe).Build(),
+            new StringArray.Builder().AppendRange(probe.Select(i => i % 17 == 0 ? null : $"行{i}")).Build(),
+            new DoubleArray.Builder().AppendRange(probe.Select(i => BitConverter.Int64BitsToDouble(long.MinValue + i))).Build());
+
+        // Eight partitions give each full input page 64 probes per block.
+        var options = ReplayOptions with { BatchSize = 512 };
+        QueryMetrics? indexed = null, scalar = null;
+        var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
+        var actual = Snapshot(Bind("inner", options, m => indexed = m));
+        Assert.Equal(expected, actual);
+        Assert.Equal(size, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(probe.Length, indexed.BatchJoinProbeRows);
+        AssertClean(indexed, options);
+        AssertClean(scalar, options);
+    }
+
     private EngineOptions ReplayOptions => Options with
     {
         BatchSize = 1024, MaxStateRows = 4096, MaxMemoryBytes = 32 << 20, RuntimeJoinFilters = false
