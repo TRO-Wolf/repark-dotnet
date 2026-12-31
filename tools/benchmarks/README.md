@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [dense decimal grouping and streamed frame study](dense-sums-and-streamed-frames.md) isolates Q17 admission and Arrow output, checks Q21 across 96 profiles and explains why the Q9 reader experiment was reverted.
+
 The [Arrow partition and worker CPU study](arrow-partitions-and-worker-cpu.md) measures Q21 across 96 warm calls, separates Q9 frame reads from disposal and checks the Q17 regression with and without tiered compilation.
 
 The [replay and gather study](replay-tables-and-fixed-width-gathers.md) separates Q21 worker CPU from replay work, checks Q9 with 8, 24 and 32 partitions and measures Q7 startup across independent workers.
