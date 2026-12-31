@@ -74,6 +74,7 @@ internal static partial class RelationalOps
                 layout.IsLargeDateLookup || build.RowCounts.Min() > StandardPayloadIndexLimit;
             using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
             PayloadReplayBuffers? buffers = null;
+            Dictionary<long, int>? counts = null;
             for (int part = 0; part < layout.Count; part++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -90,9 +91,18 @@ internal static partial class RelationalOps
                     int width = 0;
                     bool indexed = fits && mode == JoinMode.Inner && rightRun is not null &&
                         CanIndexPayload(right.Schema, rightKeys, rightColumns, options, rows, headroom, out width);
-                    if (buffers is not null && (!indexed || !buffers.Fits((int)rows)))
+                    bool counted = fits && !compact && mode == JoinMode.Inner && rightRun is not null &&
+                        rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
+                        options.ArrowJoinSpill && options.CompactJoinReplay &&
+                        right.Schema[0].DataType is Int32Type or Int64Type &&
+                        rows is >= 512 and <= 131_072 && IndexedPayloadBytes(rows) <= headroom;
+                    // A count table is private to this sequential join. Retain
+                    // at most two slots per row within the 128-byte row charge.
+                    if ((buffers is not null && (!indexed || !buffers.Fits((int)rows))) ||
+                        (counts is not null && (!counted || counts.Capacity < rows || counts.Capacity > 2 * rows)))
                     {
                         buffers = null;
+                        counts = null;
                         replay.Release(replay.HeldBytes);
                     }
                     if (fits)
@@ -108,15 +118,13 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
                         }
-                        else if (!compact && mode == JoinMode.Inner && rightRun is not null &&
-                            rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
-                            options.ArrowJoinSpill && options.CompactJoinReplay &&
-                            right.Schema[0].DataType is Int32Type or Int64Type &&
-                            build.RowCounts[part] is >= 512 and <= 131_072 &&
-                            shared.TryReserve(IndexedPayloadBytes(build.RowCounts[part])))
+                        else if (counted)
                         {
-                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun, leftKeys[0], schema,
-                                (int)build.RowCounts[part], options, ct)) yield return batch;
+                            replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                            if (counts is null) counts = new Dictionary<long, int>((int)rows);
+                            else counts.Clear();
+                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun!, leftKeys[0], schema,
+                                (int)rows, counts, options, ct)) yield return batch;
                         }
                         else if (indexed)
                         {

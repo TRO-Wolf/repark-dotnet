@@ -453,6 +453,27 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Clean(options);
     }
 
+    [Fact]
+    public void CountedPartitionsCanStraddleASkewedBlockReplay()
+    {
+        // The zero bucket exceeds the row limit, while the other seven
+        // partitions can count keys. Every surviving key occurs four times.
+        var options = Options with { MaxStateRows = 2048, BatchSize = 128, ExecutionParallelism = 4 };
+        var counts = new int[1600];
+        foreach (var batch in Run(options, keyOnly: true, pageRows: 3072, hotKeyStart: 1536,
+            probeRows: counts.Length, probeBatchSize: 173))
+        {
+            using (batch)
+                foreach (long k in ((Int64Array)batch.Column(0)).Values) counts[k]++;
+        }
+        Assert.Equal(4 * (1536 + 1), counts[0]);
+        Assert.All(counts[1..1536], n => Assert.Equal(4, n));
+        Assert.All(counts[1536..], n => Assert.Equal(0, n));
+        Assert.InRange(metrics!.CountedReplayBuildRows, 1024, 6144);
+        Assert.Equal(0, metrics.ReusedJoinIndexRows);
+        Clean(options);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
