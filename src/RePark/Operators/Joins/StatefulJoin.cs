@@ -235,6 +235,46 @@ internal static partial class RelationalOps
         internal int Next = next;
     }
 
+    // A buffered hash join holds its build for the entire probe. Keep only
+    // the existing integer handles until the next output is materialized.
+    private sealed class ResidentJoinRows(List<RecordBatch> batches, PooledPages<BuildRowEntry> entries,
+        int[] columns, CancellationToken token)
+    {
+        private readonly long fixedBytes = FixedBytes(batches, columns, token);
+
+        // A later batch may introduce nulls, even for a fixed-width type.
+        private static long FixedBytes(List<RecordBatch> batches, int[] columns, CancellationToken token)
+        {
+            long size = 0;
+            foreach (var batch in batches)
+            {
+                token.ThrowIfCancellationRequested();
+                size = 0;
+                foreach (int column in columns)
+                {
+                    int bytes = RetainedSize.FixedValueBytes(batch.Column(column));
+                    if (bytes < 0) return -1;
+                    size += bytes;
+                }
+            }
+            return size;
+        }
+
+        internal long ValueBytes(int id)
+        {
+            if (fixedBytes >= 0) return fixedBytes;
+            ref readonly var entry = ref entries[id];
+            var batch = batches[entry.Batch];
+            long bytes = 0;
+            foreach (int column in columns)
+                bytes = checked(bytes + RetainedSize.Value(batch.Column(column), entry.Row, token));
+            return bytes;
+        }
+
+        internal IArrowArray Gather(IArrowType type, List<int> ids, int column, CancellationToken token) =>
+            GatherJoinBuildIds(type, batches, entries, CollectionsMarshal.AsSpan(ids), column, token);
+    }
+
     // One dispatch per batch, and no boxed keys for single integer joins.
     private readonly struct JoinKeyBatch<TKey> where TKey : struct, IEquatable<TKey>
     {
@@ -451,7 +491,7 @@ internal static partial class RelationalOps
                     });
                 if (distinctKeys == 0 && mode == JoinMode.Inner) yield break;
                 using var output = options.SpillDirectory is not null
-                    ? new JoinProbeOutput(schema, rightColumns, options, ct, arrowMatches: true) : null;
+                    ? new JoinProbeOutput(schema, rightColumns, options, ct, resident: new ResidentJoinRows(batches, buildEntries, rightColumns, ct)) : null;
                 using var fallbackProbe = directOrdered is not null ? null : (mode == JoinMode.Inner && typeof(TKey) == typeof(IntegerJoinPair)
                     ? CreatePairJoinBatchProbe((Dictionary<IntegerJoinPair, int>)(object)lookup, probeKeys, ct)
                     : mode == JoinMode.Inner && readKey is null && typeof(TKey) != typeof(IntegerDecimalJoinPair)
@@ -555,13 +595,7 @@ internal static partial class RelationalOps
 
                 RecordBatch? AddMatchId(BatchOwner owner, int index, int matchId)
                 {
-                    if (output is not null)
-                    {
-                        RowRef? r = matchId >= 0
-                            ? new RowRef(batches[buildEntries[matchId].Batch], buildEntries[matchId].Row)
-                            : null;
-                        return output.AppendReference(owner, index, r);
-                    }
+                    if (output is not null) return output.AppendIndexed(owner, index, matchId);
                     if (probeRows.Count == probeRows.Capacity)
                         GrowJoinMatchIds(probeRows, buildMatchIds, options.BatchSize, memory);
                     if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != index) contiguous = false;

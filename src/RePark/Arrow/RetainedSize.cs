@@ -46,6 +46,14 @@ internal static class RetainedSize
         return size;
     }
 
+    internal static int FixedValueBytes(IArrowArray column) => column.NullCount != 0 ? -1 : column switch
+    {
+        Decimal128Array => 32,
+        Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
+            or Date32Array or Time64Array or TimestampArray => BoxedPrimitiveBytes,
+        _ => -1
+    };
+
     // Precomputes non-null fixed column charges once per batch without retaining array references.
     internal readonly struct RowSizer
     {
@@ -68,22 +76,9 @@ internal static class RetainedSize
             ulong variableMask = 0;
             for (int c = 0; c < count; c++)
             {
-                var column = batch.Column(c);
-                if (column.NullCount == 0)
-                {
-                    if (column is Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
-                        or Date32Array or Time64Array or TimestampArray)
-                    {
-                        fixedBytes = checked(fixedBytes + BoxedPrimitiveBytes);
-                        continue;
-                    }
-                    if (column is Decimal128Array)
-                    {
-                        fixedBytes = checked(fixedBytes + 32);
-                        continue;
-                    }
-                }
-                variableMask |= 1UL << c;
+                int bytes = FixedValueBytes(batch.Column(c));
+                if (bytes >= 0) fixedBytes = checked(fixedBytes + bytes);
+                else variableMask |= 1UL << c;
             }
             return new(fixedBytes, variableMask, false);
         }

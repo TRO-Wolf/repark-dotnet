@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -152,22 +153,13 @@ internal static partial class RelationalOps
     }
 
     private sealed class JoinProbeOutput(Schema schema, int[] rightColumns, EngineOptions options,
-        CancellationToken token, bool shareProbe = true, IArrowArray? payload = null, bool arrowMatches = false) : IDisposable
+        CancellationToken token, bool shareProbe = true, IArrowArray? payload = null, ResidentJoinRows? resident = null) : IDisposable
     {
         private readonly ResourceAccount memory = QueryResources.Current.MemoryAccount("Join output buffer");
-        private readonly long fixedPayloadBytes = payload is { NullCount: 0 }
-            ? payload switch
-            {
-                Decimal128Array => 32,
-                Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
-                    or Date32Array or Time64Array or TimestampArray => RetainedSize.BoxedPrimitiveBytes,
-                _ => -1
-            }
-            : -1;
-        private List<int> rows = [];
-        private List<JoinRow?> matches = [];
-        private readonly List<RowRef?>? references = arrowMatches ? [] : null;
-        private readonly List<int>? payloadRows = payload is null ? null : [];
+        private readonly long fixedPayloadBytes = payload is null ? -1 : RetainedSize.FixedValueBytes(payload);
+        private readonly List<int> rows = [];
+        private readonly List<JoinRow?>? matches = payload is null && resident is null ? [] : null;
+        private readonly List<int>? payloadRows = payload is null && resident is null ? null : [];
         private bool contiguous = true;
         private long selectionBytes;
         private bool hasProbeSizer;
@@ -212,16 +204,13 @@ internal static partial class RelationalOps
             return true;
         }
 
-        internal RecordBatch? AppendReference(BatchOwner owner, int row, RowRef? reference) =>
-            AppendCore(owner, row, null, -1, reference);
-
-        // A nullable Arrow reference stores a batch and two indices inline.
-        // Include the probe index, alignment and both list headers.
+        // Probe index plus a reference or integer handle. In the indexed
+        // path the spare four bytes per row cover the generic gather's ID copy.
         private long SelectionGrowth(int capacity) =>
-            (references is null ? 12L : 32L) * (capacity - rows.Capacity) + (rows.Capacity == 0 ? 112 : 0);
+            12L * (capacity - rows.Capacity) + (rows.Capacity == 0 ? 112 : 0);
 
-        private RecordBatch? AppendCore(BatchOwner owner, int row, JoinRow? match, int payloadRow,
-            RowRef? reference = null)
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private RecordBatch? AppendCore(BatchOwner owner, int row, JoinRow? match, int payloadRow)
         {
             token.ThrowIfCancellationRequested();
             // Reserve before growing selection buffers or building Arrow output.
@@ -237,8 +226,8 @@ internal static partial class RelationalOps
                 foreach (int column in rightColumns) bytes += RetainedSize.Scalar(match.Values[column]);
             if (payload is not null && payloadRow >= 0)
                 bytes += fixedPayloadBytes >= 0 ? fixedPayloadBytes : RetainedSize.Value(payload, payloadRow);
-            if (reference is { } source)
-                foreach (int column in rightColumns) bytes += RetainedSize.Value(source.Batch.Column(column), source.Index, token);
+            if (resident is not null && payloadRow >= 0)
+                bytes = checked(bytes + resident.ValueBytes(payloadRow));
             long target = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 8, 1, 1024 * 1024);
             RecordBatch? ready = null;
             if (rows.Count != 0 && (rows.Count >= options.BatchSize || bytes > target - memory.HeldBytes))
@@ -252,15 +241,13 @@ internal static partial class RelationalOps
                     long growth = SelectionGrowth(capacity);
                     memory.Reserve(growth);
                     rows.Capacity = capacity;
-                    if (references is not null) references.Capacity = capacity;
-                    else if (payloadRows is null) matches.Capacity = capacity;
+                    if (payloadRows is null) matches!.Capacity = capacity;
                     else payloadRows.Capacity = capacity;
                     selectionBytes += growth;
                 }
                 if (contiguous && rows.Count != 0 && rows[^1] + 1 != row) contiguous = false;
                 rows.Add(row);
-                if (references is not null) references.Add(reference);
-                else if (payloadRows is null) matches.Add(match);
+                if (payloadRows is null) matches!.Add(match);
                 else payloadRows.Add(payloadRow);
                 return ready;
             }
@@ -288,8 +275,7 @@ internal static partial class RelationalOps
             // references before the input owner advances, and retain the
             // reservation for the live arrays until this output is disposed.
             rows.Clear();
-            matches.Clear();
-            references?.Clear();
+            matches?.Clear();
             payloadRows?.Clear();
             contiguous = true;
             hasProbeSizer = false;
@@ -318,9 +304,9 @@ internal static partial class RelationalOps
                 if (payload is not null)
                     return ArrowValues.Gather(payload, CollectionsMarshal.AsSpan(payloadRows), token);
                 int source = rightColumns[column - leftWidth];
-                if (references is not null)
-                    return GatherJoinBuild(schema[column].DataType, references, source, token);
-                return ArrowValues.Build(schema[column].DataType, matches.Select(match => match?.Values[source]));
+                if (resident is not null)
+                    return resident.Gather(schema[column].DataType, payloadRows!, source, token);
+                return ArrowValues.Build(schema[column].DataType, matches!.Select(match => match?.Values[source]));
             }
         }
 

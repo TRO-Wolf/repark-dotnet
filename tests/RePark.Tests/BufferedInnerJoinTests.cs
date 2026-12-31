@@ -248,6 +248,34 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Fact]
+    public void BufferedHandlesKeepSlicedDatesAndLateNullsAcrossDuplicateFlushes()
+    {
+        const int rows = 256;
+        var options = Options with { BatchSize = 31, MaxStateRows = 4 * rows };
+        var actual = new List<int?>();
+        foreach (var batch in Run(options, pageRows: rows, slicedDays: true, probeBatchSize: 3,
+            probeRows: 8, hotKeyStart: 8, nullPage: 2))
+        {
+            using (batch)
+            {
+                var days = (Date32Array)batch.Column(2);
+                Assert.InRange(batch.Length, 1, options.BatchSize);
+                for (int i = 0; i < days.Length; i++)
+                    actual.Add(days.IsNull(i) ? null : days.Values[i]);
+            }
+        }
+        var expected = from key in Enumerable.Range(0, 8)
+                       from part in Enumerable.Range(0, 4)
+                       from i in Enumerable.Range(0, rows)
+                       where (i >= 8 ? 0 : i) == key
+                       select part == 2 || part == 1 && i == 2 ? (int?)null : part * rows + i;
+        Assert.Equal(expected, actual);
+        Assert.Equal(4 * rows, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+    }
+
+    [Fact]
     public void IndexedBuildCopiesSlicedPayloadsAcrossUnalignedNullablePages()
     {
         const int rows = 8193;

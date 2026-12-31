@@ -114,6 +114,29 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         AssertClean(metrics, options);
     }
 
+    [Fact]
+    public void BufferedHandlesGatherNullableStringsAfterBuildAndProbeDisposal()
+    {
+        long?[] build = Enumerable.Range(0, 1536).Select(i => (long?)(i % 7)).ToArray();
+        long?[] probe = [6, null, 0, 99, 5, 0, 2, 6];
+        Write("right", true, build);
+        Write("left", true, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: build.Length,
+            MaxMemoryBytes: 8 << 20, SpillDirectory: Spill) { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? metrics = null;
+        // Snapshot holds every output until both inputs have been released.
+        var actual = Snapshot(Bind(options, m => metrics = m));
+        var expected = probe.SelectMany((key, index) => Enumerable.Range(0, build.Length)
+            .Where(i => key == build[i])
+            .Select(i => $"{key}|{index}|{Text("left", index)}|{i}|{Text("right", i)}"));
+        Assert.Equal(expected, actual);
+        Assert.Equal(build.Length, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertClean(metrics, options);
+
+        static string Text(string side, int i) => i % 5 == 0 ? "null" : $"界𝄞{side}{i}";
+    }
+
     public static IEnumerable<object[]> ProbeCases =>
         from wide in new[] { false, true }
         from path in new[] { "hash", "resident", "disk", "replay" }
