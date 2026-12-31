@@ -256,6 +256,10 @@ internal static partial class RelationalOps
             var srcNullCounts = new int[colCount];
             var sources = new ReadOnlyMemory<byte>[colCount];
             StringArray? text = textColumn < 0 ? null : (StringArray)batch.Column(textColumn);
+            // Arrow slices advance the offsets view. Offsets still index
+            // the original value buffer, including any prefix before the slice.
+            ReadOnlySpan<int> offsets = text is null ? default : text.ValueOffsets;
+            ReadOnlySpan<byte> labels = text is null ? default : text.ValueBuffer.Span;
             bool anyNullable = false;
             for (int c = 0; c < colCount; c++)
             {
@@ -334,7 +338,8 @@ internal static partial class RelationalOps
                     ReadOnlySpan<byte> label = default;
                     if (text is not null && (srcNullCounts[textColumn] == 0 || text.IsValid(row)))
                     {
-                        label = text.GetBytes(row);
+                        int start = offsets[row];
+                        label = labels.Slice(start, offsets[row + 1] - start);
                         rowRetained += RetainedSize.StringSize(Encoding.UTF8.GetCharCount(label));
                     }
                     long bytes = JoinRowBytes(rowRetained, keyPayload);

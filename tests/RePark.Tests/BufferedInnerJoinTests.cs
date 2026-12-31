@@ -556,6 +556,8 @@ public sealed class BufferedInnerJoinTests : IDisposable
             0 => null,
             1 => "",
             2 => new string('é', 16),
+            3 => "𝄞𝄞𝄞𝄞𝄞𝄞𝄞𝄞",
+            4 => $"a\0{i}",
             _ => $"行{i}"
         };
         int pageRows = partitions <= 16 ? 40_000 : 140_000;
