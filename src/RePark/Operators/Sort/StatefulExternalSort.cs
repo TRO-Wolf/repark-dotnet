@@ -307,8 +307,12 @@ internal static partial class RelationalOps
         return new SpillRow(values, bytes, runPosition);
     }
 
-    private static ArrowStreamReader OpenRun(SortRun run) => new(
-        new FileStream(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan));
+    private const int RunStreamBufferBytes = 32 * 1024;
+
+    private static FileStream OpenRunFile(SortRun run) => new(run.Path, FileMode.Open, FileAccess.Read,
+        FileShare.Read, RunStreamBufferBytes, FileOptions.SequentialScan);
+
+    private static ArrowStreamReader OpenRun(SortRun run) => new(OpenRunFile(run));
 
     private sealed class SortCursor : IDisposable
     {

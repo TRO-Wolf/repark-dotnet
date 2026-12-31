@@ -250,7 +250,9 @@ All three compact probes reserve selected rows and output frames against the sha
 
 ### Reading bounded Arrow partitions
 
-Compact, counted and indexed spill joins copy the keys, payload and output that survive a cursor advance. Their [partition reader](../src/RePark/Operators/Joins/JoinRunReader.cs) can borrow one pooled byte array for a complete immutable IPC run. It reserves the existing frame budget first. The file must be at most 512 KiB and the file size plus 4 KiB must fit in half that budget to allow for bucket rounding. The reader also checks the actual rental size. Oversized runs and rentals use the existing 32 KiB streaming reader.
+Compact, counted and indexed spill joins copy the keys, payload and output that survive a cursor advance. Their [partition reader](../src/RePark/Operators/Joins/JoinRunReader.cs) can borrow one pooled byte array for a complete immutable IPC run. It reserves the existing frame budget first. The file must be at most 512 KiB and the file size plus 4 KiB must fit in half that budget to allow for bucket rounding. The reader also checks the actual rental size. Oversized runs and rentals use the 32 KiB streaming reader.
+
+For copied runs over 512 KiB with a frame budget above 64 KiB, the streaming reader can borrow one Arrow body buffer at a time. It subtracts the stream buffer from the frame allowance, then admits requests up to 256 KiB and at most half of what remains. The actual rental must also fit. Larger bodies, overlapping requests and unsuitable rentals use Arrow’s default allocator. Batch disposal returns the cleared buffer. Closing the reader also reclaims a pending rental if the stream ends mid-frame.
 
 Batches can refer directly to the borrowed file bytes. Each consumer must finish with a batch before advancing. The iterator closes the reader and returns the cleared buffer on completion, early exit, cancellation or error. Readers whose consumers can retain slices stay on the streaming path. Idle arrays in the .NET pool can outlive the query. The tracked reservation covers the live buffer, while process RSS also includes idle arrays.
 
