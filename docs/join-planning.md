@@ -278,6 +278,10 @@ A spilled join can turn one probe batch into up to thirty-two small Arrow IPC pa
 
 `packedJoinProbeRows` counts rows in successfully combined batches before runtime filtering. `joinProbeBatchesSaved` counts the reduction in input batches to the partitioner. Neither counter measures the number of IPC writes. `arrow_join_spill=False` selects the scalar spill implementation and disables both packing and indexed replay.
 
+The 24- and 32-partition date layouts can [stage probe rows directly](../src/RePark/Operators/Joins/JoinProbePacking.cs) when one non-key UTF-8 column accompanies supported fixed-width columns. The [partition buffers](../src/RePark/Operators/Joins/JoinPartitionBuffers.cs) reserve offsets and up to 32 bytes of text per row. All partitions together stay within the state-row limit, 2 MiB and one sixteenth of available tracked memory. The original frame and replay checks still apply. Direct staging avoids a concatenated copy and does not increment the packing counters.
+
+Before staging any row from a batch the driver checks its sliced UTF-8 offsets. If any value exceeds 32 bytes, it flushes previous pages in order, releases the buffers and sends the whole batch and later batches through general packing. Null, empty and multibyte values retain independent validity and byte offsets. The private writer consumes every page synchronously before that partition reuses its storage.
+
 ### Indexed payload replay
 
 For an inner join partition admitted by the normal replay row and byte limits, the engine can retain a single fixed-width Arrow payload column. It indexes one or two Int32 or Int64 keys. While keys are unique, a lookup returns the payload position directly. On the first repeated key, the [index](../src/RePark/Operators/Joins/IndexedJoinReplay.cs) initializes links for all preceding positions and extends the matching chain in build order. This works even when the first duplicate occurs in the final batch. The reservation covers a full link array from the start. The gathered output owns its buffers after the reader advances. No uniqueness proof is required.

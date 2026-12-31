@@ -20,6 +20,10 @@ internal static partial class RelationalOps
             var pending = new List<RecordBatch>();
             var tracker = new RetainedSize.BatchTracker();
             int rows = 0;
+            // At high fan-out each packed input can still produce dozens
+            // of small string pages. Stage directly across input boundaries
+            // while a bounded short-string buffer is available.
+            bool direct = layout.IsLargeDateLookup && schema.FieldsList.Any(f => f.DataType is StringType);
             try
             {
                 foreach (var batch in input.Read(ct))
@@ -29,6 +33,30 @@ internal static partial class RelationalOps
                     {
                         ct.ThrowIfCancellationRequested();
                         if (batch.Length == 0) continue;
+                        if (direct)
+                        {
+                            if (!fixedChecked)
+                            {
+                                fixedChecked = true;
+                                fixedBuffers = FixedPartitionBuffers.TryCreate(schema, keys, Count, options,
+                                    memory.HeldBytes + memory.AvailableBytes, allowText: true);
+                            }
+                            if (fixedBuffers is { } buffers)
+                            {
+                                if (buffers.CanStage(batch, ct))
+                                {
+                                    StageArrow(batch, 0, keys, false, filter, ct);
+                                    continue;
+                                }
+
+                                // Finish all prior rows before the oversized
+                                // batch enters the general packing path.
+                                buffers.FlushAll(writers, files, ct);
+                                buffers.Dispose();
+                                fixedBuffers = null;
+                            }
+                            direct = false;
+                        }
                         if (batch.Length > limit - rows) Drain();
                         if (batch.Length <= limit / 2 && TryRetain(batch))
                         {

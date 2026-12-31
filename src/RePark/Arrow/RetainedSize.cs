@@ -11,7 +11,7 @@ internal static class RetainedSize
 {
     internal const int BoxedPrimitiveBytes = 24;
     internal static long ReferenceArray(int length) => 24L + 8L * length;
-    private static long StringSize(int chars) => (24L + 2L * chars + 7) & ~7L;
+    internal static long StringSize(int chars) => (24L + 2L * chars + 7) & ~7L;
 
     internal static long Scalar(object? value) => value switch
     {

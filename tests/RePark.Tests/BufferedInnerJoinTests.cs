@@ -18,12 +18,13 @@ public sealed class BufferedInnerJoinTests : IDisposable
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
         bool keyOnly = false, int pageRows = 32, bool exactBuild = false,
         bool unknownProbe = false, int? estimatedRows = null, bool slicedDays = false, int probeRows = 40,
-        int? hotKeyStart = null, int? nullPage = null, int? probeBatchSize = null)
+        int? hotKeyStart = null, int? nullPage = null, int? probeBatchSize = null,
+        Func<int, string?>? probeText = null)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null)
             : new Schema([key, new Field("day", Date32Type.Default, slicedDays)], null);
-        var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
+        var probe = new Schema([key, new Field("text", StringType.Default, probeText is not null)], null);
         var left = new Relation(probe, Probe);
         var right = new Relation(build, Build);
         if (exactBuild)
@@ -76,7 +77,8 @@ public sealed class BufferedInnerJoinTests : IDisposable
             Assert.Equal(1, ++probes);
             var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(0, probeRows).Select(i => (long)i)).Build();
             var text = new StringArray.Builder().AppendRange(Enumerable.Range(0, probeRows)
-                .Select(i => wide && i == 0 ? new string('界', 200_000) : i.ToString())).Build();
+                .Select(i => probeText is not null ? probeText(i) :
+                    wide && i == 0 ? new string('界', 200_000) : i.ToString())).Build();
             if (probeBatchSize is not int size)
             {
                 yield return new RecordBatch(probe, [keys, text], probeRows);
@@ -537,16 +539,29 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Theory]
-    [InlineData(22_528, 32, 4)]
-    [InlineData(32_768, 24, 6)]
-    public void LargeDateLookupPacksSlicedProbeWithinRowLimit(int limit, int partitions, int saved)
+    [InlineData(22_528, 32, 0, 4)]
+    [InlineData(32_768, 24, 0, 6)]
+    [InlineData(22_528, 32, -1, 0)]
+    [InlineData(32_768, 24, 2500, 4)]
+    public void LargeDateLookupPacksSlicedProbeWithinRowLimit(int limit, int partitions, int longRow, int saved)
     {
-        const int pageRows = 140_000, probeRows = 7500;
+        // Use UTF-8 byte lengths at both sides of the 32-byte cutoff.
+        // An oversized value redirects its entire batch and every later one.
+        string? Text(int i) => i == longRow ? new string('界', 11) : (i % 7) switch
+        {
+            0 => null,
+            1 => "",
+            2 => new string('é', 16),
+            _ => $"行{i}"
+        };
+        const int pageRows = 140_000;
+        // Cross a page boundary in every partition when staging stays active.
+        int probeRows = longRow < 0 ? 30_000 : 7500;
         var options = Options with { BatchSize = 8192, MaxStateRows = limit, MaxMemoryBytes = 64 << 20 };
         var seen = new bool[4, probeRows];
         int matches = 0;
         foreach (var batch in Run(options, pageRows: pageRows, exactBuild: true, unknownProbe: true,
-            probeRows: probeRows, probeBatchSize: 1000))
+            probeRows: probeRows, probeBatchSize: 1000, probeText: Text))
         {
             using (batch)
             {
@@ -556,7 +571,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
                 for (int i = 0; i < batch.Length; i++)
                 {
                     int key = checked((int)keys.Values[i]);
-                    Assert.Equal(key.ToString(), texts.GetString(i));
+                    Assert.Equal(Text(key), texts.GetString(i));
                     int part = Math.DivRem(days.Values[i], pageRows, out int offset);
                     Assert.Equal(key, offset);
                     Assert.False(seen[part, key]);
