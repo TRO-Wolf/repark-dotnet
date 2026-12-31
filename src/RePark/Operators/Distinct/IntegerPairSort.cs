@@ -61,12 +61,16 @@ internal static partial class RelationalOps
 
             internal long? Key => hasKey ? keyData : null;
             internal long? Value => hasValue ? valueData : null;
+            // Nulls store zero, which can always be narrowed.
+            internal bool KeyFitsInt32 => keyData is >= int.MinValue and <= int.MaxValue;
+            internal bool ValueFitsInt32 => valueData is >= int.MinValue and <= int.MaxValue;
             internal bool ValueAfter(in Pair other) => hasValue && (!other.hasValue || valueData > other.valueData);
             internal bool SameKey(in Pair other) => keyData == other.keyData && hasKey == other.hasKey;
             internal bool SameValue(in Pair other) => valueData == other.valueData && hasValue == other.hasValue;
 
             // Both slots are always written, including the zero from
             // GetValueOrDefault for nulls. No previous pool contents escape.
+            [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             internal static RecordBatch Int32Page(Schema schema, ReadOnlySpan<Pair> pairs, int first, byte[] payload)
             {
                 int length = pairs.Length;

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -9,6 +10,7 @@ internal static partial class RelationalOps
     {
         // Each immutable Arrow stream carries its own physical schema. Inspect all
         // values before narrowing either column. Runs need not agree on width.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private Schema RunSchema(Pair[] buffer, int count)
         {
             var source = input.Schema;
@@ -18,8 +20,8 @@ internal static partial class RelationalOps
             for (int i = 0; i < count && (key || value); i++)
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (buffer[i].Key is < int.MinValue or > int.MaxValue) key = false;
-                if (buffer[i].Value is < int.MinValue or > int.MaxValue) value = false;
+                if (key && !buffer[i].KeyFitsInt32) key = false;
+                if (value && !buffer[i].ValueFitsInt32) value = false;
             }
             if (!key && !value) return source;
             var fields = source.FieldsList.ToArray();

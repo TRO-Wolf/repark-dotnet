@@ -208,6 +208,7 @@ internal static partial class RelationalOps
         private static long Widen<T>(T value) where T : unmanaged, IBinaryInteger<T> =>
             typeof(T) == typeof(int) ? Unsafe.As<T, int>(ref value) : Unsafe.As<T, long>(ref value);
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal void Complete()
         {
             if (count == 0) return;
