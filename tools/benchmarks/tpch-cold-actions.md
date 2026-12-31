@@ -47,9 +47,10 @@ Each `actions[].worker_runtime_delta` includes raw cumulative readings, differen
 
 ## Thread scheduling evidence
 
-On Linux, add `--thread-scheduler` to the diagnostic to collect context switches from each visible thread's `status` file. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.
+On Linux, add `--thread-scheduler` to the diagnostic to collect thread CPU from `stat` and context switches from `status`. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.
 
 - For a fresh process, counts start at zero for each thread still present at the observation. For an existing worker, compare only threads with the same ID and start tick at both endpoints. Short-lived threads can escape both observations.
+- `threads[].cpu_seconds` uses user and system ticks from the read that verifies the thread identity. `cpu_threads` counts valid deltas and `observed_cpu_seconds` sums them. Missing counters yield `null` and a measured zero stays zero. At 100 ticks per second each thread has 10 ms resolution. Compare averages across actions. Independent rounding, thread churn and sequential reads can move the sum above or below process CPU. Never add the two.
 - `voluntary_context_switches_lower_bound` and `involuntary_context_switches_lower_bound` are event counts. Neither measures time spent runnable. A zero means at least one measured thread and no events observed. Missing coverage yields `null` when there are no usable samples.
 - Runnable-wait seconds require kernel scheduler accounting and readable `schedstat` files. The diagnostic leaves host settings alone. If accounting is disabled, wait time stays `null`.
 - Snapshots read thread files sequentially. Check `included_observation_seconds` for the first-pull observation included in Arrow and total time. Keep the option the same across comparisons. Use `--worker-totals --warm-repeats 0` to relate a single query to cumulative compilation and GC work.

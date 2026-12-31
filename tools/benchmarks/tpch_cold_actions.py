@@ -281,6 +281,7 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
     threads: list[dict[str, object]] = []
     voluntary_changes: list[int] = []
     involuntary_changes: list[int] = []
+    cpu_ticks: list[int] = []
     for tid in sorted(observed):
         counters = current[tid]
         changes: list[int | None] = []
@@ -294,6 +295,16 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
                     raise ValueError("Thread context-switch counter decreased")
                 totals.append(change)
             changes.append(change)
+        # Use the identity-checked second stat read. A missing endpoint is
+        # unknown even if the context-switch counters were readable.
+        end_ticks = counters.cpu_ticks
+        start_ticks = 0 if fresh else prior[tid].cpu_ticks
+        elapsed_ticks = None
+        if end_ticks is not None and start_ticks is not None:
+            elapsed_ticks = end_ticks - start_ticks
+            if elapsed_ticks < 0:
+                raise ValueError("Thread CPU counter decreased")
+            cpu_ticks.append(elapsed_ticks)
         wait = None
         final_wait = after.waits.get(tid)
         initial_wait = before.waits.get(tid)
@@ -317,6 +328,7 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
                 "thread_start_ticks": counters.start_ticks,
                 "voluntary_context_switches": changes[0],
                 "involuntary_context_switches": changes[1],
+                "cpu_seconds": None if elapsed_ticks is None else elapsed_ticks / ticks_per_second,
                 "runnable_wait_seconds_lower_bound": wait,
             }
         )
@@ -340,6 +352,9 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
             for row in threads
         ),
         "observed_threads": len(threads),
+        "cpu_threads": len(cpu_ticks),
+        "observed_cpu_seconds": sum(cpu_ticks) / ticks_per_second if cpu_ticks else None,
+        "cpu_resolution_seconds": 1 / ticks_per_second,
         "unmatched_before_thread_ids": sorted(prior.keys() - shared),
         "unmatched_after_thread_ids": [] if fresh else sorted(current.keys() - shared),
         "missing_after_thread_ids": (
@@ -904,7 +919,7 @@ def main() -> None:
     parser.add_argument(
         "--thread-scheduler",
         action="store_true",
-        help="Add per-thread context switches and separate born-between-snapshots CPU/coverage; "
+        help="Add per-thread CPU, context switches and separate born-between-snapshots coverage; "
         "runnable waits still require enabled schedstats.",
     )
     parser.add_argument("--output", type=Path)
@@ -983,6 +998,8 @@ def main() -> None:
         "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
         "thread_scheduler_scope": "Optional lower bounds from the same enclosing snapshots. Fresh actions use "
         "surviving thread lifetimes; later actions include only matching thread identities at both boundaries. "
+        "Observed thread CPU uses verified stat ticks. Independent rounding and sequential reads can make the "
+        "sum differ from process CPU. Both describe overlapping work and must never be added together. "
         "Separate born_during_interval lifetimes require an unlisted, previously unidentified thread whose entire "
         "start-tick bin is strictly between before.boot_end_ns and after.boot_start_ns (CLOCK_BOOTTIME, SC_CLK_TCK). "
         "This assumes native Linux procfs and an unchanged observer time namespace: stat start ticks and the boot "

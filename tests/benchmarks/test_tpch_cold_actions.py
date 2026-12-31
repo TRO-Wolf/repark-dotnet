@@ -108,6 +108,7 @@ def test_opt_in_context_switches_work_without_schedstats(tmp_path: Path, setting
     (tmp_path / "123/stat").write_text(stat())
     before = cold.snapshot(123, tmp_path, thread_scheduler=True)
     (tmp_path / "123/task/123/status").write_text(status(8, 9))
+    (tmp_path / "123/task/123/stat").write_text(stat(user=11, system=3, started=123))
     after = cold.snapshot(123, tmp_path, thread_scheduler=True)
     delta = cold.counter_delta(before, after, 100)
     assert delta["runnable_wait_seconds_lower_bound"] is None
@@ -115,9 +116,13 @@ def test_opt_in_context_switches_work_without_schedstats(tmp_path: Path, setting
     assert scheduler["voluntary_context_switches_lower_bound"] == 5
     assert scheduler["involuntary_context_switches_lower_bound"] == 7
     assert scheduler["context_switch_threads"] == scheduler["observed_threads"] == 1
+    assert scheduler["cpu_threads"] == 1
+    assert scheduler["observed_cpu_seconds"] == 0.07
+    assert scheduler["cpu_resolution_seconds"] == 0.01
     assert scheduler["threads"] == [
         {
             "tid": 123,
+            "cpu_seconds": 0.07,
             "thread_start_ticks": 123,
             "voluntary_context_switches": 5,
             "involuntary_context_switches": 7,
@@ -209,9 +214,12 @@ def test_scheduler_deltas_exclude_new_exited_reused_threads_and_keep_fresh_lifet
     assert scheduler["unmatched_after_thread_ids"] == [3, 4, 5]
     assert scheduler["missing_after_thread_ids"] == [2]
     assert scheduler["reused_thread_ids"] == [3]
+    assert scheduler["cpu_threads"] == 0
+    assert scheduler["observed_cpu_seconds"] is None
     assert scheduler["threads"] == [
         {
             "tid": 1,
+            "cpu_seconds": None,
             "thread_start_ticks": 10,
             "voluntary_context_switches": 2,
             "involuntary_context_switches": 3,
@@ -225,6 +233,35 @@ def test_scheduler_deltas_exclude_new_exited_reused_threads_and_keep_fresh_lifet
     assert scheduler["observed_threads"] == 4 and scheduler["context_switch_threads"] == 3
     assert scheduler["unmatched_after_thread_ids"] == []
     assert scheduler["missing_after_thread_ids"] is None
+
+
+def test_thread_cpu_keeps_zero_and_excludes_missing_new_and_reused_identities() -> None:
+    before = cold.Snapshot(
+        0, 1, 123, 100, 10, scheduler_threads={1: cold.ThreadSwitches(10, cpu_ticks=3), 2: cold.ThreadSwitches(20)}
+    )
+    after = cold.Snapshot(
+        2,
+        3,
+        123,
+        100,
+        20,
+        scheduler_threads={
+            1: cold.ThreadSwitches(10, cpu_ticks=3),
+            2: cold.ThreadSwitches(20, cpu_ticks=2),
+            3: cold.ThreadSwitches(30, cpu_ticks=4),
+        },
+    )
+    scheduler = cold.scheduler_delta(before, after, 100, fresh=False)
+    assert scheduler["cpu_threads"] == 1
+    assert scheduler["observed_cpu_seconds"] == 0
+    fresh = cold.scheduler_delta(cold.Snapshot(0, 1, None, scheduler_threads={}), after, 100, fresh=True)
+    assert fresh["cpu_threads"] == 3
+    assert fresh["observed_cpu_seconds"] == 0.09
+    before.scheduler_threads = {1: cold.ThreadSwitches(11, cpu_ticks=4)}
+    assert cold.scheduler_delta(before, after, 100, fresh=False)["observed_cpu_seconds"] is None
+    before.scheduler_threads = {1: cold.ThreadSwitches(10, cpu_ticks=4)}
+    with pytest.raises(ValueError, match="Thread CPU counter decreased"):
+        cold.scheduler_delta(before, after, 100, fresh=False)
 
 
 @pytest.mark.parametrize("count", [0, 4])
@@ -459,6 +496,7 @@ def test_unreadable_boot_clock_preserves_strict_signals_and_discloses_unavailabl
     monkeypatch.setattr(cold.time, "clock_gettime_ns", missing_clock)
     before = cold.snapshot(123, tmp_path, thread_scheduler=True)
     (tmp_path / "123/task/123/status").write_text(status(8, 9))
+    (tmp_path / "123/task/123/stat").write_text(stat(user=11, system=3, started=123))
     after = cold.snapshot(123, tmp_path, thread_scheduler=True)
     assert before.boot_start_ns is before.boot_end_ns is None
     assert any("boot clock unavailable" in error for error in before.errors)
