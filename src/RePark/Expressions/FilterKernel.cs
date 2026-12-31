@@ -110,7 +110,9 @@ internal static partial class FilterKernel
         {
             if (TryMask(node.GetProperty("left"), schema, batchPredicates, ref extended) is not { } left) return null;
             var rightNode = node.GetProperty("right");
-            if (op == "and" && batchPredicates && StringMask(rightNode, schema, andLeft: left) is { } conjunction)
+            if (op == "and" && batchPredicates &&
+                (StringMask(rightNode, schema, andLeft: left) ?? NumericMask(rightNode, schema, andLeft: left))
+                    is { } conjunction)
             {
                 extended = true;
                 return conjunction;
