@@ -95,6 +95,8 @@ The [fixed-width partition writer](../src/RePark/Operators/Joins/JoinPartitionBu
 
 When the first column is the sole join key and the batch has no nulls, the writer can stage an Int32 or Int64 key and up to one fixed-width payload directly. It binds the Arrow spans once per batch. This path requires no active probe filter. It updates any build filter, preserves validity bits when an earlier batch contained nulls and shares the ordinary page limits and byte accounting. See the [staging CPU measurements](../tools/benchmarks/integer-staging-and-resident-filter.md#stage-cpu).
 
+For wider batches the writer binds each fixed-width value buffer at its Arrow offset once and skips all-null buffers. It uses the same UTF-8 slice to count the retained characters and append short text. This avoids a second lookup on each accepted probe. See the [Q9 staging checks](../tools/benchmarks/compact-merge-and-filtered-scans.md#merge-and-staging-cpu).
+
 The memory estimate for replay includes the same boxed values and key arrays as scalar staging. A batch can reuse a single payload estimate only when all columns have a supported fixed width and no nulls. Otherwise each selected row is charged separately.
 
 `integerJoinPartitionRows` counts selected rows routed by this reader on both sides. It is a subset of `arrowJoinPartitionRows`. Neither counter includes the initial scalar buffer or rejected probes. Rows already staged count even if a later page write fails. Set `arrow_join_spill=False` to exercise scalar spill and compare the complete output. Both counters are zero in that mode.

@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [compact merge and filtered scan study](compact-merge-and-filtered-scans.md) covers Q17 range merging, Q7 and Q8 reader policy, Q21 startup and Q9 mid-session latency. It includes isolated CPU traces, unchanged-wheel controls and both full query sweeps.
+
 The [integer staging and resident filter study](integer-staging-and-resident-filter.md) covers Q21 startup, Q9 through 96 warm calls, Q17 spill CPU and the serial Q7, Q8 and Q13 regression checks. It includes both 22-query sweeps and comparisons against the earlier baseline.
 
 The [decimal range and join replay study](decimal-ranges-and-join-replay.md) separates Q6 filter time, Q9 block output, Q21 bitmap admission and Q17 spill controls. It includes paired 22-query sweeps and unchanged-wheel controls.
