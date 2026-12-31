@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [replay and gather study](replay-tables-and-fixed-width-gathers.md) separates Q21 worker CPU from replay work, checks Q9 with 8, 24 and 32 partitions and measures Q7 startup across independent workers.
+
 The [typed join and decimal reduction study](typed-join-inputs-and-decimal-reduction.md) follows Q21 and Q1 through 96 calls, checks Q7 resident output and Q4 allocation, and compares all 22 queries in both orders.
 
 The [first join, sparse filter and Q21 study](first-joins-and-sparse-filters.md) separates Q7 compilation from warm cost, measures Q5 and Q6 against unchanged wheels and checks 96 Q21 calls against two baselines.
