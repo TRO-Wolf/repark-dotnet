@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -144,6 +145,7 @@ internal static partial class RelationalOps
 
         private int TextStart => (capacity + 1) * sizeof(int);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void AppendText(byte[] buffer, int index, ReadOnlySpan<byte> value)
         {
             var offsets = MemoryMarshal.Cast<byte, int>(buffer.AsSpan(0, TextStart));
@@ -252,14 +254,17 @@ internal static partial class RelationalOps
             var keyReader = new JoinPartitions.PartitionKeyReader(batch, keys);
             var cols = new IArrowArray[colCount];
             var srcNullCounts = new int[colCount];
-            var srcOffsets = new int[colCount];
+            var sources = new ReadOnlyMemory<byte>[colCount];
+            StringArray? text = textColumn < 0 ? null : (StringArray)batch.Column(textColumn);
             bool anyNullable = false;
             for (int c = 0; c < colCount; c++)
             {
                 var col = batch.Column(c);
                 cols[c] = col;
                 srcNullCounts[c] = col.NullCount;
-                srcOffsets[c] = col.Offset;
+                // Bind once per batch. All-null fixed columns need no value buffer.
+                if (c != textColumn && col.NullCount != batch.Length)
+                    sources[c] = col.Data.Buffers[1].Memory.Slice(col.Offset * widths[c], batch.Length * widths[c]);
                 if (col.NullCount != 0) anyNullable = true;
             }
 
@@ -326,7 +331,12 @@ internal static partial class RelationalOps
                             if (srcNullCounts[c] != 0 && cols[c].IsNull(row))
                                 rowRetained -= weights[c];
                     }
-                    if (textColumn >= 0) rowRetained += RetainedSize.Value(cols[textColumn], row);
+                    ReadOnlySpan<byte> label = default;
+                    if (text is not null && (srcNullCounts[textColumn] == 0 || text.IsValid(row)))
+                    {
+                        label = text.GetBytes(row);
+                        rowRetained += RetainedSize.StringSize(Encoding.UTF8.GetCharCount(label));
+                    }
                     long bytes = JoinRowBytes(rowRetained, keyPayload);
                     long delta = FrameRowBytes(bytes);
                     int p = layout.Partition(hash);
@@ -353,14 +363,13 @@ internal static partial class RelationalOps
                         }
                         else if (c == textColumn)
                         {
-                            AppendText(pData[c], dst, ((StringArray)cols[c]).GetBytes(row));
+                            AppendText(pData[c], dst, label);
                             if (pNulls[c] != 0) pValid[c]![dst >> 3] |= (byte)(1 << (dst & 7));
                         }
                         else
                         {
                             ref byte srcRef = ref Unsafe.Add(
-                                ref MemoryMarshal.GetReference(cols[c].Data.Buffers[1].Span),
-                                (srcOffsets[c] + row) * w);
+                                ref MemoryMarshal.GetReference(sources[c].Span), row * w);
                             ref byte dstRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(pData[c]), dst * w);
                             if (w == 4) Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<int>(ref srcRef));
                             else if (w == 8) Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<long>(ref srcRef));

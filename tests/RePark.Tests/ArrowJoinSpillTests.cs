@@ -250,6 +250,7 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     [InlineData("miss")]
     [InlineData("duplicate")]
     [InlineData("null")]
+    [InlineData("text")]
     public void IndexedBlocksOwnCompleteFramesAndFallBackOnLateChanges(string tail)
     {
         const int size = 8192;
@@ -265,10 +266,14 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
 
         var probe = Enumerable.Range(0, 1536).ToArray();
         probe[^1] = tail == "miss" ? size + 7 : size - 1;
+        // Exercise an empty string, a null and exactly 32 UTF-8 bytes
+        // alongside a fixed-width column with distinct bit patterns.
+        string? Tag(int i) => i % 17 == 0 ? null : tail != "text" ? $"行{i}"
+            : i % 2 == 0 ? "" : "𝄞𝄞𝄞𝄞𝄞𝄞𝄞𝄞";
         Write("left", new Schema([key, new Field("tag", StringType.Default, true),
                 new Field("bits", DoubleType.Default, false)], null),
             new Int32Array.Builder().AppendRange(probe).Build(),
-            new StringArray.Builder().AppendRange(probe.Select(i => i % 17 == 0 ? null : $"行{i}")).Build(),
+            new StringArray.Builder().AppendRange(probe.Select(Tag)).Build(),
             new DoubleArray.Builder().AppendRange(probe.Select(i => BitConverter.Int64BitsToDouble(long.MinValue + i))).Build());
 
         // Eight partitions give each full input page 64 probes per block.
