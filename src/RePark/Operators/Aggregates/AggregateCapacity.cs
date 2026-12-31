@@ -4,12 +4,17 @@ namespace RePark;
 
 internal static partial class RelationalOps
 {
+    private static int RepeatedGroupLimit(int rowLimit) => (int)Math.Min(65536, 3L * rowLimit / 4);
+
+    private static bool HasRepeatedGroups(int rows, int width, int hits, int distinct) =>
+        hits * 32 >= rows && distinct * 8 >= width;
+
     // A sample can justify a larger admission budget, never a domain proof.
     // Later keys can be anywhere, including null and both signed extremes.
     private static int SampleGroupCapacity(IArrowArray column, int rowLimit, int current, CancellationToken token)
     {
         int rows = Math.Min(4096, column.Length);
-        int limit = (int)Math.Min(65536, 3L * rowLimit / 4);
+        int limit = RepeatedGroupLimit(rowLimit);
         if (rows < 1024 || limit <= current) return current;
 
         long min = long.MaxValue, max = long.MinValue;
@@ -54,7 +59,7 @@ internal static partial class RelationalOps
             }
             // Require both reuse and coverage. Two hot keys at opposite
             // edges of a large interval should keep the small table.
-            if (hits * 32 >= rows && distinct * 8 >= (int)width) return target;
+            if (HasRepeatedGroups(rows, (int)width, hits, distinct)) return target;
         }
         return current;
     }

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -36,6 +37,10 @@ internal static partial class RelationalOps
             }
             int limit = Math.Min(262144, options.MaxStateRows / 2);
             Int128 span = (Int128)max - min + 1;
+            // A range beyond the usual half-budget requires the same evidence
+            // of reuse and coverage as an expanded resident hash table.
+            bool expanded = span >= limit;
+            if (expanded) limit = RepeatedGroupLimit(options.MaxStateRows);
             if (span <= rows || span >= limit) return null;
 
             // Require nonadjacent hits and enough distinct sample keys to
@@ -55,6 +60,7 @@ internal static partial class RelationalOps
                 if ((word & bit) == 0) { word |= bit; distinct++; }
                 else hits++;
             }
+            if (expanded && !HasRepeatedGroups(rows, (int)span, hits, distinct)) return null;
             if (hits < rows / 256 || distinct * 64 < span) return null;
 
             // Cover unsampled edges when possible. An unseen key outside the
@@ -84,19 +90,11 @@ internal static partial class RelationalOps
         foreach (var batch in ordered(new Relation(input.Schema, SelectOverflow), limits, ct))
             yield return batch;
 
-        bool narrow = input.Schema[key].DataType is Int32Type;
         for (int start = 0; start < groups;)
         {
             ct.ThrowIfCancellationRequested();
             int length = Math.Min(options.BatchSize, groups - start);
-            yield return BuildBatch(output, length, (column, row) =>
-            {
-                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                int slot = order[start + row];
-                if (column == 0) return new IntegerGroup(slot == range.Width ? null : range.Start + slot).Box(narrow);
-                if (column != range.Sum + 1) return counts[slot];
-                return counts[slot] == 0 ? null : totals[slot].FinishSum(metric.DecimalInput!, (Decimal128Type)metric.Output.DataType);
-            });
+            yield return BuildDenseDecimalBatch(output, metric, range, order.AsSpan(start, length), totals, counts, ct);
             start += length;
         }
 
@@ -151,5 +149,52 @@ internal static partial class RelationalOps
             }
             return count;
         }
+    }
+
+    // The null key can have a sum. A non-null key with only null amounts
+    // has a null sum and a valid count of zero. Keep the two masks independent.
+    private static RecordBatch BuildDenseDecimalBatch(Schema schema, Metric metric, DecimalGroupRange range,
+        ReadOnlySpan<int> order, DecimalReduction.Total[] totals, long[] counts, CancellationToken ct)
+    {
+        int length = order.Length;
+        bool narrow = schema[0].DataType is Int32Type;
+        var type = (Decimal128Type)metric.Output.DataType;
+        var keys = new byte[length * (narrow ? sizeof(int) : sizeof(long))];
+        var sums = new byte[length * 16];
+        var present = new byte[length * sizeof(long)];
+        var keyBits = new byte[(length + 7) / 8];
+        var sumBits = new byte[keyBits.Length];
+        int keyNulls = 0, sumNulls = 0;
+        var sizes = MemoryMarshal.Cast<byte, long>(present.AsSpan());
+        for (int i = 0; i < length; i++)
+        {
+            if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+            int slot = order[i];
+            byte bit = (byte)(1 << (i & 7));
+            if (slot == range.Width) keyNulls++;
+            else
+            {
+                keyBits[i >> 3] |= bit;
+                long value = range.Start + slot;
+                if (narrow) MemoryMarshal.Cast<byte, int>(keys.AsSpan())[i] = checked((int)value);
+                else MemoryMarshal.Cast<byte, long>(keys.AsSpan())[i] = value;
+            }
+            sizes[i] = counts[slot];
+            if (sizes[i] == 0) { sumNulls++; continue; }
+            sumBits[i >> 3] |= bit;
+            Int128 total = totals[slot].FinishSum(metric.DecimalInput!, type);
+            BinaryPrimitives.WriteInt128LittleEndian(sums.AsSpan(i * 16), total);
+        }
+
+        var columns = new IArrowArray[3];
+        var keyMask = keyNulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(keyBits);
+        var sumMask = sumNulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(sumBits);
+        columns[0] = narrow
+            ? new Int32Array(new ArrowBuffer(keys), keyMask, length, keyNulls, 0)
+            : new Int64Array(new ArrowBuffer(keys), keyMask, length, keyNulls, 0);
+        columns[1 + range.Sum] = new Decimal128Array(
+            new ArrayData(type, length, sumNulls, 0, [sumMask, new ArrowBuffer(sums)]));
+        columns[2 - range.Sum] = new Int64Array(new ArrowBuffer(present), ArrowBuffer.Empty, length, 0, 0);
+        return new RecordBatch(schema, columns, length);
     }
 }

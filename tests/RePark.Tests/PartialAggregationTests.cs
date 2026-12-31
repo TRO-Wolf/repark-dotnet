@@ -505,22 +505,29 @@ public sealed class PartialAggregationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(1, false)]
-    [InlineData(4, true)]
-    public void DenseDecimalSumCountSeparatesLateMissesNullsAndSignedEdges(int workers, bool countFirst)
+    [InlineData(1, false, false, 32768)]
+    [InlineData(4, true, false, 32768)]
+    [InlineData(4, false, true, 10000)]
+    [InlineData(1, true, true, 8200)]
+    [InlineData(4, true, false, 10000)]
+    public void DenseDecimalSumCountSeparatesLateMissesNullsAndSignedEdges(
+        int workers, bool countFirst, bool narrow, int rowLimit)
     {
-        long first = countFirst ? long.MaxValue - 6141 : long.MinValue;
-        long outside = countFirst ? long.MinValue : long.MaxValue;
+        // The 6,142-key span needs the expanded range at the two smaller limits.
+        long min = narrow ? int.MinValue : long.MinValue;
+        long max = narrow ? int.MaxValue : long.MaxValue;
+        long first = countFirst ? max - 6141 : min;
+        long outside = countFirst ? min : max;
         Int128 large = Int128.Parse("90000000000000000000000000000000000000");
         var rows = Enumerable.Range(0, 8192).Select(i =>
             new Row(first + i % 2048 * 3, i % 2048 == 0 ? i < 4096 ? large : -large : i, null))
             .Concat([new Row(null, null, null), new Row(outside, 7, null), new Row(first + 1, null, null),
                 new Row(outside, 2, null), new Row(first, 11, null), new Row(1, 13, null), new Row(null, null, null)])
             .ToArray();
-        Write(rows, new Decimal128Type(38, 2), split: 4096);
+        Write(rows, new Decimal128Type(38, 2), split: 4096, narrowKeys: narrow);
         string sql = countFirst ? "SELECT k,count(amount) AS n,sum(amount) AS s FROM t GROUP BY k"
             : "SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k";
-        var options = Options with { BatchSize = 4096, MaxStateRows = 32768, MaxMemoryBytes = 16 << 20,
+        var options = Options with { BatchSize = 4096, MaxStateRows = rowLimit, MaxMemoryBytes = 16 << 20,
             ExecutionParallelism = workers, AdaptiveAggregation = true };
         QueryMetrics? dense = null, general = null;
         var candidate = Bind(sql, options, m => dense = m);
@@ -545,16 +552,39 @@ public sealed class PartialAggregationTests : IDisposable
             foreach (var batch in relation.Read(default))
                 using (batch)
                 {
-                    var keys = (Int64Array)batch.Column(0);
+                    var keys = batch.Column(0);
                     var sums = (Decimal128Array)batch.Column(countFirst ? 2 : 1);
                     var counts = (Int64Array)batch.Column(countFirst ? 1 : 2);
                     for (int i = 0; i < batch.Length; i++)
-                        results.Add((keys.GetValue(i),
+                        results.Add((keys is Int32Array ints ? ints.GetValue(i) : ((Int64Array)keys).GetValue(i),
                             sums.IsNull(i) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i)),
                             counts.GetValue(i)!.Value));
                 }
             return results.OrderBy(x => x.Key).ToArray();
         }
+    }
+
+    [Theory]
+    [InlineData(256, 24)]  // repeated but sparse
+    [InlineData(4096, 2)] // dense but no repeats
+    public void ExpandedDecimalRangeRequiresCoverageAndReuse(int distinct, int stride)
+    {
+        // Both spans exceed half of 12,000. The small ordinary table retains
+        // a late outlier in the first case. The second cannot hold every key.
+        var rows = Enumerable.Range(0, 4096).Select(i => new Row(i % distinct * stride, i, null))
+            .Append(new Row(long.MaxValue, 1, null)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 4096);
+        var options = Options with { BatchSize = 4096, MaxStateRows = 12000, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = 1, AdaptiveAggregation = true };
+        QueryMetrics? metrics = null;
+        int groups = 0;
+        foreach (var batch in Bind("SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k",
+            options, m => metrics = m).Read(default))
+            using (batch) groups += batch.Length;
+        Assert.Equal(distinct + 1, groups);
+        if (distinct == 256) Assert.Equal(0, metrics!.AggregateOverflowRows);
+        else Assert.True(metrics!.AggregateOverflowRows > 1);
+        AssertClean(metrics);
     }
 
     [Theory]
