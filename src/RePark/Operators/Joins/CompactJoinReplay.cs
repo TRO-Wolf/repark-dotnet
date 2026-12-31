@@ -15,7 +15,7 @@ internal static partial class RelationalOps
     {
         var counts = new Dictionary<long, int>(count);
         int remaining = count;
-        foreach (var batch in JoinRunBatches(build, ct))
+        foreach (var batch in BorrowJoinRunBatches(build, ct))
         {
             using (batch)
             {
@@ -28,7 +28,7 @@ internal static partial class RelationalOps
         if (remaining != 0) throw new InvalidDataException("Incomplete join partition.");
         QueryResources.Current.RecordCountedReplay(count);
         using var output = new JoinProbeOutput(schema, [], options, ct, shareProbe: false);
-        foreach (var batch in JoinRunBatches(probe, ct))
+        foreach (var batch in BorrowJoinRunBatches(probe, ct))
         {
             using var owner = new BatchOwner(batch);
             QueryResources.Current.RecordArrowJoinSpill(0, batch.Length);
@@ -71,7 +71,7 @@ internal static partial class RelationalOps
         bool complete = false;
         try
         {
-            foreach (var batch in JoinRunBatches(run, ct))
+            foreach (var batch in BorrowJoinRunBatches(run, ct))
             {
                 using (batch)
                 {
@@ -93,7 +93,7 @@ internal static partial class RelationalOps
         // Gather even contiguous selections: outputs must own their buffers
         // once the accounted partition frame is released or the reader advances.
         using var output = new JoinProbeOutput(schema, [], options, ct, shareProbe: false);
-        foreach (var batch in JoinRunBatches(run, ct))
+        foreach (var batch in BorrowJoinRunBatches(run, ct))
         {
             using var owner = new BatchOwner(batch);
             var column = batch.Column(key);

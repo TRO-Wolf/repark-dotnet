@@ -248,6 +248,12 @@ All three compact probes reserve selected rows and output frames against the sha
 `compactKeyBuildRows` and `compactKeyProbeRows` count non-null keys retained and probe rows examined by completed in-memory builds. `compactBitmapBuildRows` counts the subset of retained keys in builds that finished in bitmap form, including zero if present. A build that returned to hashing contributes zero to this subset. A build that switches to partitions contributes zero to all three. Set `compact_key_join=False` to compare with standard partitioning. Disabling Arrow join spill also disables this optimization.
 
 
+### Reading bounded Arrow partitions
+
+Compact, counted and indexed spill joins copy the keys, payload and output that survive a cursor advance. Their [partition reader](../src/RePark/Operators/Joins/JoinRunReader.cs) can borrow one pooled byte array for a complete immutable IPC run. It reserves the existing frame budget first. The file must be at most 512 KiB and the file size plus 4 KiB must fit in half that budget to allow for bucket rounding. The reader also checks the actual rental size. Oversized runs and rentals use the existing 32 KiB streaming reader.
+
+Batches can refer directly to the borrowed file bytes. Each consumer must finish with a batch before advancing. The iterator closes the reader and returns the cleared buffer on completion, early exit, cancellation or error. Readers whose consumers can retain slices stay on the streaming path. Idle arrays in the .NET pool can outlive the query. The tracked reservation covers the live buffer, while process RSS also includes idle arrays.
+
 ### Compact spill replay
 
 A partition of proven unique integer keys may fit in memory even when the whole build spills. For partitions admitted by the ordinary in-memory replay limits, the engine can construct an exact compact set directly from Arrow columns. It reserves space for a probe frame before building the set. If the set cannot be completed, the original runs are still intact and ordinary replay starts before any rows have been emitted. Oversized partitions retain the existing bounded replay order.

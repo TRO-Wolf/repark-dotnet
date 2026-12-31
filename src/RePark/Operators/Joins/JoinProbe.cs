@@ -135,23 +135,6 @@ internal static partial class RelationalOps
         }
     }
 
-    // This reader transfers each batch to the immediate consumer. Its frame
-    // reservation remains live through that consumer's yield points; outputs
-    // gather their values so they never pin unaccounted cursor-owned memory.
-    private static IEnumerable<RecordBatch> JoinRunBatches(SortRun? run, CancellationToken ct)
-    {
-        if (run is null) yield break;
-        using var memory = QueryResources.Current.MemoryAccount("Join Arrow partition reader");
-        memory.Reserve(run.MaxFrameBytes);
-        using var reader = OpenRun(run);
-        while (true)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (reader.ReadNextRecordBatch() is not { } batch) yield break;
-            yield return batch;
-        }
-    }
-
     private sealed class JoinProbeOutput(Schema schema, int[] rightColumns, EngineOptions options,
         CancellationToken token, bool shareProbe = true, IArrowArray? payload = null, ResidentJoinRows? resident = null) : IDisposable
     {
