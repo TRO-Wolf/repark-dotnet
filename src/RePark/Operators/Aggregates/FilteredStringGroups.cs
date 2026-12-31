@@ -333,6 +333,9 @@ internal static partial class RelationalOps
                 }
             }
 
+            // Avoid switching a running worker to an instrumented loop
+            // inside the per-row product and reduction passes.
+            [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             int ReduceInline(RecordBatch values, ReadOnlySpan<int> positions, int count,
                 CancellationToken token, ref int[]? overflow)
             {
