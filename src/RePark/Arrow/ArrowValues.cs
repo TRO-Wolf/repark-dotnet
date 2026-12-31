@@ -305,7 +305,6 @@ internal static class ArrowValues
     // Fixed-width gather writes each selected value directly into its independently owned
     // output buffers. Both raw buffers include the input offset. Decimal coefficients
     // are copied bit-for-bit without conversion through System.Decimal.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static IArrowArray GatherFixed<T>(IArrowArray array, ReadOnlySpan<int> indices,
         CancellationToken token, Func<ArrowBuffer, ArrowBuffer, int, int, IArrowArray> build)
         where T : unmanaged
@@ -322,11 +321,7 @@ internal static class ArrowValues
         byte[]? validity = null;
         if (inputNulls == 0 && !indices.Contains(-1))
         {
-            for (int i = 0; i < indices.Length; i++)
-            {
-                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                selected[i] = values[indices[i]];
-            }
+            CopySelected(values, indices, selected, token);
         }
         else
         {
@@ -347,6 +342,19 @@ internal static class ArrowValues
         }
         return build(new ArrowBuffer(bytes), nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!),
             indices.Length, nulls);
+    }
+
+    // Optimize just the non-null copy loop at first use. The published
+    // gather handles allocation, Arrow construction and nullable inputs.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void CopySelected<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> indices,
+        Span<T> selected, CancellationToken token) where T : unmanaged
+    {
+        for (int i = 0; i < indices.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            selected[i] = values[indices[i]];
+        }
     }
 
     private static BooleanArray GatherBooleans(BooleanArray array, ReadOnlySpan<int> indices, CancellationToken token)
