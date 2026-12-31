@@ -12,29 +12,28 @@ internal static partial class RelationalOps
             // Detection happened before any sorting, while this buffer filled.
             // Keep equal-key groups together and order only their second field.
             // All scratch is bounded value state; no second pair array is needed.
+            // Group boundaries and insertion into the short sorted prefix
+            // can share a pass. Leave longer groups to the general sorter.
             int start = 0;
             for (int end = 1; end <= count; end++)
             {
                 if ((end & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (end < count && values[end].SameKey(values[start])) continue;
-                int length = end - start;
-                if (length <= 7)
+                if (end < count && values[end].SameKey(values[start]))
                 {
-                    // Q21's order groups have at most seven rows. Insertion sort
-                    // avoids delegate setup and the general sort's partitioning.
-                    for (int i = start + 1; i < end; i++)
+                    if (end - start < 7 && values[end - 1].ValueAfter(values[end]))
                     {
-                        var pair = values[i];
-                        int j = i;
-                        while (j > start && values[j - 1].ValueAfter(pair))
+                        var pair = values[end];
+                        int j = end;
+                        do
                         {
                             values[j] = values[j - 1];
                             j--;
-                        }
+                        } while (j > start && values[j - 1].ValueAfter(pair));
                         values[j] = pair;
                     }
+                    continue;
                 }
-                else SortValueRange(values, start, end, token);
+                if (end - start > 7) SortValueRange(values, start, end, token);
                 start = end;
             }
             token.ThrowIfCancellationRequested();
