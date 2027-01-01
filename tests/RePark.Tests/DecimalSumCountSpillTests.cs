@@ -55,6 +55,31 @@ public sealed partial class PairDecimalGroupTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FullRangeRunsPackContiguousBucketsAndLongGaps(bool contiguous)
+    {
+        // Exercise target == source bucket throughout a full map, then
+        // an empty null bucket and gaps near the four-times range limit.
+        var rows = new (long? A, long? B, Int128? Value)[3 * 1024];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int k = (i * 359 + i / 1024) % 1024;
+            long? key = contiguous && k == 0 ? null : long.MinValue + k * (contiguous ? 1L : 4L);
+            rows[i] = (key, null, k % 13 == 0 ? null : i / 1024 - 1);
+        }
+        Write(true, false, rows);
+        var options = SpillOptions with { BatchSize = 127, MaxStateRows = 1024 };
+        QueryMetrics? metrics = null;
+        var expected = Read(SumCount(options with { BatchDecimalExpressions = false }, _ => { }));
+        var actual = Read(SumCount(options, m => metrics = m));
+        Assert.Equal(1024, actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.True(metrics!.SpillRuns >= 2);
+        AssertCleanSpill(metrics);
+    }
+
+    [Theory]
     [InlineData(false, -1024L)]
     [InlineData(true, long.MinValue)]
     [InlineData(true, long.MaxValue - 2048)]

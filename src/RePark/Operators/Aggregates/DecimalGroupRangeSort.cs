@@ -168,10 +168,10 @@ internal static partial class RelationalOps
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                 int source = positions[i];
-                if (source < 0) continue;
-                // target never exceeds i, so this cannot overwrite an
-                // unread bucket even when the range contains gaps.
-                positions[target++] = source;
+                // target <= i. A gap writes only to the next unused slot,
+                // which the next occupied bucket will overwrite.
+                positions[target] = source;
+                target += source >= 0 ? 1 : 0;
             }
 
             ApplyOrder(rows, positions, token);
