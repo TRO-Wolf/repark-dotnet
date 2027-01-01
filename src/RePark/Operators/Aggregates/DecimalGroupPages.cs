@@ -127,7 +127,10 @@ internal static partial class RelationalOps
 
             internal RunCursor(SortRun run, ResourceAccount memory, bool withCount)
             {
-                cursor = new SortCursor(run, memory);
+                // Even the widest IPC page has at most five 8-byte values
+                // per row plus validity. Rounded bodies fit the 96-byte
+                // charge, including the double-length 9-byte count pages.
+                cursor = new SortCursor(run, memory, poolFrames: true);
                 this.withCount = withCount;
             }
 

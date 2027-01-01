@@ -321,10 +321,14 @@ internal static partial class RelationalOps
         return new SpillRow(values, bytes, runPosition);
     }
 
-    private static FileStream OpenRunFile(SortRun run) =>
-        new(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan);
-
-    private static ArrowStreamReader OpenRun(SortRun run) => new(OpenRunFile(run));
+    // Opt in only when the run's frame reservation covers the pool's
+    // rounded capacity. The IPC reader transfers ownership to each batch.
+    private static ArrowStreamReader OpenRun(SortRun run, bool poolFrames = false)
+    {
+        var file = new FileStream(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan);
+        try { return poolFrames ? new(file, PooledArrowAllocator.Shared) : new(file); }
+        catch { file.Dispose(); throw; }
+    }
 
     private sealed class SortCursor : IDisposable
     {
@@ -335,12 +339,12 @@ internal static partial class RelationalOps
         internal int Index { get; set; }
         internal RowRef Current => new(Batch!, Index);
 
-        internal SortCursor(SortRun run, ResourceAccount account)
+        internal SortCursor(SortRun run, ResourceAccount account, bool poolFrames = false)
         {
             this.account = account;
             reserved = run.MaxFrameBytes;
             account.Reserve(reserved);
-            try { reader = OpenRun(run); }
+            try { reader = OpenRun(run, poolFrames); }
             catch { account.Release(reserved); throw; }
         }
 

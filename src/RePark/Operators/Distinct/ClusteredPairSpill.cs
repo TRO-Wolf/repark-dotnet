@@ -1,5 +1,4 @@
 using Apache.Arrow;
-using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 
 namespace RePark;
@@ -44,9 +43,8 @@ internal static partial class RelationalOps
                     // Two Int32 columns use eight bytes per row plus validity
                     // and padding. Even with pool rounding the IPC body fits
                     // PageBytes. Keep exact allocations for wider frames.
-                    using var stream = schema![0].DataType is Int32Type && schema[1].DataType is Int32Type
-                        ? new ArrowStreamReader(OpenRunFile(run), PooledArrowAllocator.Shared)
-                        : OpenRun(run);
+                    bool narrow = schema![0].DataType is Int32Type && schema[1].DataType is Int32Type;
+                    using var stream = OpenRun(run, poolFrames: narrow);
                     while (true)
                     {
                         token.ThrowIfCancellationRequested();
