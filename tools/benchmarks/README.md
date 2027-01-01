@@ -6,6 +6,8 @@ The [filtered distinct count join study](filtered-count-join.md) follows Q21 fro
 
 The [membership join checks](membership-prefix-ownership.md) reproduce a missing memory reservation and cursor leak during fallback. They include Q21 at two scales and 96 generated semi and anti join cases.
 
+The [optional payload trial](optional-payload-levels.md) compares required, optional and nullable columns with a regular selection, then checks the same reader on Q8 through 24 warm actions.
+
 The [changing density study](changing-selection-density.md) checks Q8 join payload reads with sparse starts, dense tails and the opposite pattern. It compares both join orders and counts the extra key reads on fallback.
 
 The [Q9 output trial](decimal-join-output.md) separates decimal gathers from order replay. It compares both costs at two scales and checks 96 warm actions at SF 0.1.

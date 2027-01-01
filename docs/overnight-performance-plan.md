@@ -20,6 +20,7 @@ Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet
 | `c7890c3` | [Q9 through 96 warm actions at SF 0.5](../tools/benchmarks/worker-cpu-at-scale.md) | CPU rose during parts of warm-up. Beyond call 24 both modes reduced elapsed time and CPU in both orders. |
 | `56d91a8` | [Changing Q8 selectivity](../tools/benchmarks/changing-selection-density.md) | Warm time fell on sparse starts with dense tails. Allocation increased. Two cold losses exceeded controls. |
 | `7778792` | [Q9 decimal output](../tools/benchmarks/decimal-join-output.md) | The trial lowered gather CPU at both scales. Late worker CPU did not consistently beat controls. Keep the existing implementation. |
+| `56d91a8` | [Optional Q8 payloads](../tools/benchmarks/optional-payload-levels.md) | A bulk level check helped a regular selection. Prestarted calls 9–24 at SF 0.25 rose from 75.1 to 80.7 ms. Keep the current reader. |
 
 Use `56d91a8` as the next baseline. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
 
