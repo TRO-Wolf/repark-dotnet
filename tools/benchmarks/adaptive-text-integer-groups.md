@@ -17,6 +17,8 @@ A and AA are separate installations of the engine at `3247aff`. B is the new Rel
 
 ## Single-query and mixed sessions
 
+The [longer worker study](worker-cpu-at-scale.md) checks the SF 0.5 result through 96 warm calls with the same pair of Release wheels.
+
 In isolation at SF 0.1, warm Q9 fell from 139.9 to 120.7 ms. The 15.1% and 12.3% improvements exceeded same-wheel variation in their respective orders. Aggregate self time fell from 25.39 to 16.06 ms and allocation on the driving thread from 3.00 to 0.11 MiB in that operator. JIT increased by 8.63 ms. Peak worker RSS increased by 3.1 MiB.
 
 At SF 0.5 the two warm changes were −11.9% and −12.2% beside same-wheel changes of +11.0% and −1.6%. The gain beyond the forward control was small. Aggregate self time fell from 112.16 to 66.67 ms and allocation from 14.65 to 0.13 MiB. Profile CPU rose from 910.9 to 1,053.0 ms, JIT from 97.81 to 209.57 ms and GC pause time from 38.5 to 45.3 ms. Join self time rose by 42.56 ms. These profiles follow the timed calls and cannot separate the effect of compilation from a change in execution cost. Recheck CPU across more warm calls before claiming a CPU improvement at this scale.

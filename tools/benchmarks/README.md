@@ -6,6 +6,8 @@ The [filtered distinct count join study](filtered-count-join.md) follows Q21 fro
 
 The [membership join checks](membership-prefix-ownership.md) reproduce a missing memory reservation and cursor leak during fallback. They include Q21 at two scales and 96 generated semi and anti join cases.
 
+The [Q9 worker follow-up](worker-cpu-at-scale.md) checks the early CPU increase at SF 0.5 through 96 warm calls. It separates elapsed time, process CPU and compilation for fresh and prestarted sessions.
+
 The [Q9 grouping study](adaptive-text-integer-groups.md) checks string and integer keys at two scales, in isolation, with other queries and through call 96. It includes spill and high-cardinality cases.
 
 The [Q9 session and join trace](late-session-join-cpu.md) checks Q3, Q9, Q16 and Q22 again, separates driver stages from worker CPU through 96 calls and records the SF 0.5 reference issue.

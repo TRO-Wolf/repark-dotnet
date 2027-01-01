@@ -17,6 +17,7 @@ Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet
 | `c7890c3` | [Q9 grouping](../tools/benchmarks/adaptive-text-integer-groups.md) | At SF 0.5, worker allocation fell from 70.23 to 55.71 MiB. Profile CPU rose after five warm calls. |
 | `7778792` | [Membership ownership](../tools/benchmarks/membership-prefix-ownership.md) | Fallback now retains the memory charge and closes the cursor even when replay never starts. |
 | `56d91a8` | [Q21 filtered counts](../tools/benchmarks/filtered-count-join.md) | The first grouped join avoided 16 runs at SF 0.1. At SF 0.25 the larger prefix still fell back. |
+| `c7890c3` | [Q9 through 96 warm actions at SF 0.5](../tools/benchmarks/worker-cpu-at-scale.md) | CPU rose during parts of warm-up. Beyond call 24 both modes reduced elapsed time and CPU in both orders. |
 
 Use `56d91a8` as the next baseline. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
 
