@@ -335,6 +335,38 @@ public sealed partial class DirectPairReductionTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void ReplayKeepsPartialPagesIsolatedWhileAnotherRunFinishes(bool narrow)
+    {
+        var rows = ClusteredRows(1717);
+        var schema = PairSchema(true, true);
+        var options = Options with { MaxStateRows = 2048, BatchSize = 127, NarrowPairSpill = narrow };
+        QueryMetrics? outer = null, inner = null;
+        using var reader = Bind(rows, schema, [0], options, m => outer = m).Read(default).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var first = reader.Current;
+
+        // The outer cursor is suspended mid-page. Reuse the same size
+        // classes with different values, offsets and a shorter last page.
+        var other = ClusteredRows(1589, 1);
+        Assert.Equal(Expected(other, [1]), Read(Bind(other, schema, [1], options, m => inner = m)));
+        var rest = new List<string>();
+        while (reader.MoveNext())
+        {
+            using var batch = reader.Current;
+            rest.AddRange(Values(batch));
+        }
+        reader.Dispose();
+        Assert.Equal(Expected(rows, [0]), Values(first).Concat(rest));
+        Assert.Equal(rows.Length, outer!.ReplayedPairRows);
+        Assert.Equal(other.Length, inner!.ReplayedPairRows);
+        Assert.Equal(narrow ? rows.Length : 0, outer.NarrowedPairSpillRows);
+        AssertClean(outer, options);
+        AssertClean(inner, options);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void ClosingOneRunReleasesDiskAndPreservesReturnedArrowBatch(bool cancel)
     {
         QueryMetrics? metrics = null;

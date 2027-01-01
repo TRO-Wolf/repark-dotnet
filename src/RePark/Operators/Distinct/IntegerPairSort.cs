@@ -211,7 +211,7 @@ internal static partial class RelationalOps
                     memory.HeldBytes <= memory.AvailableBytes / 16 && reducer!().CanReduceClustered(first))
                 {
                     var prefix = ordered.Complete();
-                    foreach (var batch in ReplayClusteredPairs(prefix, memory, reducer())) yield return batch;
+                    foreach (var batch in ordered.Replay(prefix, memory, reducer(), token)) yield return batch;
                     files!.Delete(prefix);
                     // Fall through to the usual resident reduction of the tail.
                 }
@@ -219,7 +219,7 @@ internal static partial class RelationalOps
                 {
                     var run = ordered.Complete();
                     ReleaseBuffer();
-                    foreach (var batch in ReplayClusteredPairs(run, memory, reducer!())) yield return batch;
+                    foreach (var batch in ordered.Replay(run, memory, reducer!(), token)) yield return batch;
                     yield break;
                 }
                 else AddRun(ordered.Complete());

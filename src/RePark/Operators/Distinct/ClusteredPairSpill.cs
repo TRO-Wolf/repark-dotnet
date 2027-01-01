@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 
 namespace RePark;
@@ -31,6 +32,34 @@ internal static partial class RelationalOps
                 using var pending = writer!;
                 writer = null;
                 return pending.Complete();
+            }
+
+            internal IEnumerable<RecordBatch> Replay(SortRun run, ResourceAccount memory,
+                IntegerDistinctCountReducer reducer, CancellationToken token)
+            {
+                var resources = QueryResources.Current;
+                memory.Reserve(run.MaxFrameBytes);
+                try
+                {
+                    // Two Int32 columns use eight bytes per row plus validity
+                    // and padding. Even with pool rounding the IPC body fits
+                    // PageBytes. Keep exact allocations for wider frames.
+                    using var stream = schema![0].DataType is Int32Type && schema[1].DataType is Int32Type
+                        ? new ArrowStreamReader(OpenRunFile(run), PooledArrowAllocator.Shared)
+                        : OpenRun(run);
+                    while (true)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        using var batch = stream.ReadNextRecordBatch();
+                        if (batch is null) yield break;
+                        resources.RecordReplayedPairRows(batch.Length);
+                        // Keep completed groups until full. The reader holds one
+                        // charged page and the caller flushes the final range.
+                        foreach (var output in reducer.ReadSortedBatch(batch, token, flushCompleted: false))
+                            yield return output;
+                    }
+                }
+                finally { memory.Release(run.MaxFrameBytes); }
             }
 
             public void Dispose() => writer?.Dispose();
@@ -72,29 +101,6 @@ internal static partial class RelationalOps
                 bool reuse = schema[0].DataType is Int32Type && schema[1].DataType is Int32Type;
                 foreach (var page in Pages(pairs, length, pageRows, memory, schema, reuse)) yield return page;
             }
-        }
-
-        private IEnumerable<RecordBatch> ReplayClusteredPairs(SortRun run, ResourceAccount memory,
-            IntegerDistinctCountReducer reducer)
-        {
-            var resources = QueryResources.Current;
-            memory.Reserve(run.MaxFrameBytes);
-            try
-            {
-                using var stream = OpenRun(run);
-                while (true)
-                {
-                    token.ThrowIfCancellationRequested();
-                    using var batch = stream.ReadNextRecordBatch();
-                    if (batch is null) yield break;
-                    resources.RecordReplayedPairRows(batch.Length);
-                    // Keep completed groups until full. The reader holds one
-                    // charged page and the caller flushes the final range.
-                    foreach (var output in reducer.ReadSortedBatch(batch, token, flushCompleted: false))
-                        yield return output;
-                }
-            }
-            finally { memory.Release(run.MaxFrameBytes); }
         }
     }
 }
