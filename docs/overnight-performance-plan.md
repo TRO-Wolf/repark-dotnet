@@ -4,7 +4,7 @@ Run from 01:38 to 09:38 UTC on 1 January 2027, or 20:38 on 31 December through 0
 
 Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet/pull/101). Compare to `aeea12e` only when reproducing the [previous regression](../tools/benchmarks/compact-page-and-width-checks.md#all-22-queries). Use the actual branch tip for each subsequent change. Record the revision and wheel digest for every comparison. Check the working tree and branch before writing, committing or pushing.
 
-The [first checkpoint](../tools/benchmarks/overnight-reader-widths.md) records the baseline controls, reader sweep and native decoder measurements.
+The [baseline checkpoint](../tools/benchmarks/overnight-reader-widths.md) records the controls, reader sweep and native decoder measurements. The [first execution change](../tools/benchmarks/early-spill-selection.md) applies the spill filter before copying columns. Use `137effa` as the next engine baseline.
 
 ## Work windows
 
@@ -31,6 +31,12 @@ The [first checkpoint](../tools/benchmarks/overnight-reader-widths.md) records t
 - Use the [observed position distributions](../tools/benchmarks/compact-page-and-width-checks.md#selective-decoding) at SF 0.1 and 0.25. Read the part key first. Compare ordinary Arrow decoding with actual native payload reads at gaps 32 and 256. Include the cost of opening readers, computing positions, seeking, decoding and materializing each selected batch. A smaller covered row count alone is insufficient.
 - Preserve row-group order, duplicates, nullable columns, decimal scale and empty selections. Verify exact projected values and row positions, including partial batches and page boundaries. Measure CPU, skipped values, native calls and peak retained buffers.
 - Any production path must use an already complete eligible resident membership index with a bounded lifetime. Keep the downstream join for duplicate expansion. Fall back before consuming the source if the key set is incomplete, swapped, spilled or unsupported. Keep deletes, position-sensitive scans, remote streams and unsupported nested columns on their established paths. Cover cancellation, early disposal and quota failure.
+
+The first profiles show why the standalone decoder needs two integration tests. At SF 0.1 the part lookup runs first, with 147 build rows. At SF 0.25 the supplier lookup runs first, and the 360-row part lookup is downstream. Both orders have a separate order-key membership filter. The lineitem scan projects 600,572 and 1,499,579 rows respectively, before the chain narrows them to 282 and 686. Check both physical orders and the ordinary path with runtime filters disabled.
+
+- Trace [join ordering](../src/RePark/Execution/JoinSequence.cs) through [filter activation](../src/RePark/Execution/JoinChainFilter.cs). Distinguish an eligible first probe from a later filter. Avoid changing join order to force eligibility. Keep all other active selections. The standalone benchmark's private key set is only a control.
+- Start with a flat local [Parquet scan](../src/RePark/Storage/Parquet/ParquetScan.cs). Check the physical schema and budget before reading. Use the same pinned file for all columns. In the [parallel reader](../src/RePark/Storage/Parquet/ParquetParallelScan.cs) keep each column reader local to its row group, reserve scratch for every live reader and publish results in order. Drain or cancel pending jobs before releasing borrowed membership.
+- Check raw decoder calls and skipped positions independently. Include nonselective, empty, all-null and heavily duplicated keys, row groups with no matches, limited read-ahead and cancellation during a skip. Reject a change that needs unbounded key copies or leaves a cached selection narrowed for a later consumer.
 
 ### Q21 startup
 

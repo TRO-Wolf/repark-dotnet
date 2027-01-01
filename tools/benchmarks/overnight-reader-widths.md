@@ -1,6 +1,6 @@
 # Q3 regression, Q8 selective reads and worker baselines
 
-This is the first checkpoint of the [overnight plan](../../docs/overnight-performance-plan.md). The installed engine is unchanged from `cac82cf`. Separate the small resident Q3 regression from the larger spill workload. Q8 warrants a full-query experiment. Leave the Parquet reader count and decoder defaults unchanged.
+This is the first checkpoint of the [overnight plan](../../docs/overnight-performance-plan.md). These controls used the installed `cac82cf` engine. The [subsequent Q3 experiment](early-spill-selection.md) covers the separate spill path. Separate the small resident Q3 regression from the larger spill workload. Q8 warrants a full-query experiment. Leave the Parquet reader count and decoder defaults unchanged.
 
 ## Inputs and method
 
@@ -48,6 +48,7 @@ MiB except pause (ms), Gen2 collections, spill runs and peak spill bytes. Worker
 | separate | 3 | 5.4 / 5.4 | 5.2 / 5.2 | 6.9 / 6.7 | 4.0 / 4.0 | 264.2 / 262.5 | 3.2 / 3.2 | 2.8 / 2.8 | 0.0 / 0.0 | 0.0 / 0.0 | 631 |
 | scale | 3 | 68.9 / 68.9 | 68.3 / 68.3 | 32.9 / 35.2 | 7.0 / 7.0 | 294.0 / 296.1 | 10.7 / 10.7 | 1.4 / 1.4 | 16.0 / 16.0 | 1344672.0 / 1344672.0 | 763 |
 | scale | 8 | 11.5 / 11.5 | 10.9 / 10.9 | 16.3 / 16.7 | 10.5 / 10.5 | 296.4 / 289.7 | 6.3 / 6.3 | 1.8 / 1.8 | 0.0 / 0.0 | 0.0 / 0.0 | 763 |
+
 The earlier 10.0% Q3 regression at SF 0.1 did not repeat consistently. Both new comparisons split by order. In isolation the mean warm time fell from 31.8 to 31.3 ms, with higher median decoder time. This leaves the original regression open. Q8 slowed in both orders at SF 0.1 and split at SF 0.25. The host also produced substantial changes with the same wheel, particularly on Q7.
 
 The path changes at SF 0.25. A separate baseline profile found 15,224 build rows at SF 0.1 and no spill. The scan emitted 3,321 rows with resident membership. At SF 0.25 the build held 37,160 rows across eight partitions. The scan emitted 810,212 rows, then the existing spill filter rejected 799,354. Staging received 10,858, with 7,816 exact matches after replay. Median exclusive join time was 98.6 ms and the lineitem scan took 45.2 ms. Test applying the completed filter before gathering scan columns. Keep the exact replay and all staging checks on cached input.
@@ -68,6 +69,7 @@ The following reader sweep uses A, four execution lanes and 26 warm calls plus f
 | 8 | 2 | 56.75 | 59.26 | 58.01 | 7.07 | 94.04 | 54.05 | 21.84 | 0.88 |
 | 8 | 3 | 46.72 | 39.81 | 43.27 | 4.62 | 78.86 | 51.11 | 16.44 | 1.31 |
 | 8 | 4 | 38.92 | 39.6 | 39.26 | 2.15 | 74.21 | 48.97 | 12.54 | 1.75 |
+
 One or two readers cost more elapsed time on all three queries. Three and four were close on Q3, and four was faster on Q8. Changing the default reader count does not address the Q3 regression.
 
 ## Q8 native payloads
@@ -90,6 +92,7 @@ Run three processes per scale with one untimed pass per mode and twelve timed ro
 | 0.25 | 4 | 0 | 46.94 | 32.02 | 37.17 | 5.72 | 120.26 | 1.5 | 135168 | 0 |
 | 0.25 | 4 | 32 | 38.0 | 31.15 | 34.8 | 5.79 | 113.35 | 2.64 | 438272 | 5821412 |
 | 0.25 | 4 | 256 | 27.58 | 29.39 | 27.94 | 1.79 | 101.77 | 2.64 | 438272 | 2638964 |
+
 With four readers, gap 256 beat full projection in all six process medians. Mean elapsed fell 9.1% and 24.8% by scale. Some individual half-round comparisons split or tied, particularly with the large full-projection MAD at SF 0.25. Managed allocation rose by 0.47 and 1.14 MiB, and scratch by 303,104 bytes. Gap 32 skipped more values but took longer. The experiment omits production queueing, building the key set, join multiplicity and aggregation. The next decision requires an end-to-end comparison, including first pull and native memory. No scan policy changed.
 
 ## Q21 startup and Q9 session age
@@ -119,6 +122,7 @@ Use two installations of A in order A, AA, AA, A. At SF 0.1 each invocation runs
 | 9 | prestarted_runtime | 13 | 24 | 146.44 | 139.33 | 233.75 | 266.85 | 48.82 | 15.74 |
 | 9 | prestarted_runtime | 25 | 48 | 139.12 | 134.68 | 228.75 | 292.82 | 54.3 | 15.31 |
 | 9 | prestarted_runtime | 49 | 96 | 83.56 | 79.89 | 155.0 | 295.27 | 26.26 | 11.73 |
+
 Q21 launch plus first parse averaged 41.57 ms and repeat parse 1.26 ms. Prestarting moved 36.62 ms out of the measured first action. Include initialization when evaluating actual startup. Five independent operator profiles attributed median exclusive times of 37.2 ms to the join and 25.0 and 17.3 ms to the two distinct-count stages. These are warm profiles and cannot assign cold compilation time.
 
 Q9 launch plus parse averaged 41.78 ms and repeat parse 1.22 ms. Fresh-worker CPU peaked in calls 13–24, then fell from 187.50 ms in calls 25–48 to 148.75 ms in calls 49–96. Resident memory stayed elevated. A separate set of five profiles measured median join self time of 66.9 ms and aggregate self time of 36.5 ms. Measure replay and output within the late window before attributing its CPU to one stage. Runtime instrumentation changes the timings.

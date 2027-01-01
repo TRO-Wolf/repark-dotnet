@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [spill filter study](early-spill-selection.md) measures selection before gathering Q3 probes, checks Q21 first actions and Q9 worker CPU, and reports both 22-query sweeps and longer repeats.
+
 The [reader and worker baselines](overnight-reader-widths.md) separate resident and spilling Q3, compare one to four Parquet readers and measure Q21 startup and Q9 over 96 calls. The [native Q8 experiment](selective_payload_native/README.md) checks selective payload decoding against full projection.
 
 The [compact page and width checks](compact-page-and-width-checks.md) measure Q17 spill packing, Q21 width checks and Q9 probe text handling. They include Q7 and Q8 selection ranges, same-build controls and both 22-query modes.
