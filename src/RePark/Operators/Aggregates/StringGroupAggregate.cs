@@ -491,7 +491,6 @@ internal static partial class RelationalOps
             return ovfCount;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private bool ResolveGroupIds(StringArray k0, StringArray? k1, int start, int len, int[] groupIds,
             bool allowFreeze, Span<int> overflow, out int singleId, out int ovfCount, CancellationToken ct)
         {
@@ -932,7 +931,6 @@ internal static partial class RelationalOps
                 }
             }
 
-            [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             internal void AddBatchMapped(RecordBatch batch, int start, ReadOnlySpan<int> groupIds, CancellationToken ct)
             {
                 int len = groupIds.Length;

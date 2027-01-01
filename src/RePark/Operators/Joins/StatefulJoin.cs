@@ -685,7 +685,6 @@ internal static partial class RelationalOps
         };
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static StringArray GatherJoinStringsIds(List<RecordBatch> batches, PooledPages<BuildRowEntry> entries,
         ReadOnlySpan<int> matchIds, int column, CancellationToken ct)
     {
