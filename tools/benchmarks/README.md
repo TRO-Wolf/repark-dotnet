@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [Q21 pair reader study](parallel-parquet-pairs.md) separates process launch, first execution, GC and join costs over 52 warm actions. It includes both 22-query sweeps, longer repeats and the cost of pooled Arrow buffers.
+
 The [Q8 join and payload study](selective-join-payloads.md) compares selective Parquet decoding with the ordinary scan in both join orders. It includes native call counts, dense fallback costs, bounded scratch, skew and both 22-query runs.
 
 The [filtered build study](narrowing-filtered-builds.md) checks the resident Q3 regression and measures Q3 and Q8 order selection, including sparse matches, full batches, retained memory and both 22-query modes.

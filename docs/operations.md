@@ -87,10 +87,11 @@ Use `frame.profile()` to inspect work done by the native Parquet data readers. I
 
 | Profile field | Interpretation |
 | --- | --- |
-| `parquetDecoderCalls` | Completed Arrow record batch pulls, including end-of-stream responses. Early close can leave a reader short of its final pull. |
+| `parquetDecoderCalls` | Completed decoder pulls, including end-of-stream responses. A pair reader counts one pull per assembled batch and one completion check per exhausted group. Early close can leave a reader short of its final pull. |
 | `parquetDecoderBatches` | Non-null batches returned by those pulls, before slicing for the consumer. |
 | `parquetDecoderRows`, `maxParquetDecoderBatchRows` | Total physical rows and the largest physical batch. Repeated scans and read-ahead can include rows the consumer never sees. |
-| `parquetDecoderMilliseconds` | Sum of elapsed time inside the pulls, including I/O. Concurrent readers can overlap. |
+| `parquetPairRows` | Subset of decoder rows read by the [parallel integer pair reader](../tools/benchmarks/parallel-parquet-pairs.md). Counts physical rows before predicate evaluation, once per scan. |
+| `parquetDecoderMilliseconds` | Sum of elapsed time inside the pulls, including I/O. Pair pulls include physical reads, null expansion and Arrow buffer construction. Concurrent readers can overlap. |
 | `parquetReaderWaitMilliseconds` | Time the driver spent waiting on incomplete parallel reader channels. Serial reads have no channel wait. |
 
 These counters exclude footer setup, replay of already decoded pages, low-level selective payload gathers and separate Iceberg delete-file reads. A late-materialized scan counts the Arrow predicate batches. The driver collects parallel job totals after joining the readers, including work completed before cancellation. A row group can require many pulls and a single pull can span several groups. Compare batch counts and rows with `parquetColumnChunksRead` and `maxParquetReadersPerScan`. Adding reader wait to pull time would double-count overlapping work.
