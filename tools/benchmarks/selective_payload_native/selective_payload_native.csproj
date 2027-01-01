@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Match the existing native benchmark test assembly for internal readers. -->
+    <AssemblyName>RePark.Tests</AssemblyName>
+    <EngineProject Condition="'$(EngineProject)' == ''">../../../src/RePark/RePark.csproj</EngineProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(EngineProject)" />
+  </ItemGroup>
+</Project>
