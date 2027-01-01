@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Array = System.Array;
 
 namespace RePark;
@@ -230,9 +231,23 @@ internal static partial class RelationalOps
         object? previous = null;
         bool haveGroup = false;
         long count = 0;
-        foreach (var batch in ExternalSort(projected, ordering, options, ct))
+        // Projected keys must form a complete prefix. Repeated keys and
+        // arguments that also group the input use the general page reducer.
+        bool borrow = options.CompactStringGroups && argument == groupKeys.Length &&
+            groupKeys.Select((key, index) => key == index).All(same => same) &&
+            groupKeys.Any(i => projected.Schema[i].DataType is StringType) &&
+            projected.Schema[argument].DataType is Int32Type or Int64Type &&
+            groupKeys.All(i => projected.Schema[i].DataType is StringType or Int32Type or Int64Type);
+        foreach (var segment in SortSegments(projected, ordering, options, ct, long.MaxValue, null,
+            borrow ? groupKeys : null, borrow))
         {
-            using (batch)
+            if (segment.Rows is { } rows)
+            {
+                foreach (var result in CountSortedRows(rows, argument, output, options, memory, ct))
+                    yield return result;
+                yield break;
+            }
+            using (var batch = segment.Batch!)
             {
                 for (int row = 0; row < batch.Length; row++)
                 {
@@ -307,6 +322,56 @@ internal static partial class RelationalOps
             completed.Clear();
             memory.Release(completedBytes);
             completedBytes = 0;
+            return result;
+        }
+    }
+
+    // The sorter owns and charges every scalar until the last output page.
+    // Reduce its ordered rows directly, without rebuilding the entire input
+    // as Arrow arrays and decoding the same strings and integers again.
+    private static IEnumerable<RecordBatch> CountSortedRows(List<SpillRow> rows, int argument, Schema output,
+        EngineOptions options, ResourceAccount memory, CancellationToken ct)
+    {
+        var page = new List<(object?[] Keys, long Count)>();
+        long bytes = 0;
+        for (int start = 0; start < rows.Count;)
+        {
+            ct.ThrowIfCancellationRequested();
+            var first = rows[start];
+            long charge = GroupStateBytes(0) + first.Bytes;
+            if (page.Count > 0 && (page.Count >= options.BatchSize || page.Count >= options.MaxStateRows ||
+                charge > memory.AvailableBytes || bytes >= (memory.HeldBytes + memory.AvailableBytes) / 16))
+                yield return Flush();
+            memory.Reserve(charge);
+            bytes += charge;
+            object? previous = null;
+            long count = 0;
+            do
+            {
+                if ((start & 1023) == 0) ct.ThrowIfCancellationRequested();
+                var value = rows[start++].Values[argument];
+                if (value is null || value.Equals(previous)) continue;
+                previous = value;
+                count++;
+            } while (start < rows.Count && SameGroup(first.Values, rows[start].Values));
+            page.Add((first.Values, count));
+        }
+        if (page.Count > 0) yield return Flush();
+
+        bool SameGroup(object?[] left, object?[] right)
+        {
+            for (int i = 0; i < argument; i++)
+                if (!Equals(left[i], right[i])) return false;
+            return true;
+        }
+
+        RecordBatch Flush()
+        {
+            var result = BuildBatch(output, page.Count, (column, row) =>
+                column == argument ? page[row].Count : page[row].Keys[column]);
+            page.Clear();
+            memory.Release(bytes);
+            bytes = 0;
             return result;
         }
     }

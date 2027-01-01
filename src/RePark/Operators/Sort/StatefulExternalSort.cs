@@ -18,6 +18,15 @@ internal static partial class RelationalOps
 
     private static IEnumerable<RecordBatch> ExternalSort(Relation input, SortKey[] keys, EngineOptions options,
         CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null, int[]? sharedKeys = null)
+        => SortSegments(input, keys, options, ct, limit, prefix, sharedKeys, borrowRows: false)
+            .Select(segment => segment.Batch!);
+
+    // A reducer can borrow the one complete sorted buffer until it advances
+    // or disposes the iterator. Spilled input always uses owned Arrow batches.
+    private readonly record struct SortSegment(RecordBatch? Batch, List<SpillRow>? Rows);
+
+    private static IEnumerable<SortSegment> SortSegments(Relation input, SortKey[] keys, EngineOptions options,
+        CancellationToken ct, long limit, SortRun? prefix, int[]? sharedKeys, bool borrowRows)
     {
         ct.ThrowIfCancellationRequested();
         foreach (var key in keys)
@@ -104,8 +113,13 @@ internal static partial class RelationalOps
         if (levels.Count == 0 && prefix is null)
         {
             SortBuffer();
+            if (borrowRows && rows.Count > 0)
+            {
+                yield return new(null, rows);
+                yield break;
+            }
             foreach (var page in BufferPages())
-                yield return page.Batch;
+                yield return new(page.Batch, null);
             yield break;
         }
 
@@ -121,7 +135,7 @@ internal static partial class RelationalOps
         for (int i = 0; i < carries; i++)
             final = MergeFiles(levelsInUse[i], final);
         foreach (var page in Merge(prefix ?? levelsInUse[^1], final))
-            yield return page.Batch;
+            yield return new(page.Batch, null);
 
         void SortBuffer()
         {

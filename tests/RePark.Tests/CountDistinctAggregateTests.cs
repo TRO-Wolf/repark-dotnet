@@ -16,6 +16,42 @@ public sealed class CountDistinctAggregateTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void BufferedTextGroupsMatchPageReductionAcrossBatchesAndSpill(bool spill)
+    {
+        const int length = 1937;
+        var labels = new object?[] { "z", "a😀", "a\ue000", "", null, "a😀x" };
+        var rows = Enumerable.Range(0, length).ToArray();
+        Write([new("v", Int64Type.Default, true), new("key", Int32Type.Default, true),
+            new("label", StringType.Default, true)],
+            [rows.Select(i => i / 7 % 6 == 4 || i % 11 == 0 ? null :
+                (object?)(i % 3 == 0 ? long.MinValue : long.MaxValue)).ToArray(),
+             rows.Select(i => i / 7 % 5 == 0 ? null : (object?)(i / 7 % 17)).ToArray(),
+             rows.Select(i => labels[i / 7 % labels.Length]).ToArray()], frameSize: 29);
+        var metrics = new[] { Metric("count_distinct", "v", "n") };
+        string[] keys = ["label", "key"];
+        var options = Options(true) with { MaxStateRows = spill ? 57 : 4096, MaxMemoryBytes = 8 << 20 };
+        var reference = Bind(metrics, keys, options with { CompactStringGroups = false });
+        QueryMetrics? observed = null;
+        var candidate = Bind(metrics, keys, options, m => observed = m);
+        Assert.Equal(Read(reference), Read(candidate));
+        Assert.Equal(spill, observed!.SpillRuns > 0);
+        AssertClean(observed);
+        using var stop = new CancellationTokenSource();
+        using var reader = candidate.Read(stop.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var first = reader.Current;
+        stop.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        reader.Dispose();
+        Assert.InRange(first.Length, 1, options.BatchSize);
+        Assert.Equal(0, ((Int64Array)first.Column(2)).GetValue(0));
+        AssertClean(observed);
+        AssertNoSpillFiles();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void SpilledCompositeGroupsMatchHashAcrossPagesAndRetainOutput(bool duplicateAlias)
     {
         const int size = 385;
