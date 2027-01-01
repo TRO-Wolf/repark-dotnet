@@ -19,11 +19,13 @@ public sealed class ParquetDecimalReadTests : IDisposable
     private static long Value(int row) => (row % 2 == 0 ? 1L : -1L) * (999_999_999_999_999_999L - row);
     private static bool Missing(int row) => row % 7 == 2 || row / BatchSize == 3;
 
-    private void Write(int groupRows, bool integer = true)
+    private void Write(int groupRows, bool integer = true, bool twoKeys = false)
     {
         var type = new Decimal128Type(18, 3);
-        var schema = new Schema([new Field("id", Int32Type.Default, false), new Field("amount", type, true),
-            new Field("required", type, false), new Field("date", Date32Type.Default, true)], null);
+        var fields = new List<Field> { new("id", Int32Type.Default, false), new("amount", type, true),
+            new("required", type, false), new("date", Date32Type.Default, true) };
+        if (twoKeys) fields.Add(new Field("other", Int64Type.Default, true));
+        var schema = new Schema(fields, null);
         int rows = groupRows * Groups + 37;
         var ids = new Int32Array.Builder();
         var amounts = new Decimal128Array.Builder(type);
@@ -38,7 +40,10 @@ public sealed class ParquetDecimalReadTests : IDisposable
             if (i % 3 == 0) dates.AppendNull();
             else dates.Append(DateTime.UnixEpoch.AddDays(i - 50));
         }
-        using var batch = new RecordBatch(schema, [ids.Build(), amounts.Build(), required.Build(), dates.Build()], rows);
+        var columns = new List<IArrowArray> { ids.Build(), amounts.Build(), required.Build(), dates.Build() };
+        if (twoKeys) columns.Add(ArrowValues.Build(Int64Type.Default,
+            Enumerable.Range(0, rows).Select(i => Missing(i) ? null : (object)(long.MinValue + i))));
+        using var batch = new RecordBatch(schema, columns, rows);
         using var builder = new WriterPropertiesBuilder();
         if (integer) builder.EnableStoreDecimalAsInteger();
         using var properties = builder.Build();
@@ -66,6 +71,8 @@ public sealed class ParquetDecimalReadTests : IDisposable
             Assert.Equal(Missing(id) ? null : (Int128?)Value(id), DecimalMath.Read(amounts, row));
             Assert.Equal((Int128)(-Value(id)), DecimalMath.Read(required, row));
             Assert.Equal(id % 3 == 0 ? null : (int?)(id - 50), ((Date32Array)batch.Column(3)).GetValue(row));
+            if (batch.ColumnCount == 5)
+                Assert.Equal(Missing(id) ? null : (long?)(long.MinValue + id), ((Int64Array)batch.Column(4)).GetValue(row));
         }
     }
 
@@ -91,6 +98,31 @@ public sealed class ParquetDecimalReadTests : IDisposable
         Assert.Equal(Groups * groupRows + 37, start);
         Released();
         return lengths;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SerialDecimalJoinProjectionKeepsNativeBoundariesAndOwnsItsOutput(bool integer)
+    {
+        const int groupRows = BatchSize * 2 + 47;
+        Write(groupRows, integer, twoKeys: true);
+        var serial = Options with { ParquetParallelism = 1 };
+        var expected = Drain(groupRows, serial with { MaxMemoryBytes = 65536 });
+        Assert.Equal(0, metrics!.ParquetDecimalRows);
+        using var stop = new CancellationTokenSource();
+        using var reader = Read(serial, false, stop.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var slice = reader.Current.SliceShared(11, 1200);
+        reader.Current.Dispose();
+        stop.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        Released();
+        Assert.Equal(expected, Drain(groupRows, serial));
+        Assert.Equal(integer ? groupRows * Groups + 37 : 0, metrics.ParquetDecimalRows);
+        Assert.Equal(1, metrics.MaxParquetReadersPerScan);
+        Assert.Equal(0, metrics.ParquetQueuedBatches);
+        Check(slice, 11);
     }
 
     [Fact]

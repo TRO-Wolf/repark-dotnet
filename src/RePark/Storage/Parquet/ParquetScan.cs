@@ -334,6 +334,30 @@ internal static partial class ParquetScan
                         ? NormalizeIcebergBatch(batch, schema, token) : batch;
                 yield break;
             }
+            // Wide decimal projections with two integer keys can use one
+            // fixed-width lane on the driver. Keep the usual group pruning
+            // and batch boundaries without starting a queue or another reader.
+            if (parallelism == 1 && handle is null && iceberg is null && streamFactory is null &&
+                columns.Length is >= 4 and <= 6 &&
+                !coalesce && !verifyRows && grouped == GroupRead.None && physicalBatchSize is null &&
+                schema.FieldsList.Count(f => f.DataType is Decimal128Type) >= 2 &&
+                schema.FieldsList.Count(f => f.DataType is Int32Type or Int64Type) == 2)
+            {
+                using var serial = ParquetFixedWidthRead.TryCreate(reader, schema, columns, batchSize, 1, resources,
+                    allowPairs: false);
+                if (serial is not null)
+                {
+                    var lane = new ParquetFixedWidthRead.Lane(serial);
+                    foreach (var selected in SelectedGroups())
+                    {
+                        resources.RecordParquetRead(columns.Length);
+                        resources.RecordParquetReaders(1);
+                        foreach (var batch in lane.Read(reader, selected, columns, resources.ParquetDecoder, token))
+                            yield return batch;
+                    }
+                    yield break;
+                }
+            }
             if (coalesce && iceberg is null)
             {
                 foreach (var batch in ReadGroupRuns(reader, SelectedGroups(), columns, resources, token))
