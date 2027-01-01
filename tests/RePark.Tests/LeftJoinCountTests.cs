@@ -5,13 +5,16 @@ using Xunit;
 
 namespace RePark.Tests;
 
-public sealed class LeftJoinCountTests
+public sealed class LeftJoinCountTests : IDisposable
 {
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-left-count-");
+    public void Dispose() => root.Delete(true);
+
     private static readonly EngineOptions Options = new(BatchSize: 2);
     private QueryMetrics? metrics;
 
     private static Relation Bind(EngineOptions options, long?[] left, (long? Key, int? Value)[] right,
-        bool narrow = false, string? column = "v", bool extra = false)
+        bool narrow = false, string? column = "v", bool extra = false, long? footerRows = null, Action? onLeft = null)
     {
         IArrowType type = narrow ? Int32Type.Default : Int64Type.Default;
         var key = new Field("k", type, true);
@@ -26,6 +29,17 @@ public sealed class LeftJoinCountTests
             var values = ArrowValues.Build(Int32Type.Default, rows.Select(row => (object?)row.Value));
             return new RecordBatch(rs, narrow ? [keys, values] : [values, keys], rows.Length);
         }));
+        if (footerRows is long bound)
+        {
+            var projected = new Schema([key], null);
+            lhs = new Relation(projected, _ =>
+            {
+                onLeft?.Invoke();
+                return left.Chunk(options.BatchSize).Select(rows =>
+                    new RecordBatch(projected, [Keys(rows)], rows.Length));
+            }) { Estimate = _ => new RelationEstimate(bound, bound * 8, true, "parquet-footer") };
+            rhs = rhs with { Estimate = _ => new RelationEstimate(right.Length, right.Length * 12, false, "parquet-footer") };
+        }
         var input = JsonSerializer.SerializeToElement(new
         {
             op = "join", how = "left", keys = new[] { "k" }, left = true, right = false
@@ -65,6 +79,68 @@ public sealed class LeftJoinCountTests
     {
         Assert.Equal(0, metrics!.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BoundedProbeCountsLargeRightStreamIntoSmallNullableLeftSide(bool narrow)
+    {
+        var options = new EngineOptions(BatchSize: 32, MaxStateRows: 128, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: root.FullName);
+        long min = narrow ? int.MinValue : long.MinValue;
+        long?[] left = [min, null, 2, 0, min, null, 1];
+        var right = Enumerable.Repeat<(long?, int?)>((min, 1), 512)
+            .Concat([(null, 7), (min, null), (1, null), (0, 0), (3, 1)]).ToArray();
+        var plan = Bind(options, left, right, narrow, footerRows: left.Length);
+        Assert.True(plan.IsLeftJoinCount);
+        var result = Read(plan, options);
+        Assert.Equal([(min, 1024L), (null, 0L), (2L, 0L), (0L, 1L), (1L, 0L)], result);
+        Assert.Equal(0, metrics!.SpillBytesWritten);
+        Assert.Equal(result, Read(plan, options));
+        var reference = options with { FuseMultiAggregate = false };
+        var ordinary = Bind(reference, left, right, narrow, footerRows: left.Length);
+        Assert.Equal(Read(ordinary, reference).Order(), result.Order());
+        Assert.Empty(root.EnumerateFileSystemInfos());
+        Assert.Empty(Read(Bind(options, [], right, narrow, footerRows: 0), options));
+        Assert.All(Read(Bind(options, left, [], narrow, footerRows: left.Length), options),
+            row => Assert.Equal(0, row.Count));
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(400)]
+    public void BoundedRefusalReplaysPrefixPendingBatchAndTailExactlyOnce(long estimate)
+    {
+        var options = new EngineOptions(BatchSize: 19, MaxStateRows: 128, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: root.FullName);
+        var left = Enumerable.Range(0, 300).Select(i => (long?)i).ToArray();
+        (long?, int?)[] right = [(0, 1), (125, 4), (125, 4), (299, 2)];
+        int reads = 0;
+        var plan = Bind(options, left, right, footerRows: estimate, onLeft: () => reads++);
+        var result = Read(plan, options);
+        Assert.Equal(1, reads);
+        Assert.True(metrics!.SpillRuns > 0);
+        Assert.Equal(left.Select(key => (key, key switch { 0 or 299 => 1L, 125 => 2L, _ => 0L })), result.Order());
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
+    [Fact]
+    public void BoundedCountCanBeCancelledAndReused()
+    {
+        var options = Options with { SpillDirectory = root.FullName };
+        var plan = Bind(options, [0, 1, 2, 3], [(3, 1)], footerRows: 4);
+        using var stop = new CancellationTokenSource();
+        using (var reader = QueryResources.Execute(plan, options, stop.Token, m => metrics = m).GetEnumerator())
+        {
+            Assert.True(reader.MoveNext());
+            reader.Current.Dispose();
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        }
+        AssertReleased();
+        Assert.Equal(4, Read(plan, options).Count);
+        Assert.Empty(root.EnumerateFileSystemInfos());
     }
 
     [Theory]

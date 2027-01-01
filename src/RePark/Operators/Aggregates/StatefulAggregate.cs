@@ -730,7 +730,12 @@ internal static partial class RelationalOps
         if (input.LeftCount is { } join && arguments.Count == 0 && keys is [var key] && key == join.LeftKey &&
             metrics is [{ Kind: AggregateKind.Count, Order: < 0 } count] && count.Input == join.Left.Schema.FieldsList.Count &&
             node.TryGetProperty("input", out var source) && source.GetProperty("op").GetString() == "join")
-            return CountLeftMatches(join, metrics, OutputSchema([input.Schema[key], count.Output]), options);
+        {
+            var output = OutputSchema([input.Schema[key], count.Output]);
+            return options.SpillDirectory is null
+                ? CountLeftMatches(join, metrics, output, options)
+                : BoundedLeftJoinCount(input, join, metrics, output, options);
+        }
         return Aggregate(input, keys, metrics, options);
 
         int BindArgument(JsonElement metric, string columnName, string expressionName, bool allowStruct)
