@@ -162,6 +162,10 @@ internal static partial class RelationalOps
             var firstValues = first.Values;
             var secondValues = second.Values;
             bool firstNulls = first.NullCount != 0, secondNulls = second.NullCount != 0;
+            if (!firstNulls && !secondNulls && groupFirst != groupSecond)
+                return groupFirst
+                    ? ReduceGroups(firstValues, secondValues, start, true, ct)
+                    : ReduceGroups(secondValues, firstValues, start, false, ct);
             for (int row = start; row < first.Length; row++)
             {
                 if ((row & 1023) == 0 || row == start) ct.ThrowIfCancellationRequested();
@@ -170,6 +174,39 @@ internal static partial class RelationalOps
                 if (!ReducePair(a, b)) return row;
             }
             return first.Length;
+        }
+
+        // Let the ordinary reducer handle the first tuple of each run, including
+        // page overlap and retry after a full output batch. Within a non-null
+        // run, only changes in the sorted second value add a distinct pair.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private int ReduceGroups<TKey, TValue>(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values,
+            int row, bool first, CancellationToken ct)
+            where TKey : unmanaged, IBinaryInteger<TKey>
+            where TValue : unmanaged, IBinaryInteger<TValue>
+        {
+            ct.ThrowIfCancellationRequested();
+            while (row < keys.Length)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                var key = keys[row];
+                var last = values[row];
+                if (!(first ? ReducePair(Widen(key), Widen(last)) : ReducePair(Widen(last), Widen(key))))
+                    return row;
+                int changes = 0;
+                while (++row < keys.Length && keys[row] == key)
+                {
+                    if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    var value = values[row];
+                    if (last != value) changes++;
+                    last = value;
+                }
+                count = checked(count + changes);
+                UniqueRows = checked(UniqueRows + changes);
+                if (first) previousSecond = Widen(last);
+                else previousFirst = Widen(last);
+            }
+            return row;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
