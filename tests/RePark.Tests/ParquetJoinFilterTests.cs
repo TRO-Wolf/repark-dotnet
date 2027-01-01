@@ -173,6 +173,9 @@ public sealed class ParquetJoinFilterTests : IDisposable
         Assert.Equal(0, metrics!.JoinChainFilterRows);
         Assert.Equal(actual, Run(options with { MaxStateRows = 3 }));
         Assert.Equal(8, metrics!.JoinChainFilterRows);
+        Assert.Equal(31, metrics.JoinFilterProbeRows);
+        Assert.Equal(28, metrics.JoinFilterRejectedRows);
+        if (profile) Assert.DoesNotContain(metrics.Operators, op => op.Rows == 31);
         Assert.Equal(actual, Run(options with { BatchJoinProbe = false }));
         Assert.Equal(actual, Run(options with { SparseJoinProbe = false }));
         Assert.Equal(8, metrics!.JoinChainFilterRows);
@@ -195,6 +198,53 @@ public sealed class ParquetJoinFilterTests : IDisposable
         Assert.Equal(combined.Concat(actual).Order(), Run(options with { ReuseParquetPages = false }, triple));
         Assert.Equal(64, metrics!.ParquetFilterReuseRows);
         Assert.True(metrics.JoinChainFilterRejectedRows >= 28);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SpilledSelectionChecksCompleteBuildAndStillReplaysHashCollisions(bool reuse)
+    {
+        // 1 and 2^32 have the same Int64 hash. Only 1 should match.
+        Write("events", ("id", ArrowValues.Build(Int32Type.Default, Enumerable.Range(0, 96).Cast<object>())),
+            ("sku", ArrowValues.Build(Int64Type.Default,
+                [1L, 1L, null, 1L << 32, 2L, .. Enumerable.Range(100, 90).Select(i => (object)(long)i), -9L])));
+        Write("products", ("sku", ArrowValues.Build(Int64Type.Default,
+                [1L, 1L, 2L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, -9L])),
+            ("region", ArrowValues.Build(Int32Type.Default, [1, 1, 2, 4, 4, 4, 4, 4, 4, 4, 4, 2])));
+        Write("regions", ("region", ArrowValues.Build(Int32Type.Default, [1, 1, 2, 3, 4, 5])));
+        var events = new { op = "filter", input = Table("events"),
+            predicate = new { op = "ge", left = new { col = "id" }, right = new { lit = 1 } } };
+        var regions = new { op = "filter", input = Table("regions"),
+            predicate = new { op = "lt", left = new { col = "region" }, right = new { lit = 3 } } };
+        object chain = Join(Join(events, Table("products"), "sku"), regions, "region");
+        object plan = reuse ? new { op = "union", left = chain, right = chain } : chain;
+        var options = Options with { MaxStateRows = 3, BatchSize = 8, ProfileOperators = true };
+
+        int[] Run(EngineOptions settings)
+        {
+            var query = QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, settings, m => metrics = m);
+            var ids = new List<int>();
+            foreach (var batch in query.Read(default))
+                using (batch)
+                    for (int i = 0; i < batch.Length; i++)
+                        ids.Add(((Int32Array)batch.Column(0)).GetValue(i)!.Value);
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentSpillBytes);
+            Assert.Empty(root.EnumerateDirectories());
+            return ids.Order().ToArray();
+        }
+
+        int[] expected = [1, 1, 1, 1, 4, 95];
+        if (reuse) expected = expected.Concat(expected).Order().ToArray();
+        Assert.Equal(expected, Run(options with { SparseJoinProbe = false }));
+        Assert.Contains(metrics!.Operators, op => op.Rows == 95);
+        Assert.Equal(expected, Run(options));
+        int copies = reuse ? 2 : 1;
+        Assert.Equal(95 * copies, metrics!.JoinFilterProbeRows);
+        Assert.Equal(91 * copies, metrics.JoinFilterRejectedRows);
+        Assert.Contains(metrics.SpillJoinDecisions, d => d.BuildSpilled == true && d.BuildRows == 4);
+        if (!reuse) Assert.DoesNotContain(metrics.Operators, op => op.Rows == 95);
     }
 
     [Fact]

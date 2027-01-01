@@ -2,14 +2,14 @@ using Apache.Arrow;
 
 namespace RePark;
 
-// Intersect a scan's completed predicate selection with resident membership
-// in place. A hit must still go through the join to expand duplicate rows.
+// Intersect a scan's completed predicate selection with membership in place.
+// A hit still needs the exact join for collisions and duplicate expansion.
 internal readonly record struct ProbeSelection(int Ordinal,
     Func<IArrowArray, int[], int, CancellationToken, int> Select);
 
-// Created afresh for one physical join plan. The downstream join installs
-// its existing resident index only while it pulls batches from the probe.
-// A swapped or spilled downstream build never activates the filter.
+// One physical join borrows a completed index only while pulling its probe.
+// Selection can also borrow the spill Bloom filter before partition staging.
+// The other chain filters still require a resident build.
 internal sealed class JoinChainFilter(int column, int producerInput, int batchSize) : IDisposable
 {
     internal int ProducerInput { get; } = producerInput;

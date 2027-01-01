@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Apache.Arrow;
 
 namespace RePark;
 
@@ -73,22 +74,47 @@ internal static partial class RelationalOps
         internal bool MayContainHash(int hashCode, bool hasNull)
         {
             probeRows++;
-            if (!hasNull)
-            {
-                var (hash, step) = Hashes(hashCode);
-                for (int i = 0; i < 4; i++, hash = unchecked(hash + step))
-                {
-                    uint bit = hash & mask;
-                    if ((bits[bit >> 3] & (1 << (int)(bit & 7))) == 0)
-                    {
-                        rejectedRows++;
-                        return false;
-                    }
-                }
-                return true;
-            }
+            if (!hasNull && Contains(hashCode)) return true;
             rejectedRows++;
             return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool Contains(int hashCode)
+        {
+            var (hash, step) = Hashes(hashCode);
+            for (int i = 0; i < 4; i++, hash = unchecked(hash + step))
+            {
+                uint bit = hash & mask;
+                if ((bits[bit >> 3] & (1 << (int)(bit & 7))) == 0) return false;
+            }
+            return true;
+        }
+
+        internal int SelectRows(IArrowArray keys, int[] rows, int count, CancellationToken token) => keys switch
+        {
+            Int32Array ints => SelectRows(ints, rows, count, token),
+            Int64Array longs => SelectRows(longs, rows, count, token),
+            _ => count
+        };
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private int SelectRows<T>(PrimitiveArray<T> keys, int[] rows, int count, CancellationToken token)
+            where T : struct, IEquatable<T>
+        {
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                int row = rows[i];
+                if ((!nullable || keys.IsValid(row)) && Contains(values[row].GetHashCode())) rows[kept++] = row;
+            }
+            // Survivors are counted at partition staging, including false positives.
+            probeRows += count - kept;
+            rejectedRows += count - kept;
+            return kept;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
