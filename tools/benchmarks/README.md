@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [count filter and Arrow partition study](count-key-and-replay-buffers.md) measures Q21 and Q9 worker allocation, separates fresh and prestarted execution, and checks the warm regressions from the 22-query comparison.
+
 The [integer replay study](strided-replay-and-first-pull.md) checks Q9 across 96 warm calls, splits Q3 and Q21 startup at schema delivery and repeats the [five-engine grouped query](strided-replay-and-first-pull.md#five-engine-check) with and without page reuse.
 
 The [overnight comparison](overnight-shift.md) checks the opening and final engines on all 22 queries. The [worker study](overnight-workers.md) follows Q3, Q8, Q9 and Q21 from launch through repeated actions. Use the [checkpoint index](../../docs/overnight-performance-plan.md#evidence-by-checkpoint) for individual changes.
