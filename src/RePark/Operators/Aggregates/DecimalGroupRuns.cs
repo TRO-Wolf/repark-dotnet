@@ -263,7 +263,12 @@ internal static partial class RelationalOps
             {
                 var bounds = MeasureBounds(buffer, count);
                 var schema = SpillSchema(bounds);
-                var run = files.Write(Pages(buffer, count, SpillRows(), schema, memory), token, schema);
+                // The initial run already owns its sorted rows. A packed
+                // key/count/sum needs nine bytes per row, so two pages fit
+                // the same frame allowance. Keep merge staging unchanged.
+                int rows = ReferenceEquals(schema, byteCounts)
+                    ? Math.Min(PageRows(), 2 * MaxSpillPageRows) : SpillRows();
+                var run = files.Write(Pages(buffer, count, rows, schema, memory), token, schema);
                 count = 0;
                 return new(run, bounds);
             }

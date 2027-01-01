@@ -9,6 +9,54 @@ public sealed partial class PairDecimalGroupTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void InitialPagesOnlyExpandForPackedCounts(bool packed)
+    {
+        const int size = 8192;
+        var rows = new (long? A, long? B, Int128? Value)[2 * size + 73];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int k = i % size;
+            long value = packed ? -k : (long)int.MaxValue + k;
+            rows[i] = (k == 0 ? null : k, null, k % 23 == 0 ? null : value);
+        }
+        Write(true, false, rows);
+        var options = SpillOptions with { BatchSize = size, MaxStateRows = size, MaxMemoryBytes = 32 << 20 };
+        QueryMetrics? metrics = null;
+        using (var reader = SumCount(options, m => metrics = m).Read(default).GetEnumerator())
+        {
+            Assert.True(reader.MoveNext());
+            using var result = reader.Current;
+            Assert.Equal(size, result.Length);
+            Assert.True(result.Column(0).IsNull(0));
+            int largest = 0;
+            foreach (var file in Directory.EnumerateFiles(options.SpillDirectory!, "*.arrows", SearchOption.AllDirectories))
+            {
+                using var ipc = new ArrowStreamReader(File.OpenRead(file));
+                while (ipc.ReadNextRecordBatch() is { } batch)
+                    using (batch) largest = Math.Max(largest, batch.Length);
+            }
+            Assert.Equal(packed ? 4096 : 2048, largest);
+            var sums = (Decimal128Array)result.Column(1);
+            var counts = (Int64Array)result.Column(2);
+            for (int k = 0; k < size; k++)
+            {
+                int n = k % 23 == 0 ? 0 : k < 73 ? 3 : 2;
+                Int128 value = packed ? -k : (long)int.MaxValue + k;
+                Assert.Equal(n, counts.GetValue(k));
+                Assert.Equal(n == 0 ? null : (Int128?)(value * n), DecimalMath.Read(sums, k));
+            }
+            Assert.False(reader.MoveNext());
+        }
+        Assert.Equal(3, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+        var tight = options with { MaxSpillBytes = metrics.PeakSpillBytes - 1 };
+        Assert.Throws<StateLimitException>(() => Read(SumCount(tight, x => metrics = x)));
+        AssertCleanSpill(metrics);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void CompactPagesHaveIndependentColumnsAndZeroNullPayloads(bool withCount)
     {
         const int size = 515;

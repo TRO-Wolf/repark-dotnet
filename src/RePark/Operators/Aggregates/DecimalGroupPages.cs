@@ -96,7 +96,7 @@ internal static partial class RelationalOps
             _ => narrow
         };
 
-        // Select typed column readers once per 2,048-row spill page instead of
+        // Select typed column readers once per spill page instead of
         // repeating interface lookups and type checks on every merged row.
         private sealed class RunCursor : IDisposable
         {
@@ -310,7 +310,11 @@ internal static partial class RelationalOps
                 token.ThrowIfCancellationRequested();
                 int length = Math.Min(pageRows, count - start);
                 // Charge both the builders and the owned Arrow output frame.
-                long bytes = 2048L + 96L * length;
+                // A 4,096-row byte-count page uses at most a 64 KiB rental
+                // plus two validity maps. The 192 KiB payload allowance also
+                // covers its Arrow frame. Keep the full charge on short pages.
+                long bytes = 2048L + 96L * (ReferenceEquals(schema, byteCounts)
+                    ? Math.Min(length, MaxSpillPageRows) : length);
                 memory.Reserve(bytes);
                 byte[]? payload = null;
                 try
