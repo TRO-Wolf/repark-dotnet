@@ -24,8 +24,10 @@ Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet
 | `0145df5` | [Q21 without row estimates](../tools/benchmarks/unestimated-counts.md) | At SF 0.1 the second grouped join reduced runs from 36 to 20. At SF 0.25 the join still fell back. |
 | `fc233f2` | [Q3 date groups](../tools/benchmarks/date-group-runs.md) | The revised check cut worker allocation by 5.4% at SF 0.1 and 1.5% at SF 0.25. First actions varied. |
 | `fc233f2` | [Q3 and Q21 together](../tools/benchmarks/date-groups-and-count-joins.md) | Fresh Q21 improved on calls 29–52. First actions on both queries remained variable. |
+| `fc233f2` | [Opening and final wheels](../tools/benchmarks/overnight-shift.md) | The bounded warm sum fell 3.4%, serial rose 0.5% and both first-action sums rose. |
+| `fc233f2` | [Worker sessions](../tools/benchmarks/overnight-workers.md) | Q8 cut CPU over 24 warm calls at SF 0.25. Q9 used more prestarted CPU on calls 25–48 at SF 0.1. |
 
-Compare `fc233f2` against the opening `cac82cf` for the full overnight assessment. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
+The overnight comparison ended at engine `fc233f2`. Keep the [Q3, Q8, Q9 and Q21 changes](../tools/benchmarks/overnight-shift.md#resource-use-on-the-four-target-queries) for lower worker allocation and fewer Q21 spill runs. Fresh Q21 first actions averaged 57 ms longer, with the reverse order within control movement. Prioritize prestarted Q9 CPU on calls 25–48, Q21 launch through first pull and the [remaining latency checks](roadmap.md#current-priorities). Keep a single reference thread and check for failures even at that setting. Keep current execution and memory defaults.
 
 ## Work windows
 

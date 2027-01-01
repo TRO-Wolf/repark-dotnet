@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [overnight comparison](overnight-shift.md) checks the opening and final engines on all 22 queries. The [worker study](overnight-workers.md) follows Q3, Q8, Q9 and Q21 from launch through repeated actions. Use the [checkpoint index](../../docs/overnight-performance-plan.md#evidence-by-checkpoint) for individual changes.
+
 The [Q3 and Q21 comparison](date-groups-and-count-joins.md) checks all 22 queries on one engine. The [date grouping study](date-group-runs.md) follows Q3 allocation and first-action time. The [second grouped join](unestimated-counts.md) shows how reading a shared Parquet scan earlier affected Q21 spill and allocation.
 
 The [filtered distinct count join study](filtered-count-join.md) follows Q21 from process launch through 52 warm calls. It checks spill avoided at SF 0.1 and the extra memory required before falling back at SF 0.25.
