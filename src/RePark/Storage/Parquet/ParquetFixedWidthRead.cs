@@ -6,7 +6,6 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Threading.Channels;
 using Apache.Arrow;
-using Apache.Arrow.Memory;
 using Apache.Arrow.Types;
 using ParquetSharp;
 using ParquetSharp.Arrow;
@@ -20,22 +19,6 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
 {
     private const int MaximumRows = 8192;
     private static int AlignedBytes(int bytes) => (bytes + 63) & ~63;
-
-    // Build gives Arrow a reference-counted owner, so retained slices keep
-    // the rental alive. Clear the entire bucket, including any excess capacity
-    // that would otherwise expose the previous contents of a short batch.
-    private sealed class ManagedAllocator() : MemoryAllocator(64)
-    {
-        protected override IMemoryOwner<byte> AllocateInternal(int length, out int bytesAllocated)
-        {
-            var owner = MemoryPool<byte>.Shared.Rent(length);
-            bytesAllocated = owner.Memory.Length;
-            owner.Memory.Span[length..].Clear();
-            return owner;
-        }
-    }
-
-    private static readonly ManagedAllocator Allocator = new();
 
     internal static ParquetFixedWidthRead? TryCreate(FileReader reader, Schema schema, int[] columns,
         int capacity, int parallelism, QueryResources resources, bool allowPairs)
@@ -173,7 +156,7 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
                 // already been expanded and zeroed by the physical reader.
                 ExpandDecimals(data.Span, count);
             }
-            var values = data.Build(Allocator);
+            var values = data.Build(PooledArrowAllocator.Shared);
             try
             {
                 var bitmap = validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity);

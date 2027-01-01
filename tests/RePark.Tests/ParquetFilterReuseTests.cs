@@ -48,6 +48,49 @@ public sealed class ParquetFilterReuseTests : IDisposable
     }
 
     [Fact]
+    public void PairReplayRespectsHeadroomAndRetainsIndependentSlices()
+    {
+        var schema = new Schema([new Field("x", Int64Type.Default, true),
+            new Field("k", Int64Type.Default, false)], null);
+        const int size = 1024;
+        var tight = new ResourceBudget(64 * size * sizeof(long) - 1, "tight");
+        using var shortAccount = new ResourceAccount(tight, "pairs");
+        Assert.Null(SelectionOutput.ForPairReplay(schema, size, shortAccount));
+        Assert.Equal(0, tight.Used);
+        var budget = new ResourceBudget(1 << 20, "room");
+        using var scratch = new ResourceAccount(budget, "pairs");
+        var output = SelectionOutput.ForPairReplay(schema, size, scratch)!;
+        Assert.Equal(size * sizeof(long), budget.Used);
+        var rows = Enumerable.Range(0, size).Select(i => 2 * i).ToArray();
+        var input = Enumerable.Range(0, 2 * size).Select(i => (long)i + 1);
+        using var batch = new RecordBatch(schema, [
+            new Int64Array.Builder().AppendRange(input).Build(),
+            new Int64Array.Builder().AppendRange(input.Select(i => -i)).Build()], 2 * size);
+        using var all = output.Gather(batch, rows, size, default);
+        using var retained = (Int64Array)ArrowArrayFactory.SliceShared(all.Column(1), 3, 11);
+        all.Dispose();
+        using var small = output.Gather(batch, rows, 5, default);
+        Assert.Equal([1L, 3L, 5L, 7L, 9L], ((Int64Array)small.Column(0)).Values.ToArray());
+        Assert.Equal(-9L, ((Int64Array)small.Column(1)).GetValue(4));
+        foreach (var column in small.Arrays)
+            Assert.False(column.Data.Buffers[1].Span[(5 * sizeof(long))..].ContainsAnyExcept((byte)0));
+        using var nullable = new RecordBatch(schema, [
+            new Int64Array.Builder().AppendNull().Append(2L).Append(3L).Build(),
+            new Int64Array.Builder().Append(-1L).Append(-2L).Append(-3L).Build()], 3);
+        using var mixed = output.Gather(nullable, rows, 2, default);
+        Assert.True(mixed.Column(0).IsNull(0));
+        Assert.Equal(3L, ((Int64Array)mixed.Column(0)).GetValue(1));
+        Assert.Equal(-3L, ((Int64Array)mixed.Column(1)).GetValue(1));
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => output.Gather(batch, rows, 7, stop.Token));
+        scratch.Dispose();
+        Assert.Equal(0, budget.Used);
+        Assert.Equal(-7L, retained.GetValue(0));
+        Assert.Equal(-27L, retained.GetValue(10));
+    }
+
+    [Fact]
     public void InterleavedActionsKeepTheirOwnFileAndRowPositions()
     {
         if (OperatingSystem.IsWindows()) return; // Open handles prevent replacement on Windows.

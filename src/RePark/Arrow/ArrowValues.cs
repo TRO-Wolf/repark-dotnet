@@ -347,7 +347,7 @@ internal static class ArrowValues
     // Optimize just the non-null copy loop at first use. The published
     // gather handles allocation, Arrow construction and nullable inputs.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void CopySelected<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> indices,
+    internal static void CopySelected<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> indices,
         Span<T> selected, CancellationToken token) where T : unmanaged
     {
         for (int i = 0; i < indices.Length; i++)

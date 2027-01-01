@@ -68,6 +68,8 @@ public static partial class QueryEngine
                     if (slot.Filtered) resources.RecordParquetFilterReuse(offset, raw.FieldsList.Count - schema.FieldsList.Count);
                     if (offset == entry.Rows) yield break;
                 }
+                using var scratch = replay && slot.Filtered ? resources.MemoryAccount("Parquet replay selection") : null;
+                var selection = scratch is null ? output : SelectionOutput.ForPairReplay(schema, options.BatchSize, scratch);
                 bool verifyRows = !replay && projection is not null && entry.Prefix is not null;
                 var parts = ParquetScan.PinnedRanges(slot.Path, entry.Handle, schema,
                     replay ? null : predicate, options, coalesce && !verifyRows, key, token, skipGroups, verifyRows);
@@ -80,7 +82,7 @@ public static partial class QueryEngine
                         resources.RecordParquetFilterReuse(entry.Rows, raw.FieldsList.Count - schema.FieldsList.Count);
                         yield break;
                     }
-                    var selected = slot.Filtered ? FilterRows(part, Apply, output: replay ? null : output) : part;
+                    var selected = slot.Filtered ? FilterRows(part, Apply, output: selection) : part;
                     yield return !replay && entry.Prefix is { } capture
                         ? capture.Capture(selected, projection?.CaptureColumns(schema)) : selected;
                 }
