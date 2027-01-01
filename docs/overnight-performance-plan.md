@@ -21,8 +21,11 @@ Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet
 | `56d91a8` | [Changing Q8 selectivity](../tools/benchmarks/changing-selection-density.md) | Warm time fell on sparse starts with dense tails. Allocation increased. Two cold losses exceeded controls. |
 | `7778792` | [Q9 decimal output](../tools/benchmarks/decimal-join-output.md) | The trial lowered gather CPU at both scales. Late worker CPU did not consistently beat controls. Keep the existing implementation. |
 | `56d91a8` | [Optional Q8 payloads](../tools/benchmarks/optional-payload-levels.md) | A bulk level check helped a regular selection. Prestarted calls 9–24 at SF 0.25 rose from 75.1 to 80.7 ms. Keep the current reader. |
+| `0145df5` | [Q21 without row estimates](../tools/benchmarks/unestimated-counts.md) | At SF 0.1 the second grouped join reduced runs from 36 to 20. At SF 0.25 the join still fell back. |
+| `fc233f2` | [Q3 date groups](../tools/benchmarks/date-group-runs.md) | The revised check cut worker allocation by 5.4% at SF 0.1 and 1.5% at SF 0.25. First actions varied. |
+| `fc233f2` | [Q3 and Q21 together](../tools/benchmarks/date-groups-and-count-joins.md) | Fresh Q21 improved on calls 29–52. First actions on both queries remained variable. |
 
-Use `56d91a8` as the next baseline. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
+Compare `fc233f2` against the opening `cac82cf` for the full overnight assessment. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
 
 ## Work windows
 
