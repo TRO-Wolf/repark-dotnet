@@ -19,9 +19,23 @@ internal static partial class RelationalOps
             long budget = memory.AvailableBytes / 8;
             long limit = Math.Min(options.MaxStateRows, budget / (GroupStateBytes(1) + 24));
             if (join.Left.Estimate?.Invoke(ct) is not { ExactRows: true, Source: "parquet-footer" } estimate ||
-                estimate.Rows > limit || limit == 0)
+                limit == 0)
             {
                 foreach (var batch in ordinary.Read(ct)) yield return batch;
+                yield break;
+            }
+
+            if (estimate.Rows > limit)
+            {
+                // A verified consecutive key range can be reconstructed from two
+                // integers. Limit the number of concurrent overflow writers.
+                if (limit >= 128 && estimate.Rows <= Math.Min(int.MaxValue, 4 * limit) && budget >= 256 * 1024)
+                {
+                    foreach (var batch in RangeLeftJoinCount(join, metrics, schema, options, (int)limit, ct))
+                        yield return batch;
+                }
+                else
+                    foreach (var batch in ordinary.Read(ct)) yield return batch;
                 yield break;
             }
 
@@ -47,9 +61,7 @@ internal static partial class RelationalOps
                 var states = new IntegerReductionStates(memory, options, 1, compact: true);
                 if (pending is not null || !states.CanAddGroups((int)rows))
                 {
-                    var left = new Relation(join.Left.Schema, Replay);
-                    var fallback = BoundJoin(left, join.Right, [0], [join.RightKey], JoinMode.Left, options, null);
-                    foreach (var batch in OrderedAggregate(fallback, [0], metrics, schema, options).Read(ct))
+                    foreach (var batch in ReplayLeftCount(join, Replay, metrics, schema, options, ct))
                         yield return batch;
                     yield break;
                 }
@@ -96,6 +108,15 @@ internal static partial class RelationalOps
                 while (source.MoveNext()) yield return source.Current;
             }
         }
+    }
+
+    private static IEnumerable<RecordBatch> ReplayLeftCount(LeftCountSource join,
+        Func<CancellationToken, IEnumerable<RecordBatch>> replay, Metric[] metrics, Schema schema,
+        EngineOptions options, CancellationToken ct)
+    {
+        var left = new Relation(join.Left.Schema, replay);
+        var fallback = BoundJoin(left, join.Right, [0], [join.RightKey], JoinMode.Left, options, null);
+        return OrderedAggregate(fallback, [0], metrics, schema, options).Read(ct);
     }
 
     private static void CountRightMatches(LeftCountSource join, IntegerReductionStates states, CancellationToken ct)

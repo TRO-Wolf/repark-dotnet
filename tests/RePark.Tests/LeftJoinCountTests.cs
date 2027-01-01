@@ -125,6 +125,63 @@ public sealed class LeftJoinCountTests : IDisposable
         Assert.Empty(root.EnumerateFileSystemInfos());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConsecutiveKeysSpillOnlyMatchingOffsetsAcrossFourRanges(bool narrow)
+    {
+        var options = new EngineOptions(BatchSize: 37, MaxStateRows: 128, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: root.FullName);
+        long first = narrow ? int.MinValue : long.MaxValue - 401;
+        var left = Enumerable.Range(0, 402).Select(i => (long?)(first + i)).ToArray();
+        var right = Enumerable.Repeat<(long? Key, int? Value)>((first + 129, 7), 1025)
+            .Concat([(null, 1), (first, 1), (first + 127, null), (first + 128, 2), (first + 256, 0),
+                (first + 401, 7), (first + 401, 1), (narrow ? int.MaxValue : long.MinValue, 1)]).ToArray();
+        var plan = Bind(options, left, right, narrow, footerRows: 400);
+        var expected = left.Select((key, i) => (key, i switch
+        {
+            0 or 128 or 256 => 1L, 129 => 1025L, 401 => 2L, _ => 0L
+        })).ToList();
+        Assert.Equal(expected, Read(plan, options));
+        Assert.Equal(3, metrics!.SpillRuns);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+        using var stop = new CancellationTokenSource();
+        using (var reader = QueryResources.Execute(plan, options, stop.Token, m => metrics = m).GetEnumerator())
+        {
+            Assert.True(reader.MoveNext());
+            reader.Current.Dispose();
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        }
+        AssertReleased();
+        Assert.Empty(root.EnumerateFileSystemInfos());
+        var tiny = options with { MaxSpillBytes = 1 };
+        Assert.Throws<StateLimitException>(() => Read(Bind(tiny, left, right, narrow, footerRows: 402), tiny));
+        AssertReleased();
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void RangeRefusalReconstructsOnlyTheVerifiedPrefix(int refusal)
+    {
+        var options = new EngineOptions(BatchSize: 19, MaxStateRows: 128, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: root.FullName);
+        var left = Enumerable.Range(0, refusal == 3 ? 600 : 300).Select(i => (long?)(i - 40)).ToArray();
+        if (refusal != 3) left[201] = refusal switch { 0 => null, 1 => 160L, _ => 999L };
+        (long? Key, int? Value)[] right = [(-40, 1), (160, 2), (160, 3), (null, 1), (999, 0), (259, 1), (559, 2)];
+        int reads = 0;
+        var plan = Bind(options, left, right, footerRows: 300, onLeft: () => reads++);
+        var expected = left.GroupBy(k => k).Select(g => (g.Key, g.LongCount() *
+            right.LongCount(r => r.Key.HasValue && r.Key == g.Key))).Order();
+        Assert.Equal(expected, Read(plan, options).Order());
+        Assert.Equal(1, reads);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
     [Fact]
     public void BoundedCountCanBeCancelledAndReused()
     {
