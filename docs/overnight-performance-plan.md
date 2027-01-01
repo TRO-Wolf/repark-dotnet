@@ -4,7 +4,7 @@ Run from 01:38 to 09:38 UTC on 1 January 2027, or 20:38 on 31 December through 0
 
 Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet/pull/101). Compare to `aeea12e` only when reproducing the [previous regression](../tools/benchmarks/compact-page-and-width-checks.md#all-22-queries). Use the actual branch tip for each subsequent change. Record the revision and wheel digest for every comparison. Check the working tree and branch before writing, committing or pushing.
 
-The [baseline checkpoint](../tools/benchmarks/overnight-reader-widths.md) records the controls, reader sweep and native decoder measurements. The [first execution change](../tools/benchmarks/early-spill-selection.md) applies the spill filter before copying columns. Use `137effa` as the next engine baseline.
+The [baseline checkpoint](../tools/benchmarks/overnight-reader-widths.md) records the controls, reader sweep and native decoder measurements. The [first execution change](../tools/benchmarks/early-spill-selection.md) applies the spill filter before copying columns. The [resident Q3 check](../tools/benchmarks/narrowing-filtered-builds.md) reduced copies from orders at both scales. Use `911d2ad` as the next engine baseline. Check [Q10 variation](../tools/benchmarks/narrowing-filtered-builds.md#regression-checks) when repeating the suites. Next trace the actual Q8 part membership lifetime at both scales. Its key range can exceed the sparse slot map limit, so verify the available index before changing a reader.
 
 ## Work windows
 

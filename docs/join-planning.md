@@ -157,7 +157,7 @@ A later filtered or unestimated input can also filter the leftmost input on a ke
 
 The [chain filter](../src/RePark/Execution/JoinChainFilter.cs) can pass a null-free batch through unchanged when a dense integer index has every slot occupied. This fast path requires at least `batch_size` rows. It uses signed vector comparisons to check the key bounds for each batch and tests trailing keys individually. A miss or a null uses the existing row selection. Sparse indexes and dense indexes with holes always check membership. No batch predicts the next one. `vectorJoinProbeRows` includes positions examined by these vector checks. Set `vectorized_join_probe=False` to keep scalar selection.
 
-Explain and `joinOrders` identify a candidate earlier input with `canFilterInput`. Profile totals `joinChainFilterRows` and `joinChainFilterRejectedRows` measure actual checks and rejected rows. The earlier join's measured output can shrink even when the final result is unchanged. Disable both this optimization and spill Bloom filters with `runtime_join_filters=False`.
+Explain and `joinOrders` identify a candidate earlier input with `canFilterInput`. Profile totals `joinChainFilterRows` and `joinChainFilterRejectedRows` count logical input rows and rejections, including any early rejection. The earlier join's measured output can shrink even when the final result is unchanged. Disable both this optimization and spill Bloom filters with `runtime_join_filters=False`.
 
 ## Testing membership before gathering a filtered scan
 
@@ -165,7 +165,11 @@ Consider a date-filtered fact scan joined to suppliers, then to filtered regions
 
 This path requires automatic, spill-enabled Arrow joins with runtime filters, batch probes and sparse probes enabled. The predicate must be total. The first Parquet build must supply a key to a later lookup. If a later filtered Parquet lookup narrows an unfiltered first build, accept at most half as many distinct keys as the build had rows. If the first build itself has a filtered footer estimate, accept at most one eighth of the upper bound. The planner reports `canFilterInput=0` for a candidate even if the path stays inactive.
 
-The scan borrows an existing sparse slot map or exact presence bitset. It does not allocate a second map. The chain filter totals include the rows tested after predicate evaluation. Other active downstream filters still run after the scan. Dense lookups, swapped builds, partitioned indexes and active late materialization keep ordinary probing.
+The fact scan borrows an existing sparse slot map or exact presence bitset. It does not allocate a second map. The chain filter totals include the rows tested after predicate evaluation. Other downstream filters still run after the scan. Dense lookups, swapped builds and active late materialization keep ordinary probing.
+
+If this first build spills, an inner join can instead lend its [completed Bloom filter](../tools/benchmarks/early-spill-selection.md#execution-change) to the fact scan. The same limit then applies to all staged build rows, including duplicate keys. Misses can be dropped early. Staging checks every survivor, including cached rows, and replay compares the exact keys.
+
+A separate optimization applies to [filtered right inputs](../tools/benchmarks/narrowing-filtered-builds.md#where-the-allocation-changed). If suppliers also have a total predicate, a resident sparse region index can narrow scattered supplier positions before the engine gathers the supplier columns. This uses an integer payload introduced by the right input. It excludes shared base keys and needs no estimate of the first build's selectivity. Contiguous predicate positions already allow a slice. The producer filter still verifies every returned batch, including cached rows. It copies short views when necessary to avoid retaining their parents in the build. Each early miss and each rechecked survivor contributes once to `joinChainFilterRows`.
 
 Column aliases and projections remap the key to its source ordinal. The first reader of a shared Parquet scan records the full predicate mask. Later readers can narrow their own row positions after reading the mask. Cached output pages and the shared mask never change. See the [Q7 comparison](../tools/benchmarks/sparse-and-shared-join-filters.md#q7-selection).
 
