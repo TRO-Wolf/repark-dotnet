@@ -30,7 +30,9 @@ For memory-sensitive Linux jobs, compare the [Arrow allocators](../tools/benchma
 
 ### Find expensive aggregate stages
 
-With spill disabled, `leftJoinCount` reports both the [join and the grouped count](../tools/benchmarks/left-count-and-resident-joins.md#serial-q13) in one operator. Look for `filtered-group-keys` in `joinOrders` when a small dimension filters a [completed grouped build](../tools/benchmarks/left-count-and-resident-joins.md#parallel-q20). Compare `buildRows` and `buildStateBytes` on the corresponding entry in `joinDecisions`.
+`leftJoinCount` reports a [left join and grouped count](../tools/benchmarks/left-count-and-resident-joins.md#serial-q13) together. With spill enabled, the [bounded count](../tools/benchmarks/serial-scans-and-bounded-reductions.md#bounded-q20-and-q13) can stream right matches into a small table of left keys. If the estimate or actual input exceeds the limit, the same operator can run the ordinary join and grouped reduction. Check for a child `join` and inspect `spillRuns` and `spillBytesWritten` to distinguish replay from direct counting.
+
+Look for `filtered-group-keys` in `joinOrders` when a small dimension filters a [completed grouped build](../tools/benchmarks/left-count-and-resident-joins.md#parallel-q20). Compare `buildRows` and `buildStateBytes` on the corresponding entry in `joinDecisions`.
 
 Call `profile()` on a representative frame in a disposable environment. It executes the query again. Rank operators by exclusive time to find the work each operator performed itself.
 
