@@ -87,6 +87,58 @@ public sealed class JoinRunReaderTests : IDisposable
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(128, 1, 192)]
+    [InlineData(192, 0, 192)]
+    [InlineData(256, 1, 320)]
+    [InlineData(320, 1, 384)]
+    [InlineData(384, 1, 448)]
+    public void IntermediateRentalsAreExclusiveAndCleared(int kib, int extra, int expectedKiB)
+    {
+        var pool = new RelationalOps.JoinPartitionPool();
+        int bytes = 1024 * kib + extra;
+        var a = pool.Rent(bytes);
+        var b = pool.Rent(bytes);
+        Assert.Equal(expectedKiB * 1024, a.Length);
+        Assert.NotSame(a, b);
+        a.AsSpan().Fill(42);
+        b.AsSpan().Fill(99);
+        pool.Return(a, clearArray: true);
+        pool.Return(b, clearArray: true);
+        var reused = pool.Rent(bytes);
+        Assert.Same(a, reused);
+        Assert.False(reused.AsSpan().ContainsAnyExcept((byte)0));
+        Assert.False(b.AsSpan().ContainsAnyExcept((byte)0));
+        pool.Return(reused, clearArray: true);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void IntermediateRentalMustFitWithReaderOverhead(int extra)
+    {
+        const int capacity = 448 * 1024;
+        var run = WriteRun(53_000) with { MaxFrameBytes = capacity + 4096 + extra };
+        var pool = new RelationalOps.JoinPartitionPool();
+        int bytes = checked((int)run.FileBytes);
+        var saved = pool.Rent(bytes);
+        Assert.Equal(capacity, saved.Length);
+        pool.Return(saved, clearArray: true);
+        using (var reader = Read(run, pool))
+        {
+            Assert.True(reader.MoveNext());
+            using var first = reader.Current;
+            var other = pool.Rent(bytes);
+            // At one byte under budget the stream path leaves the slot idle.
+            Assert.Equal(extra < 0, ReferenceEquals(saved, other));
+            Assert.Equal(52_999, ((Int32Array)first.Column(0)).GetValue(52_999));
+            pool.Return(other, clearArray: true);
+        }
+        Assert.Equal(run.MaxFrameBytes, metrics!.PeakMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.False(saved.AsSpan().ContainsAnyExcept((byte)0));
+    }
+
     [Fact]
     public void RefusedReservationNeverRents()
     {
@@ -114,7 +166,7 @@ public sealed class JoinRunReaderTests : IDisposable
         return new SortRun(path, file.Length, 1 << 20);
     }
 
-    private IEnumerator<RecordBatch> Read(SortRun run, TestPool pool, CancellationToken ct = default)
+    private IEnumerator<RecordBatch> Read(SortRun run, ArrayPool<byte> pool, CancellationToken ct = default)
     {
         var plan = new Relation(schema, token => RelationalOps.JoinRunBatches(run, token, pool));
         return QueryResources.Execute(plan, new EngineOptions(MaxMemoryBytes: 2 << 20), ct, m => metrics = m)

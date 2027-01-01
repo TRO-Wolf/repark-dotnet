@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 
@@ -9,7 +10,7 @@ internal static partial class RelationalOps
     // Opt in only when the consumer copies all keys and output values. Buffered
     // IPC batches borrow the rental and must be disposed before advancing.
     private static IEnumerable<RecordBatch> BorrowJoinRunBatches(SortRun? run, CancellationToken ct) =>
-        JoinRunBatches(run, ct, ArrayPool<byte>.Shared);
+        JoinRunBatches(run, ct, PartitionPool);
 
     internal static IEnumerable<RecordBatch> JoinRunBatches(SortRun? run, CancellationToken ct,
         ArrayPool<byte>? scratch = null)
@@ -35,15 +36,51 @@ internal static partial class RelationalOps
         }
     }
 
+    private const int PartitionLimit = 512 * 1024;
+    private static readonly JoinPartitionPool PartitionPool = new();
+
+    // Large buckets in the shared pool double in size. Keep one cleared
+    // rental per intermediate 64 KiB step so a small immutable run can fit
+    // its frame without reserving extra memory. Only 192, 320, 384 and
+    // 448 KiB use these slots (1.3125 MiB idle across the process).
+    internal sealed class JoinPartitionPool : ArrayPool<byte>
+    {
+        private const int Step = 64 * 1024;
+        private readonly byte[]?[] idle = new byte[PartitionLimit / Step][];
+
+        internal static int Capacity(int bytes) => bytes <= 2 * Step
+            ? (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, bytes))
+            : (bytes + Step - 1) / Step * Step;
+
+        public override byte[] Rent(int minimumLength)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)minimumLength, (uint)PartitionLimit);
+            int capacity = Capacity(minimumLength);
+            if (BitOperations.IsPow2(capacity)) return Shared.Rent(minimumLength);
+            return Interlocked.Exchange(ref idle[capacity / Step], null) ?? new byte[capacity];
+        }
+
+        public override void Return(byte[] array, bool clearArray = false)
+        {
+            if (BitOperations.IsPow2(array.Length))
+            {
+                Shared.Return(array, clearArray);
+                return;
+            }
+            if (clearArray) array.AsSpan().Clear();
+            Interlocked.CompareExchange(ref idle[array.Length / Step], array, null);
+        }
+    }
+
     private static byte[]? TryRentPartition(SortRun run, ArrayPool<byte> pool)
     {
-        // Budget for rounding up to the next pool bucket, with space for the
-        // reader. Keep larger runs on the incremental 32 KiB stream path.
         const int readerOverhead = 4096;
-        if (run.FileBytes is <= 0 or > 512 * 1024 || run.FileBytes + readerOverhead > run.MaxFrameBytes / 2)
-            return null;
+        if (run.FileBytes is <= 0 or > PartitionLimit) return null;
+        // Check before renting and verify the actual buffer as well.
+        long budget = run.MaxFrameBytes - readerOverhead;
+        if (JoinPartitionPool.Capacity((int)run.FileBytes) > budget) return null;
         var buffer = pool.Rent((int)run.FileBytes);
-        if (buffer.Length <= run.MaxFrameBytes - readerOverhead) return buffer;
+        if (buffer.Length <= budget) return buffer;
         pool.Return(buffer);
         return null;
     }
