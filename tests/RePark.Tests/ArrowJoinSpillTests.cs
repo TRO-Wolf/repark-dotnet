@@ -415,6 +415,7 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         Assert.Equal(rows, actual.Count);
         Assert.Equal(expected, actual);
         Assert.Equal(rows, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(rows / 2, indexed.StridedJoinBuildRows);
         Assert.Equal(7 * 1024, indexed.ReusedJoinIndexRows);
         AssertClean(indexed, options);
         AssertClean(reference, options);

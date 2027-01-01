@@ -53,6 +53,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ArrowJoinPartitionRows { get; init; }
     public long CountedReplayBuildRows { get; init; }
     public long IndexedJoinBuildRows { get; init; }
+    public long StridedJoinBuildRows { get; init; }
     public long ReusedJoinIndexRows { get; init; }
     public long PackedJoinProbeRows { get; init; }
     public long JoinProbeBatchesSaved { get; init; }
@@ -240,13 +241,14 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     private long integerJoinPartitionRows, arrowJoinPartitionRows, arrowJoinProbeRows;
     private long packedJoinProbeRows, joinProbeBatchesSaved, countedReplayBuildRows;
-    private long indexedJoinBuildRows, reusedJoinIndexRows;
+    private long indexedJoinBuildRows, stridedJoinBuildRows, reusedJoinIndexRows;
 
     internal void RecordCountedReplay(int rows) => countedReplayBuildRows += rows;
 
-    internal void RecordIndexedJoinBuild(int rows, bool reused)
+    internal void RecordIndexedJoinBuild(int rows, bool reused, bool strided = false)
     {
         indexedJoinBuildRows += rows;
+        if (strided) stridedJoinBuildRows += rows;
         if (reused) reusedJoinIndexRows += rows;
     }
 
@@ -554,6 +556,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
         CountedReplayBuildRows = countedReplayBuildRows,
         IndexedJoinBuildRows = indexedJoinBuildRows,
+        StridedJoinBuildRows = stridedJoinBuildRows,
         ReusedJoinIndexRows = reusedJoinIndexRows,
         PackedJoinProbeRows = packedJoinProbeRows,
         JoinProbeBatchesSaved = joinProbeBatchesSaved,

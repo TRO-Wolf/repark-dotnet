@@ -58,6 +58,7 @@ internal static partial class RelationalOps
         internal readonly byte[] Data = new byte[capacity * width];
         internal readonly byte[] Valid = new byte[(capacity + 7) / 8];
         private object? tails;
+        internal int Capacity => capacity;
 
         private static int MaxCapacity(int count) => count + count / 4;
         internal bool Fits(int count) => count <= capacity && capacity <= MaxCapacity(count);
@@ -75,7 +76,7 @@ internal static partial class RelationalOps
             reused = tails is not null;
             if (tails is null)
             {
-                var created = new Dictionary<TKey, int>(capacity);
+                var created = new Dictionary<TKey, int>();
                 tails = created;
                 return created;
             }
@@ -110,14 +111,14 @@ internal static partial class RelationalOps
         {
             bool reused = false;
             var tails = buffers?.Reset<TKey>(out reused) ?? new Dictionary<TKey, int>(count);
-            using var payload = ReadPayload(tails, out var next);
-            if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused);
+            using var payload = ReadPayload(tails, out var next, out var stride);
+            if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused, stride is not null);
             else onBufferedBuild(count, 0);
             // Resident probe batches can lend their buffers to contiguous output.
             // Replay still copies because the cursor owns the input frame charge.
             using var selected = new JoinProbeOutput(output, columns, options, ct,
                 shareProbe: onBufferedBuild is not null, payload: payload);
-            using var lookup = createProbe(tails);
+            using var lookup = stride ?? createProbe(tails);
             using var filter = ActivateChainFilter(chainFilter, tails, lookup);
             foreach (var batch in openProbe())
             {
@@ -138,7 +139,7 @@ internal static partial class RelationalOps
                         {
                             lookup.Read(batch, leftKeys[0], row);
                             if (lookup.AllMisses) { row = lookup.End - 1; continue; }
-                            if (onBufferedBuild is null && tails.Count == count &&
+                            if (onBufferedBuild is null && (stride is not null || tails.Count == count) &&
                                 selected.TryAppendComplete(batch, row, lookup))
                             {
                                 row = lookup.End - 1;
@@ -163,10 +164,14 @@ internal static partial class RelationalOps
             }
         }
 
-        IArrowArray ReadPayload<TKey>(Dictionary<TKey, int> tails, out int[]? next)
+        IArrowArray ReadPayload<TKey>(Dictionary<TKey, int> tails, out int[]? next,
+            out StridedJoinProbe<TKey>? stride)
             where TKey : struct, IEquatable<TKey>
         {
             next = null;
+            stride = buffers is not null && (typeof(TKey) == typeof(int) || typeof(TKey) == typeof(long))
+                ? new StridedJoinProbe<TKey>(count) : null;
+            if (buffers is not null && stride is null) tails.EnsureCapacity(buffers.Capacity);
             var data = buffers?.Data ?? new byte[count * width];
             byte[]? valid = buffers?.Valid;
             bool validityReady = false;
@@ -184,7 +189,19 @@ internal static partial class RelationalOps
                             .CopyTo(data.AsSpan(position * width));
                         if (validityReady) SetValidRange(valid!, position, batch.Length);
                     }
-                    if (complete && batch.Column(rightKeys[0]) is PrimitiveArray<TKey> { NullCount: 0 } keys)
+                    var keys = batch.Column(rightKeys[0]) as PrimitiveArray<TKey>;
+                    if (stride is not null)
+                    {
+                        if (complete && keys is { NullCount: 0 } && stride.Matches(keys.Values, position, ct))
+                        {
+                            position += batch.Length;
+                            continue;
+                        }
+                        tails.EnsureCapacity(buffers!.Capacity);
+                        stride.RestorePrefix(tails, position, ct);
+                        stride = null;
+                    }
+                    if (complete && keys is { NullCount: 0 })
                         IndexValues(tails, keys.Values, ref next, ref position);
                     else
                     {
