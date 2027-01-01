@@ -14,7 +14,11 @@ internal static partial class RelationalOps
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
             rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
-        int prefixLimit = Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows);
+        // A filtered count contributes only unique integer keys. Keep at
+        // most one left row and one lookup entry per pair of state slots.
+        // The byte allowance and absolute prefix ceiling stay unchanged.
+        int divisor = compact && right.IsFilteredDistinctCount ? 2 : 4;
+        int prefixLimit = Math.Min(options.MaxStateRows / divisor, LeftExistenceMaxRows);
         using var prefix = (compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
             rightColumns.Length == 0 && options.MaxStateRows >= LeftExistenceMinStateRows &&
             ShouldTryLeftExistenceBuild(left, right, prefixLimit, options, existence, ct) &&

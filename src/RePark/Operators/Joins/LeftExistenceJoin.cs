@@ -34,7 +34,10 @@ internal static partial class RelationalOps
         if (state.TotalRows == 0) yield break;
 
         bool wide = right.Schema[rightKey].DataType is Int64Type;
-        if (state.KeyMap.DistinctCount > 0)
+        // Larger prefixes previously staged the complete right input.
+        // Preserve errors and cancellation after the final matching key.
+        bool drain = state.TotalRows > options.MaxStateRows / 4;
+        if (drain || state.KeyMap.DistinctCount > 0)
         {
             // A total filter can drop definite misses before gathering the
             // selected key column. Only emitted batches may mark left keys,
@@ -46,11 +49,11 @@ internal static partial class RelationalOps
             {
                 using (batch)
                 {
-                    if (batch.Length == 0) continue;
+                    if (batch.Length == 0 || state.KeyMap.MatchedCount == state.KeyMap.DistinctCount) continue;
                     bool allMatched = wide
                         ? state.KeyMap.ProbeRight((Int64Array)batch.Column(rightKey), ct)
                         : state.KeyMap.ProbeRight((Int32Array)batch.Column(rightKey), ct);
-                    if (allMatched) break;
+                    if (allMatched && !drain) break;
                 }
             }
         }
