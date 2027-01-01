@@ -26,6 +26,34 @@ public sealed class FilteredAggregateTests : IDisposable
     private string ParquetPath => Path.Combine(root.FullName, "input.parquet");
 
     [Theory]
+    [InlineData("b - a")]
+    [InlineData("a + b")]
+    [InlineData("a * b")]
+    [InlineData("b * b")]
+    public void DirectDecimalOperandsPreserveOrderScaleAndNullsAcrossSelections(string expression)
+    {
+        var rate = new Decimal128Type(9, 4);
+        var schema = new Schema([new Field("a", Amount, true), new Field("b", rate, true),
+            new Field("gate", Int32Type.Default, false)], null);
+        using var batch = new RecordBatch(schema, [Decimals(Amount, 11, i => i - 8, i => i != 5),
+            Decimals(rate, 11, i => i * 17 - 3, i => i != 8),
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, 11)).Build()], 11);
+        Write(batch);
+        string sql = $"SELECT sum({expression}) AS s, count({expression}) AS n FROM t WHERE gate >= 2";
+        var options = new EngineOptions(BatchSize: 3);
+        QueryMetrics? metrics = null;
+        using var expected = Assert.Single(Bind(sql, options with { BatchDecimalExpressions = false },
+            _ => { }).Read(default));
+        var plan = Bind(sql, options, m => metrics = m);
+        using var actual = Assert.Single(plan.Read(default));
+        Equal(expected, actual);
+        Assert.Equal(18, metrics!.BatchDecimalRows);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        using var repeated = Assert.Single(plan.Read(default));
+        Equal(actual, repeated);
+    }
+
+    [Theory]
     [InlineData(1, true, true, false)]
     [InlineData(7, false, true, false)]
     [InlineData(1024, true, false, false)]

@@ -15,12 +15,16 @@ internal sealed partial record ScalarExpression
     // selected positions visited and no intermediate Arrow value array.
     internal ReduceSelectedDecimal CompileSelectedDecimal(bool sum)
     {
-        var scalar = Expression.Lambda<Func<RecordBatch, int, Int128?>>(Body, Batch, Row).Compile();
+        // Bind and validate eagerly. Compile a scalar fallback only when
+        // the executing query actually selects it.
+        var fallback = new Lazy<Func<RecordBatch, int, Int128?>>(() =>
+            Expression.Lambda<Func<RecordBatch, int, Int128?>>(Body, Batch, Row).Compile());
         var typed = DecimalBatchProjection.TryCreate(Body, (Decimal128Type)Type);
         return (batch, positions, length, basis, token) =>
         {
             if (typed is not null && QueryResources.UseBatchDecimalExpressions)
                 return typed.ReduceSelected(batch, positions, length, basis, sum, token);
+            var scalar = fallback.Value;
             int count = 0;
             for (int i = 0; i < length; i++)
             {

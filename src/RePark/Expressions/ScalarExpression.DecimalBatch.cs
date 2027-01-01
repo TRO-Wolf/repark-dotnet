@@ -32,10 +32,27 @@ internal sealed partial record ScalarExpression
             bool hasNull = false;
             var nullable = Translate(body, true);
             if (nullable is null || operations == 0) return null;
+            // A single operation over two direct decimal reads already has
+            // typed kernels. Translation assigns slots left-to-right and
+            // deduplicates the second operand if both read the same column.
+            if (nullable is MethodCallExpression
+                {
+                    Object: ConstantExpression { Value: DecimalBatchArithmetic arithmetic },
+                    Arguments: [MethodCallExpression left, MethodCallExpression right]
+                } && IsDecimalRead(left) && IsDecimalRead(right))
+            {
+                int second = columns.Count - 1;
+                return new(type, columns.ToArray(),
+                    (values, row) => arithmetic.CalculateNullable(values[0].Decimal(row), values[second].Decimal(row)),
+                    (values, row) => arithmetic.Calculate(values[0].DecimalValue(row), values[second].DecimalValue(row)));
+            }
             var present = hasNull ? null : Translate(body, false);
             return new(type, columns.ToArray(),
                 Expr.Lambda<Func<DecimalBatchInput[], int, Int128?>>(nullable, inputs, Row).Compile(),
                 present is null ? null : Expr.Lambda<Func<DecimalBatchInput[], int, Int128>>(present, inputs, Row).Compile());
+
+            static bool IsDecimalRead(MethodCallExpression call) =>
+                call.Method.DeclaringType == typeof(DecimalBatchInput) && call.Method.Name == nameof(DecimalBatchInput.Decimal);
 
             Expr? Translate(Expr expression, bool allowNull)
             {
