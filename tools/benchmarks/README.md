@@ -8,6 +8,8 @@ The [membership join checks](membership-prefix-ownership.md) reproduce a missing
 
 The [changing density study](changing-selection-density.md) checks Q8 join payload reads with sparse starts, dense tails and the opposite pattern. It compares both join orders and counts the extra key reads on fallback.
 
+The [Q9 output trial](decimal-join-output.md) separates decimal gathers from order replay. It compares both costs at two scales and checks 96 warm actions at SF 0.1.
+
 The [Q9 worker follow-up](worker-cpu-at-scale.md) checks the early CPU increase at SF 0.5 through 96 warm calls. It separates elapsed time, process CPU and compilation for fresh and prestarted sessions.
 
 The [Q9 grouping study](adaptive-text-integer-groups.md) checks string and integer keys at two scales, in isolation, with other queries and through call 96. It includes spill and high-cardinality cases.

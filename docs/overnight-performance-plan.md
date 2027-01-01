@@ -19,6 +19,7 @@ Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet
 | `56d91a8` | [Q21 filtered counts](../tools/benchmarks/filtered-count-join.md) | The first grouped join avoided 16 runs at SF 0.1. At SF 0.25 the larger prefix still fell back. |
 | `c7890c3` | [Q9 through 96 warm actions at SF 0.5](../tools/benchmarks/worker-cpu-at-scale.md) | CPU rose during parts of warm-up. Beyond call 24 both modes reduced elapsed time and CPU in both orders. |
 | `56d91a8` | [Changing Q8 selectivity](../tools/benchmarks/changing-selection-density.md) | Warm time fell on sparse starts with dense tails. Allocation increased. Two cold losses exceeded controls. |
+| `7778792` | [Q9 decimal output](../tools/benchmarks/decimal-join-output.md) | The trial lowered gather CPU at both scales. Late worker CPU did not consistently beat controls. Keep the existing implementation. |
 
 Use `56d91a8` as the next baseline. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
 
