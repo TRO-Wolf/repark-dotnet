@@ -93,6 +93,24 @@ public sealed class ParquetDecimalReadTests : IDisposable
         return lengths;
     }
 
+    [Fact]
+    public void ExpansionPreservesEveryRemainderAndTheUnusedSuffix()
+    {
+        long[] values = [long.MinValue, long.MaxValue, 0, -1, 2, -3, -4, 5, 6, 7, -8, 9, -10, 11, 12, -13, 14];
+        for (int count = 0; count <= values.Length; count++)
+        {
+            var bytes = new byte[values.Length * 16 + 3];
+            bytes.AsSpan().Fill(0xAC);
+            var span = bytes.AsSpan(1, count * 16);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan(0, count)).CopyTo(span);
+            ParquetFixedWidthRead.ExpandDecimals(span, count);
+            var result = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Int128>(span);
+            for (int i = 0; i < count; i++) Assert.Equal((Int128)values[i], result[i]);
+            Assert.Equal(0xAC, bytes[0]);
+            Assert.False(bytes.AsSpan(1 + count * 16).ContainsAnyExcept((byte)0xAC));
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

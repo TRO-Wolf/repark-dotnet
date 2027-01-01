@@ -2,6 +2,8 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Threading.Channels;
 using Apache.Arrow;
 using Apache.Arrow.Memory;
@@ -98,6 +100,29 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
     private Schema Schema => schema;
     private int Capacity => capacity;
 
+    // The input occupies the first half of the same little-endian buffer.
+    // Read a whole block before storing either half of its widened result.
+    internal static void ExpandDecimals(Span<byte> data, int count)
+    {
+        var input = MemoryMarshal.Cast<byte, long>(data[..(count * 16)]);
+        if (Avx2.IsSupported)
+        {
+            while (count >= 4)
+            {
+                count -= 4;
+                var block = Vector256.LoadUnsafe(ref input[count]);
+                // Unpack works within 128-bit lanes. Put values 0,2 in the
+                // first lane and 1,3 in the second to preserve row order.
+                var values = Avx2.Permute4x64(block, 0xD8);
+                var signs = Avx2.CompareGreaterThan(Vector256<long>.Zero, values);
+                Avx2.UnpackLow(values, signs).StoreUnsafe(ref input[count * 2]);
+                Avx2.UnpackHigh(values, signs).StoreUnsafe(ref input[count * 2 + 4]);
+            }
+        }
+        var output = MemoryMarshal.Cast<byte, Int128>(data);
+        for (int i = count - 1; i >= 0; i--) output[i] = input[i];
+    }
+
     internal sealed class Lane(ParquetFixedWidthRead plan)
     {
         // Reuse only the scratch. Build copies the decoded values into
@@ -146,9 +171,7 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
             {
                 // Widen the unscaled signed values in place. Null slots have
                 // already been expanded and zeroed by the physical reader.
-                var input = MemoryMarshal.Cast<byte, long>(data.Span);
-                var output = MemoryMarshal.Cast<byte, Int128>(data.Span);
-                for (int i = count - 1; i >= 0; i--) output[i] = input[i];
+                ExpandDecimals(data.Span, count);
             }
             var values = data.Build(Allocator);
             try
