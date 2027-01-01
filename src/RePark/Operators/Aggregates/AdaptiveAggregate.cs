@@ -96,7 +96,11 @@ internal static partial class RelationalOps
         var compact = options.CompactStringGroups
             ? CompactStringGroupCache.TryCreate(input.Schema, keys, memory, ref allowance)
             : null;
-        var groups = new Dictionary<GroupKey, Accumulator[]>();
+        var labels = options.CompactStringGroups && keys.Length == 2 &&
+            input.Schema[keys[0]].DataType is StringType && input.Schema[keys[1]].DataType is Int32Type or Int64Type
+            ? new TextIntegerGroups() : null;
+        var groups = new Dictionary<GroupKey, Accumulator[]>(labels);
+        var lookup = labels is null ? default : groups.GetAlternateLookup<TextIntegerGroups.Probe>();
         var pairGroups = options.BatchDecimalExpressions && keys.Length == 2 &&
             metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
             input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
@@ -134,7 +138,8 @@ internal static partial class RelationalOps
                         Int64Array a => OutsideRange(a.Values, minimum, maximum, token),
                         _ => false
                     };
-                var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
+                var firstString = compact is null && labels is null ? null : (StringArray)batch.Column(keys[0]);
+                var numbers = labels is null ? null : batch.Column(keys[1]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
                 var firstInteger = pairGroups is null && !repeated ? null : batch.Column(keys[0]);
                 var secondInteger = pairGroups is null ? null : batch.Column(keys[1]);
@@ -161,7 +166,8 @@ internal static partial class RelationalOps
                         }
                     }
                     else if (!outside && !(frozen && leading is not null && Missing(firstInteger!, row, leading)) &&
-                        (!cacheable || !compact!.TryGet(compactKey, out state)))
+                        (!cacheable || !compact!.TryGet(compactKey, out state)) &&
+                        (labels is null || !labels.TryResolve(lookup, firstString!, numbers!, row, frozen, out state)))
                     {
                         var key = GroupKey.Read(batch, row, keys);
                         if (!groups.TryGetValue(key, out state) && !frozen)
@@ -221,6 +227,7 @@ internal static partial class RelationalOps
             }
             resources.RecordAggregation(pairGroups?.Count ?? groups.Count, rows, overflow, boundRows);
             if (compact is not null) resources.RecordCompactStringGroups(compact.Hits, compact.Misses);
+            if (labels is not null) resources.RecordTextIntegerGroups(labels.Hits, labels.Misses);
         }
 
         static int Word(long id) => (int)((id >> 6) & (words - 1));

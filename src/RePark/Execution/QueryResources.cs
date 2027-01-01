@@ -159,6 +159,10 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long PairDecimalCombinedRows { get; init; }
     public long CompactStringGroupHits { get; init; }
     public long CompactStringGroupMisses { get; init; }
+    /// <summary>Resident text and integer pairs resolved without constructing a managed key.</summary>
+    public long TextIntegerGroupHits { get; init; }
+    /// <summary>Eligible text and integer probes absent from the resident table.</summary>
+    public long TextIntegerGroupMisses { get; init; }
     public long AggregateResidentGroups { get; init; }
     public long AggregateResidentRows { get; init; }
     public long AggregateBoundInputRows { get; init; }
@@ -431,6 +435,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal void RecordPairDecimalCombined(int rows) => pairDecimalCombinedRows += rows;
     internal void RecordPairDecimalGroups(int rows) => pairDecimalGroupRows += rows;
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
+    private long textIntegerGroupHits, textIntegerGroupMisses;
 
     internal long AvailableMemoryBytes => memory.Available;
     private long presortedRunRows;
@@ -443,6 +448,12 @@ internal sealed partial class QueryResources(EngineOptions options)
     {
         distinctCountInputRows += inputRows;
         distinctCountUniqueRows += distinctRows;
+    }
+
+    internal void RecordTextIntegerGroups(long hits, long misses)
+    {
+        textIntegerGroupHits += hits;
+        textIntegerGroupMisses += misses;
     }
 
     internal void RecordCompactStringGroups(long hits, long misses)
@@ -630,6 +641,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         PairDecimalCombinedRows = pairDecimalCombinedRows,
         CompactStringGroupHits = compactStringGroupHits,
         CompactStringGroupMisses = compactStringGroupMisses,
+        TextIntegerGroupHits = textIntegerGroupHits,
+        TextIntegerGroupMisses = textIntegerGroupMisses,
         AggregateResidentGroups = residentGroups,
         AggregateResidentRows = residentRows,
         AggregateBoundInputRows = boundInputRows,

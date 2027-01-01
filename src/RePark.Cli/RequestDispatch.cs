@@ -383,6 +383,7 @@ internal static partial class RequestDispatch
                 metrics.BatchDecimalRows, metrics.AdjustedProductRows, metrics.ReusedDecimalRows, metrics.PairDecimalGroupRows,
                 metrics.OrderedPairDecimalRows, metrics.PairDecimalCombinedRows,
                 metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
+                metrics.TextIntegerGroupHits, metrics.TextIntegerGroupMisses,
                 metrics.JoinDecisions, metrics.SpillJoinDecisions, metrics.MaxParquetReadersPerScan, metrics.ArrowScans, metrics.ArrowRowsRead, metrics.ArrowBatchesRead
             }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
             if (cacheBefore is not null && cacheAfter is not null)

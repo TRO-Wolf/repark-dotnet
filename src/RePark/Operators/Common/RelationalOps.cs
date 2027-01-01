@@ -117,6 +117,8 @@ internal static partial class RelationalOps
             }
         }
 
+        internal static GroupKey TextInteger(string text, object number) => new(text, [number], false);
+
         internal static GroupKey Read(RecordBatch batch, int row, int[] columns)
         {
             var first = StructColumns.ReadPayload(batch.Column(columns[0]), row);
