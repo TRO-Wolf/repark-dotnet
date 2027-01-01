@@ -38,7 +38,11 @@ public sealed class FilteredParquetQueueTests
     [InlineData(true, false, 8)]
     [InlineData(true, true, 8)]
     [InlineData(false, false, 8)]
-    public void WideScansPreservePruningOrderAndOwnership(bool filtered, bool cancel, int groups)
+    [InlineData(true, false, 8, 26, 3)]
+    [InlineData(true, true, 8, 17, 2)]
+    [InlineData(true, false, 8, 15, 1)]
+    public void WideScansPreservePruningOrderAndOwnership(bool filtered, bool cancel, int groups,
+        int memoryMiB = 64, int readers = 4)
     {
         const int size = 8192, rows = size + 3;
         string path = Path.GetTempFileName();
@@ -59,7 +63,8 @@ public sealed class FilteredParquetQueueTests
             }
             var filter = JsonSerializer.SerializeToElement(new { op = "ge", left = new { col = "id" }, right = new { lit = rows } });
             var source = ParquetScan.Bind(path, null, filtered ? filter : null, size, parallelism: 4);
-            var options = new EngineOptions(size) { ParquetParallelism = 4, ProfileOperators = true };
+            var options = new EngineOptions(size, MaxMemoryBytes: memoryMiB << 20)
+                { ParquetParallelism = 4, ProfileOperators = true };
             QueryMetrics? metrics = null;
             using var stop = new CancellationTokenSource();
             using var reader = QueryResources.Execute(source, options, stop.Token, m => metrics = m).GetEnumerator();
@@ -86,10 +91,11 @@ public sealed class FilteredParquetQueueTests
             reader.Dispose();
             Assert.Equal(Enumerable.Range(start, first.Length), ((Int32Array)first.Column(0)).Values.ToArray());
             Assert.True(first.Column(1).IsNull(0));
-            Assert.Equal(groups == 8 ? 4 : filtered ? 1 : 3, metrics!.MaxParquetReadersPerScan);
+            int expected = groups == 8 ? readers : filtered ? 1 : 3;
+            Assert.Equal(expected, metrics!.MaxParquetReadersPerScan);
             Assert.Equal(filtered ? 1 : 0, metrics.ParquetRowGroupsSkipped);
-            if (filtered && groups == 3) Assert.Equal(0, metrics.ParquetQueuedBatches);
-            if (groups == 8) Assert.InRange(metrics.PeakParquetQueuedBatches, 1, 8);
+            if (expected == 1) Assert.Equal(0, metrics.ParquetQueuedBatches);
+            else Assert.InRange(metrics.PeakParquetQueuedBatches, 1, 2 * expected);
             Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
             Assert.Equal(0, metrics.CurrentMemoryBytes);
         }
@@ -101,13 +107,15 @@ public sealed class FilteredParquetQueueTests
     {
         const int batch = 8192;
         const long budget = batch * 32L * 4 * 32;
-        Assert.Equal(batch * 32, ParquetScan.WideSlotBytes(Wide, batch, 4, 8, budget));
-        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch, 4, 8, budget - 1));
-        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch, 4, 7, budget));
-        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch, 1, 8, budget));
-        Assert.Equal(0, ParquetScan.WideSlotBytes(Wide, batch - 1, 4, 8, budget));
-        Assert.Equal(0, ParquetScan.WideSlotBytes(Schema, batch, 4, 8, budget));
-        Assert.Equal(1 << 20, ParquetScan.WideSlotBytes(Wide, batch, 4, 8, long.MaxValue));
+        Assert.Equal((4, batch * 32), ParquetScan.WideReaders(Wide, batch, 4, 8, budget));
+        Assert.Equal((3, (int)((budget - 1) / 32 / 3)), ParquetScan.WideReaders(Wide, batch, 4, 8, budget - 1));
+        Assert.Equal((2, batch * 32), ParquetScan.WideReaders(Wide, batch, 4, 8, budget / 2));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch, 4, 8, budget / 2 - 1));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch, 4, 7, budget));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch, 1, 8, budget));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch - 1, 4, 8, budget));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Schema, batch, 4, 8, budget));
+        Assert.Equal((4, 1 << 20), ParquetScan.WideReaders(Wide, batch, 4, 8, long.MaxValue));
     }
 
     [Fact]

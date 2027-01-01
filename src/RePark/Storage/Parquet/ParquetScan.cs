@@ -203,12 +203,18 @@ internal static partial class ParquetScan
     // On a wide scan one extra batch per reader can overlap the next decode
     // with consumption of the current batch. Share the same 1/32 allowance
     // as filtered scans. Actual buffers are checked before reading ahead.
-    internal static int WideSlotBytes(Schema schema, int batchSize, int parallelism, int groups, long available)
+    internal static (int Readers, int SlotBytes) WideReaders(Schema schema, int batchSize, int requested,
+        int groups, long available)
     {
-        if (parallelism < 2 || groups < 2 * parallelism || batchSize is < 4096 or > 16384) return 0;
+        if (requested < 2 || groups < 2L * requested || batchSize is < 4096 or > 16384) return (1, 0);
         long bytes = FixedWidth(schema) * batchSize;
-        long budget = Math.Min(1 << 20, available / 32 / parallelism);
-        return bytes >= (256 << 10) && bytes <= budget ? (int)budget : 0;
+        if (bytes is < (256 << 10) or > (1 << 20)) return (1, 0);
+
+        // Reader parallelism is an upper bound. A shortfall for one
+        // lane need not force every other lane back onto the driver.
+        long budget = available / 32;
+        int readers = (int)Math.Min(requested, budget / bytes);
+        return readers < 2 ? (1, 0) : (readers, (int)Math.Min(1 << 20, budget / readers));
     }
 
     private static long FixedWidth(Schema schema)
@@ -275,12 +281,9 @@ internal static partial class ParquetScan
             using var footer = parquet.FileMetaData;
             if (PreferSingleReader(schema, batchSize, footer.NumRows))
             {
-                // For enough groups a second slot can keep each reader busy.
-                // Preserve serial execution for small scans and tight budgets.
-                if (snapshot is null)
-                    wideSlot = WideSlotBytes(schema, batchSize, parallelism, endGroup - firstGroup,
-                        resources.AvailableMemoryBytes);
-                if (wideSlot == 0) parallelism = 1;
+                (parallelism, wideSlot) = snapshot is null
+                    ? WideReaders(schema, batchSize, parallelism, endGroup - firstGroup, resources.AvailableMemoryBytes)
+                    : (1, 0);
             }
         }
 
