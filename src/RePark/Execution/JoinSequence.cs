@@ -264,8 +264,14 @@ internal static class JoinSequence
     private static string? SharedBuildKey(List<Input> inputs, RelationEstimate fact, JoinCost dimension,
         JoinCost? build, Dictionary<string, JoinChainFilter> links, EngineOptions options)
     {
-        if (options.SpillDirectory is null || options.JoinStrategy != JoinStrategy.Auto ||
-            !options.ArrowJoinSpill || !options.BatchJoinProbe || !options.CompactKeyJoin ||
+        // Without spill, keep the original order unless the filtered
+        // dimension has a small upper bound and the second build is
+        // grouped on an integer pair. Filter only completed group rows.
+        if (options.SpillDirectory is null && (!inputs[1].Grouped || inputs[1].Keys.Length != 2 ||
+            dimension.Rows > options.MaxStateRows || dimension.BuildBytes > options.MaxMemoryBytes / 8))
+            return null;
+        if (options.JoinStrategy != JoinStrategy.Auto || !options.BatchJoinProbe ||
+            options.SpillDirectory is not null && (!options.ArrowJoinSpill || !options.CompactKeyJoin) ||
             !fact.ExactRows || dimension is not { Source: "parquet-footer", ExactRows: false } ||
             dimension.Rows > fact.Rows / 2 || dimension.BuildBytes > options.MaxMemoryBytes ||
             dimension.Rows > 4L * options.MaxStateRows ||

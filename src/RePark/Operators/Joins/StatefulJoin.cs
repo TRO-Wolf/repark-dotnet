@@ -494,7 +494,11 @@ internal static partial class RelationalOps
                     {
                         BuildRows = buildRows, DistinctKeys = distinctKeys, BuildStateBytes = memory.HeldBytes
                     });
-                if (distinctKeys == 0 && mode == JoinMode.Inner) yield break;
+                // A shared key index also filters an earlier grouped build.
+                // Even an empty index must let that build finish evaluating
+                // its totals, including any overflow on unmatched keys.
+                if (distinctKeys == 0 && mode == JoinMode.Inner && left.ChainFilter is not { FiltersBuild: true })
+                    yield break;
                 using var output = options.SpillDirectory is not null
                     ? new JoinProbeOutput(schema, rightColumns, options, ct, resident: new ResidentJoinRows(batches, buildEntries, rightColumns, ct)) : null;
                 using var fallbackProbe = directOrdered is not null ? null : (mode == JoinMode.Inner && typeof(TKey) == typeof(IntegerJoinPair)

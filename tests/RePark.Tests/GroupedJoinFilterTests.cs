@@ -85,27 +85,30 @@ public sealed class GroupedJoinFilterTests : IDisposable
         return rows.Order().ToList();
     }
 
-    [Fact]
-    public void SharesIndexAcrossBothInputsWithoutLosingDuplicatesOrNullSums()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharesIndexAcrossBothInputsWithoutLosingDuplicatesOrNullSums(bool resident)
     {
         int?[] keys = [1, 1, 2, null];
-        var plan = Bind(Options, keys);
+        var options = resident ? Options with { SpillDirectory = null } : Options;
+        var plan = Bind(options, keys);
         Assert.Equal(["id", "supplier", "k", "total"], plan.Schema.FieldsList.Select(f => f.Name));
         Assert.Equal(2, Assert.IsType<Decimal128Type>(plan.Schema[3].DataType).Scale);
-        var actual = Read(plan, Options);
+        var actual = Read(plan, options);
         Assert.Equal([(0, 30), (0, 30), (1, 30), (1, 30), (2, null)], actual);
         Assert.Equal("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
         Assert.Equal(21, metrics.JoinChainFilterRows);
         Assert.Equal(15, metrics.JoinChainFilterRejectedRows);
-        Assert.Equal(actual, Read(plan, Options));
-        foreach (var fallback in new[] { Options with { RuntimeJoinFilters = false },
-            Options with { JoinStrategy = JoinStrategy.BuildRight }, Options with { ReorderJoins = false },
-            Options with { SpillDirectory = null }, Options with { ArrowJoinSpill = false } })
+        Assert.Equal(actual, Read(plan, options));
+        foreach (var fallback in new[] { options with { RuntimeJoinFilters = false },
+            options with { JoinStrategy = JoinStrategy.BuildRight }, options with { ReorderJoins = false },
+            options with { BatchJoinProbe = false }, Options with { ArrowJoinSpill = false } })
         {
             Assert.Equal(actual, Read(Bind(fallback, keys), fallback));
             Assert.NotEqual("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
         }
-        Assert.Equal(actual, Read(Bind(Options, keys, filtered: false), Options));
+        Assert.Equal(actual, Read(Bind(options, keys, filtered: false), options));
         Assert.NotEqual("filtered-group-keys", Assert.Single(metrics!.JoinOrders).Reason);
     }
 
@@ -149,8 +152,9 @@ public sealed class GroupedJoinFilterTests : IDisposable
         keys = keys[..count];
         if (count < 2) Assert.Empty(Read(Bind(Options, keys, singleKey: singleKey), Options));
         foreach (bool reorder in new[] { false, true })
+        foreach (string? directory in new[] { null, root.FullName })
         {
-            var options = Options with { ReorderJoins = reorder };
+            var options = Options with { ReorderJoins = reorder, SpillDirectory = directory };
             Assert.Throws<OverflowException>(() => Read(Bind(options, keys, overflow: true, singleKey: singleKey), options));
             Assert.Equal(0, metrics!.CurrentMemoryBytes);
             Assert.Equal(0, metrics.CurrentSpillBytes);
@@ -158,11 +162,13 @@ public sealed class GroupedJoinFilterTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void PartialReadReleasesTheIndexBeforeReusingThePlan(bool cancel)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void PartialReadReleasesTheIndexBeforeReusingThePlan(bool cancel, bool resident)
     {
-        var options = Options with { BatchSize = 2 };
+        var options = Options with { BatchSize = 2, SpillDirectory = resident ? null : root.FullName };
         var plan = Bind(options, [1, 1, 2]);
         using var stop = new CancellationTokenSource();
         using (var reader = QueryResources.Execute(plan, options, stop.Token, m => metrics = m).GetEnumerator())
@@ -193,6 +199,20 @@ public sealed class GroupedJoinFilterTests : IDisposable
         var order = Assert.Single(Assert.Single(explain)(default).Orders);
         Assert.Equal(reason, order.Reason);
         Assert.Equal(first, order.Steps[0].Input);
+    }
+
+    [Theory]
+    [InlineData(7, 8388608, false)]
+    [InlineData(8, 4096, false)]
+    [InlineData(8, 8388608, true)]
+    public void ResidentBuildRequiresRoomForTheWholeDimension(int rows, long bytes, bool share)
+    {
+        var options = Options with { SpillDirectory = null, MaxStateRows = rows, MaxMemoryBytes = bytes };
+        var explain = new List<Func<CancellationToken, JoinExplanation>>();
+        Bind(options, [1], explain: explain);
+        var order = Assert.Single(Assert.Single(explain)(default).Orders);
+        Assert.Equal(share, order.Reason == "filtered-group-keys");
+        Assert.Equal(share ? 2 : 1, order.Steps[0].Input);
     }
 
     [Fact]
