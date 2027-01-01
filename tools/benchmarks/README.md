@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [membership join checks](membership-prefix-ownership.md) reproduce a missing memory reservation and cursor leak during fallback. They include Q21 at two scales and 96 generated semi and anti join cases.
+
 The [Q9 grouping study](adaptive-text-integer-groups.md) checks string and integer keys at two scales, in isolation, with other queries and through call 96. It includes spill and high-cardinality cases.
 
 The [Q9 session and join trace](late-session-join-cpu.md) checks Q3, Q9, Q16 and Q22 again, separates driver stages from worker CPU through 96 calls and records the SF 0.5 reference issue.

@@ -266,6 +266,12 @@ All three compact probes reserve selected rows and output frames against the sha
 `compactKeyBuildRows` and `compactKeyProbeRows` count non-null keys retained and probe rows examined by completed in-memory builds. `compactBitmapBuildRows` counts the subset of retained keys in builds that finished in bitmap form, including zero if present. A build that returned to hashing contributes zero to this subset. A build that switches to partitions contributes zero to all three. Set `compact_key_join=False` to compare with standard partitioning. Disabling Arrow join spill also disables this optimization.
 
 
+### A buffered left prefix
+
+For a spill-enabled membership test, the engine can hold a small left input and mark its matching keys as it reads the right input. This applies to eligible semi and anti joins and to an inner join when the right side is a single proven-unique integer key. It can use up to a quarter of the state rows, capped at 262,144, and a quarter of available tracked memory, capped at 64 MiB.
+
+When the left input exceeds that allowance the [join](../src/RePark/Operators/Joins/LeftExistenceJoin.cs) drops its lookup and builds the right side. It retains the left batches, including the batch that triggered fallback, and resumes the original cursor after replay. Shared buffers count once and remain charged until the last buffered view transfers. The pending data must fit the overall query memory limit even when the right side spills. The [lifetime checks](../tools/benchmarks/membership-prefix-ownership.md) cover an empty right build, failures, cancellation, early disposal and normal replay.
+
 ### Reading bounded Arrow partitions
 
 Compact, counted and indexed spill joins copy the keys, payload and output that survive a cursor advance. Their [partition reader](../src/RePark/Operators/Joins/JoinRunReader.cs) can borrow one pooled byte array for a complete immutable IPC run. It reserves the existing frame budget first. The file must be at most 512 KiB and the file size plus 4 KiB must fit in half that budget to allow for bucket rounding. The reader also checks the actual rental size. Oversized runs and rentals use the existing 32 KiB streaming reader.
