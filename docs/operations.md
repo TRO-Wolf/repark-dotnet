@@ -30,7 +30,7 @@ For memory-sensitive Linux jobs, compare the [Arrow allocators](../tools/benchma
 
 ### Find expensive aggregate stages
 
-`leftJoinCount` reports a [left join and grouped count](../tools/benchmarks/left-count-and-resident-joins.md#serial-q13) together. With spill enabled, the [bounded count](../tools/benchmarks/serial-scans-and-bounded-reductions.md#bounded-q20-and-q13) can stream right matches into a small table of left keys. If the estimate or actual input exceeds the limit, the same operator can run the ordinary join and grouped reduction. Check for a child `join` and inspect `spillRuns` and `spillBytesWritten` to distinguish replay from direct counting.
+`leftJoinCount` reports a [left join and grouped count](../tools/benchmarks/left-count-and-resident-joins.md#serial-q13) together. With spill enabled, the [bounded count](../tools/benchmarks/serial-scans-and-bounded-reductions.md#bounded-q20-and-q13) can stream right matches into a small table of left keys. Above that limit, [verified consecutive integer keys](../tools/benchmarks/oversized-counts-and-partial-pages.md#oversized-q13) can use up to four ranges. The first stays in memory and each later range spills only matching offsets with non-null payloads. A child `join` indicates the ordinary fallback. Inspect `spillRuns` and `spillBytesWritten` alongside the plan, since the range path can also write spill files.
 
 Look for `filtered-group-keys` in `joinOrders` when a small dimension filters a [completed grouped build](../tools/benchmarks/left-count-and-resident-joins.md#parallel-q20). Compare `buildRows` and `buildStateBytes` on the corresponding entry in `joinDecisions`.
 
@@ -99,7 +99,7 @@ Use `frame.profile()` to inspect work done by the native Parquet data readers. I
 | `parquetDecoderBatches` | Non-null batches returned by those pulls, before slicing for the consumer. |
 | `parquetDecoderRows`, `maxParquetDecoderBatchRows` | Total physical rows and the largest physical batch. Repeated scans and read-ahead can include rows the consumer never sees. |
 | `parquetDecimalRows` | Physical rows decoded by the [fixed-width decimal reader](../src/RePark/Storage/Parquet/ParquetFixedWidthRead.cs) before predicates. A batch with multiple decimal columns contributes its row count once. |
-| `parquetPairRows` | Subset of decoder rows read by the [parallel integer pair reader](../tools/benchmarks/parallel-parquet-pairs.md). Counts physical rows before predicate evaluation, once per scan. |
+| `parquetPairRows` | Physical rows before predicates from the [parallel integer pair reader](../tools/benchmarks/parallel-parquet-pairs.md) or the [serial key and two dates reader](../tools/benchmarks/oversized-counts-and-partial-pages.md#serial-scans). Each row counts once per scan. A sparse membership key alone is excluded. |
 | `parquetDecoderMilliseconds` | Sum of elapsed time inside the pulls, including I/O. Pair pulls include physical reads, null expansion and Arrow buffer construction. Concurrent readers can overlap. |
 | `parquetReaderWaitMilliseconds` | Time the driver spent waiting on incomplete parallel reader channels. Serial reads have no channel wait. |
 
