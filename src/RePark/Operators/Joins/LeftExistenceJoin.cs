@@ -26,193 +26,145 @@ internal static partial class RelationalOps
         return rc is null && (existence || lc?.PredictedRows is not null || lc?.Source == "inner-join");
     }
 
-    // Buffer a small single-integer-key left input for Semi/Anti or proven-unique
-    // key-only Inner joins, stream right once to mark matches, and emit left rows.
-    // If left exceeds the bounded budget, hand the buffered prefix plus remaining
-    // left stream back to the caller without reopening left.
-    private static bool TryBufferLeftExistence(
-        Relation left, int leftKey, EngineOptions options, ResourceAccount memory, CancellationToken ct,
-        out LeftExistenceState? state, out Relation replayLeft)
-    {
-        state = null;
-        replayLeft = left;
-
-        int maxLeftRows = Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows);
-        long available = memory.AvailableBytes;
-        if (maxLeftRows < 64 || available < LeftExistenceMinAvailableBytes) return false;
-        long maxLeftBytes = Math.Min(LeftExistenceMaxBytes, available / 4);
-
-        var batches = new List<RecordBatch>();
-        var tracker = new RetainedSize.BatchTracker();
-        var keyMap = new LeftExistenceKeyMap(memory, maxLeftBytes);
-        IEnumerator<RecordBatch>? enumerator = null;
-        long totalRows = 0;
-        long bufferedBytes = 0;
-        bool overflowed = false;
-        bool wide = left.Schema[leftKey].DataType is Int64Type;
-
-        try
-        {
-            enumerator = left.Read(ct).GetEnumerator();
-            while (enumerator.MoveNext())
-            {
-                ct.ThrowIfCancellationRequested();
-                var batch = enumerator.Current;
-                if (batch.Length == 0)
-                {
-                    batch.Dispose();
-                    continue;
-                }
-
-                long nextRows = totalRows + batch.Length;
-                long addedBytes = tracker.Add(batch) + 16L;
-                if (nextRows > maxLeftRows || bufferedBytes + addedBytes + keyMap.HeldBytes > maxLeftBytes ||
-                    !memory.TryReserve(addedBytes))
-                {
-                    batches.Add(batch);
-                    overflowed = true;
-                    break;
-                }
-
-                bufferedBytes += addedBytes;
-                totalRows = nextRows;
-                batches.Add(batch);
-
-                bool added = wide
-                    ? keyMap.AddBatch((Int64Array)batch.Column(leftKey), ct)
-                    : keyMap.AddBatch((Int32Array)batch.Column(leftKey), ct);
-                if (!added || bufferedBytes + keyMap.HeldBytes > maxLeftBytes)
-                {
-                    overflowed = true;
-                    break;
-                }
-            }
-
-            if (!overflowed)
-            {
-                enumerator.Dispose();
-                enumerator = null;
-                state = new LeftExistenceState(batches, keyMap, totalRows, bufferedBytes, memory);
-                return true;
-            }
-
-            keyMap.Dispose();
-            if (bufferedBytes > 0) memory.Release(bufferedBytes);
-            var carriedBatches = batches;
-            var carriedEnum = enumerator;
-            batches = [];
-            enumerator = null;
-            replayLeft = new Relation(left.Schema, token => ReplayBufferedLeft(carriedBatches, carriedEnum, token));
-            return false;
-        }
-        catch
-        {
-            keyMap.Dispose();
-            foreach (var b in batches) b.Dispose();
-            enumerator?.Dispose();
-            if (bufferedBytes > 0) memory.Release(bufferedBytes);
-            throw;
-        }
-    }
-
-    private static IEnumerable<RecordBatch> ReplayBufferedLeft(
-        List<RecordBatch> prefix, IEnumerator<RecordBatch> remainder, CancellationToken ct)
-    {
-        int index = 0;
-        try
-        {
-            for (; index < prefix.Count; index++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var batch = prefix[index];
-                prefix[index] = null!;
-                yield return batch;
-            }
-            while (remainder.MoveNext())
-            {
-                ct.ThrowIfCancellationRequested();
-                yield return remainder.Current;
-            }
-        }
-        finally
-        {
-            for (; index < prefix.Count; index++)
-                prefix[index]?.Dispose();
-            remainder.Dispose();
-        }
-    }
-
     private static IEnumerable<RecordBatch> ExecuteLeftExistence(
         LeftExistenceState state, Relation right, int leftKey, int rightKey, JoinMode mode,
         EngineOptions options, CancellationToken ct)
     {
-        using (state)
-        {
-            bool keepMatches = mode != JoinMode.Anti;
-            if (state.TotalRows == 0) yield break;
+        bool keepMatches = mode != JoinMode.Anti;
+        if (state.TotalRows == 0) yield break;
 
-            bool wide = right.Schema[rightKey].DataType is Int64Type;
-            if (state.KeyMap.DistinctCount > 0)
+        bool wide = right.Schema[rightKey].DataType is Int64Type;
+        if (state.KeyMap.DistinctCount > 0)
+        {
+            // A total filter can drop definite misses before gathering the
+            // selected key column. Only emitted batches may mark left keys,
+            // including when the source falls back to its ordinary reader.
+            var input = options.RuntimeJoinFilters && right.ReadProbe is { } readProbe
+                ? readProbe(new ProbeSelection(rightKey, state.KeyMap.SelectCandidates), ct)
+                : right.Read(ct);
+            foreach (var batch in input)
             {
-                // A total filter can drop definite misses before gathering the
-                // selected key column. Only emitted batches may mark left keys,
-                // including when the source falls back to its ordinary reader.
-                var input = options.RuntimeJoinFilters && right.ReadProbe is { } readProbe
-                    ? readProbe(new ProbeSelection(rightKey, state.KeyMap.SelectCandidates), ct)
-                    : right.Read(ct);
-                foreach (var batch in input)
+                using (batch)
                 {
-                    using (batch)
-                    {
-                        if (batch.Length == 0) continue;
-                        bool allMatched = wide
-                            ? state.KeyMap.ProbeRight((Int64Array)batch.Column(rightKey), ct)
-                            : state.KeyMap.ProbeRight((Int32Array)batch.Column(rightKey), ct);
-                        if (allMatched) break;
-                    }
+                    if (batch.Length == 0) continue;
+                    bool allMatched = wide
+                        ? state.KeyMap.ProbeRight((Int64Array)batch.Column(rightKey), ct)
+                        : state.KeyMap.ProbeRight((Int32Array)batch.Column(rightKey), ct);
+                    if (allMatched) break;
                 }
             }
-
-            if (keepMatches && state.KeyMap.MatchedCount == 0) yield break;
-
-            var output = new SelectionOutput(state.Batches[0].Schema);
-            for (int b = 0; b < state.Batches.Count; b++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var batch = state.Batches[b];
-                state.Batches[b] = null!;
-                using var owner = new BatchOwner(batch);
-                if (QueryEngine.SelectRows(owner, Select, ct, output) is { } selected)
-                    yield return selected;
-            }
-
-            int Select(RecordBatch batch, int[] indices, CancellationToken token) =>
-                wide
-                    ? state.KeyMap.SelectLeft((Int64Array)batch.Column(leftKey), keepMatches, indices, token)
-                    : state.KeyMap.SelectLeft((Int32Array)batch.Column(leftKey), keepMatches, indices, token);
         }
+
+        if (keepMatches && state.KeyMap.MatchedCount == 0) yield break;
+
+        var output = new SelectionOutput(state.Batches[0].Schema);
+        for (int b = 0; b < state.Batches.Count; b++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var batch = state.Batches[b];
+            state.Batches[b] = null!;
+            using var owner = new BatchOwner(batch);
+            if (QueryEngine.SelectRows(owner, Select, ct, output) is { } selected)
+                yield return selected;
+        }
+
+        int Select(RecordBatch batch, int[] indices, CancellationToken token) =>
+            wide
+                ? state.KeyMap.SelectLeft((Int64Array)batch.Column(leftKey), keepMatches, indices, token)
+                : state.KeyMap.SelectLeft((Int32Array)batch.Column(leftKey), keepMatches, indices, token);
     }
 
-    private sealed class LeftExistenceState(
-        List<RecordBatch> batches, LeftExistenceKeyMap keyMap, long totalRows,
-        long bufferedBytes, ResourceAccount memory) : IDisposable
+    // The join owns both the prefix and its open cursor. The fallback may
+    // never enumerate the left side, so an iterator finally alone is insufficient.
+    private sealed class LeftExistenceState : IDisposable
     {
-        internal readonly List<RecordBatch> Batches = batches;
-        internal readonly LeftExistenceKeyMap KeyMap = keyMap;
-        internal readonly long TotalRows = totalRows;
-        private bool disposed;
+        private readonly ResourceAccount memory = QueryResources.Current.MemoryAccount("Left existence join");
+        private readonly long maxBytes;
+        private IEnumerator<RecordBatch>? source;
+        internal readonly List<RecordBatch> Batches = [];
+        internal readonly LeftExistenceKeyMap KeyMap;
+        internal long TotalRows { get; private set; }
+
+        internal LeftExistenceState()
+        {
+            maxBytes = Math.Min(LeftExistenceMaxBytes, memory.AvailableBytes / 4);
+            KeyMap = new LeftExistenceKeyMap(memory, maxBytes);
+        }
+
+        internal bool Buffer(Relation left, int key, int maxRows, CancellationToken ct)
+        {
+            bool wide = left.Schema[key].DataType is Int64Type;
+            var tracker = new RetainedSize.BatchTracker();
+            source = left.Read(ct).GetEnumerator();
+            while (source.MoveNext())
+            {
+                var batch = source.Current;
+                if (batch.Length == 0)
+                {
+                    batch.Dispose();
+                    ct.ThrowIfCancellationRequested();
+                    continue;
+                }
+                Batches.Add(batch);
+                ct.ThrowIfCancellationRequested();
+                long charge = checked(tracker.Add(batch) + 16);
+                if (batch.Length > maxRows - TotalRows || charge > maxBytes - memory.HeldBytes ||
+                    !memory.TryReserve(charge))
+                {
+                    // This last batch is also retained across the right build.
+                    KeyMap.Dispose();
+                    memory.Reserve(charge);
+                    return false;
+                }
+                TotalRows += batch.Length;
+                bool added = wide
+                    ? KeyMap.AddBatch((Int64Array)batch.Column(key), ct)
+                    : KeyMap.AddBatch((Int32Array)batch.Column(key), ct);
+                if (!added || memory.HeldBytes > maxBytes)
+                {
+                    KeyMap.Dispose();
+                    return false;
+                }
+            }
+            CloseSource();
+            return true;
+        }
+
+        internal IEnumerable<RecordBatch> Replay(CancellationToken ct)
+        {
+            for (int i = 0; i < Batches.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var batch = Batches[i];
+                Batches[i] = null!;
+                // The tracker counted shared backing buffers only once. Keep
+                // the charge until the last view leaves the prefix.
+                if (i == Batches.Count - 1) memory.Release(memory.HeldBytes);
+                yield return batch;
+            }
+            while (source!.MoveNext()) yield return source.Current;
+            CloseSource();
+        }
+
+        private void CloseSource()
+        {
+            var reader = source;
+            source = null;
+            reader?.Dispose();
+        }
 
         public void Dispose()
         {
-            if (disposed) return;
-            disposed = true;
-            for (int i = 0; i < Batches.Count; i++)
+            try
             {
-                Batches[i]?.Dispose();
-                Batches[i] = null!;
+                foreach (var batch in Batches) batch?.Dispose();
+                CloseSource();
             }
-            KeyMap.Dispose();
-            if (bufferedBytes > 0) memory.Release(bufferedBytes);
+            finally
+            {
+                KeyMap.Dispose();
+                memory.Dispose();
+            }
         }
     }
 

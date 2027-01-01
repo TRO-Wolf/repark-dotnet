@@ -14,19 +14,23 @@ internal static partial class RelationalOps
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
             rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
-        if ((compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
+        int prefixLimit = Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows);
+        using var prefix = (compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
             rightColumns.Length == 0 && options.MaxStateRows >= LeftExistenceMinStateRows &&
-            ShouldTryLeftExistenceBuild(left, right, Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows),
-                options, existence, ct))
+            ShouldTryLeftExistenceBuild(left, right, prefixLimit, options, existence, ct) &&
+            QueryResources.Current.AvailableMemoryBytes >= LeftExistenceMinAvailableBytes
+            ? new LeftExistenceState() : null;
+        if (prefix is not null)
         {
-            using var leftMemory = QueryResources.Current.MemoryAccount("Left existence join");
-            if (TryBufferLeftExistence(left, leftKeys[0], options, leftMemory, ct, out var leftState, out left))
+            if (prefix.Buffer(left, leftKeys[0], prefixLimit, ct))
             {
-                onBuild?.Invoke(leftState!.TotalRows, 0);
-                foreach (var batch in ExecuteLeftExistence(leftState!, right, leftKeys[0], 0, mode, options, ct))
+                onBuild?.Invoke(prefix.TotalRows, 0);
+                foreach (var batch in ExecuteLeftExistence(prefix, right, leftKeys[0], 0, mode, options, ct))
                     yield return batch;
                 yield break;
             }
+            // Keep ownership even if the right build fails or rejects all probes.
+            left = new Relation(left.Schema, prefix.Replay);
         }
         using var build = new JoinPartitions(right.Schema, options, layout, forceSpill: false,
             createFilter: options.RuntimeJoinFilters && mode is JoinMode.Inner or JoinMode.Semi);
