@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 
@@ -81,9 +80,9 @@ internal static partial class RelationalOps
         long[]? secondKeys = null;
         try
         {
-            groupStart = ArrayPool<int>.Shared.Rent(denseLen);
-            groupLen = ArrayPool<byte>.Shared.Rent(denseLen);
-            secondKeys = ArrayPool<long>.Shared.Rent(orderedRows);
+            groupStart = PairStarts.Rent(denseLen);
+            groupLen = PairLengths.Rent(denseLen);
+            secondKeys = PairValues.Rent(orderedRows);
             groupLen.AsSpan(0, denseLen).Clear();
             int indexed = 0;
             for (int b = 0; b < batches.Count && indexed < orderedRows; b++)
@@ -131,9 +130,9 @@ internal static partial class RelationalOps
         }
         catch
         {
-            if (groupStart is not null) ArrayPool<int>.Shared.Return(groupStart, clearArray: false);
-            if (groupLen is not null) ArrayPool<byte>.Shared.Return(groupLen, clearArray: false);
-            if (secondKeys is not null) ArrayPool<long>.Shared.Return(secondKeys, clearArray: false);
+            if (groupStart is not null) PairStarts.Return(groupStart);
+            if (groupLen is not null) PairLengths.Return(groupLen);
+            if (secondKeys is not null) PairValues.Return(secondKeys);
             memory.Dispose();
             throw;
         }
@@ -305,9 +304,9 @@ internal static partial class RelationalOps
 
         public override void Dispose()
         {
-            if (groupStart is { } gs) { groupStart = null; ArrayPool<int>.Shared.Return(gs, clearArray: false); }
-            if (groupLen is { } gl) { groupLen = null; ArrayPool<byte>.Shared.Return(gl, clearArray: false); }
-            if (secondKeys is { } sk) { secondKeys = null; ArrayPool<long>.Shared.Return(sk, clearArray: false); }
+            if (groupStart is { } gs) { groupStart = null; PairStarts.Return(gs); }
+            if (groupLen is { } gl) { groupLen = null; PairLengths.Return(gl); }
+            if (secondKeys is { } sk) { secondKeys = null; PairValues.Return(sk); }
             memory.Dispose();
         }
     }

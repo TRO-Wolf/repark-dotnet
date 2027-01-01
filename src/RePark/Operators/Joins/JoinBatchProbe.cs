@@ -76,7 +76,7 @@ internal static partial class RelationalOps
         int[]? dense = null;
         try
         {
-            dense = ArrayPool<int>.Shared.Rent(denseLen);
+            dense = OrderedSlots.Rent(denseLen);
             dense.AsSpan(0, denseLen).Clear();
             int indexed = 0;
             for (int b = 0; b < batches.Count && indexed < orderedRows; b++)
@@ -101,7 +101,7 @@ internal static partial class RelationalOps
         }
         catch
         {
-            if (dense is not null) ArrayPool<int>.Shared.Return(dense, clearArray: false);
+            if (dense is not null) OrderedSlots.Return(dense);
             memory.Dispose();
             throw;
         }
@@ -658,7 +658,7 @@ internal static partial class RelationalOps
             if (dense is { } arr)
             {
                 dense = null;
-                ArrayPool<int>.Shared.Return(arr, clearArray: false);
+                OrderedSlots.Return(arr);
             }
             memory.Dispose();
         }
