@@ -182,6 +182,12 @@ Adaptive grouping can reuse an accumulator for one or two nullable string keys, 
 
 `compactStringGroupHits` and `compactStringGroupMisses` count eligible lookups. Each lookup can represent a run of equal rows. Disable the cache with `Session(compact_string_groups=False)`, `EngineOptions.CompactStringGroups = false` or `options.compactStringGroups=false`.
 
+## Text and integer keys
+
+When the first key is a string and the second is Int32 or Int64, adaptive grouping can [probe the existing dictionary](../src/RePark/Operators/Aggregates/TextIntegerGroups.cs) without creating a managed key for each repeated pair. It accepts valid UTF-8 labels of at most 64 bytes. Both keys must be present. A null, longer label or invalid sequence uses the ordinary lookup. Both paths group equal values together. Slices and embedded zero bytes retain their usual meaning.
+
+`textIntegerGroupHits` counts eligible probes that found a resident group. `textIntegerGroupMisses` counts the other eligible probes, including first occurrences and absent keys after admission freezes. The latter go to the ordered reducer. The lookup creates no extra index and leaves the group and spill limits unchanged. To compare against ordinary grouping use `Session(compact_string_groups=False)` or `EngineOptions.CompactStringGroups = false`. This also disables the short string cache. The [Q9 comparison](../tools/benchmarks/adaptive-text-integer-groups.md) separates allocation from elapsed time.
+
 ## Counting distinct tuples by group
 
 With spill enabled, a grouped COUNT(*) over DISTINCT can sort once by the group keys followed by the remaining tuple fields. The reducer counts each complete tuple once, including null components. It keeps the original tuple even when a direct column projection between DISTINCT and GROUP BY drops or aliases fields.
