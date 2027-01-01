@@ -105,6 +105,45 @@ public sealed class ParquetJoinPayloadTests : IDisposable
         Assert.Equal(0, metrics!.ParquetLatePredicateRows);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MembershipKeyReaderAndLowBudgetFallbackPreserveNullableKeys(bool wide)
+    {
+        Prepare(wide);
+        var selection = new PayloadProbe(1, (keys, positions, _) =>
+        {
+            int n = 0;
+            for (int i = 0; i < keys.Length; i += 101) positions[n++] = i;
+            return n;
+        });
+        var expected = Collect(Options with { MaxMemoryBytes = 1_300_000 });
+        Assert.Contains(expected, row => row.Key is null);
+        long calls = metrics!.ParquetDecoderCalls;
+        Assert.Equal(expected, Collect(Options));
+        Assert.Equal(calls, metrics.ParquetDecoderCalls);
+
+        List<(int Id, long? Key, Int128? Price)> Collect(EngineOptions options)
+        {
+            var result = new List<(int, long?, Int128?)>();
+            foreach (var batch in Scan(selection, options))
+                using (batch)
+                    for (int row = 0; row < batch.Length; row++)
+                    {
+                        var key = batch.Column(1) is Int32Array ints
+                            ? ints.GetValue(row) : ((Int64Array)batch.Column(1)).GetValue(row);
+                        result.Add((((Int32Array)batch.Column(0)).Values[row], key,
+                            DecimalMath.Read((Decimal128Array)batch.Column(2), row)));
+                    }
+            Assert.Equal(Rows, metrics!.ParquetLatePredicateRows);
+            Assert.Equal(0, metrics.ParquetPairRows);
+            Assert.Equal(0, metrics.ParquetDecimalRows);
+            Assert.Equal(0, metrics.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
+            return result;
+        }
+    }
+
     private IEnumerable<RecordBatch> Scan(PayloadProbe probe, EngineOptions options, CancellationToken token = default)
     {
         var source = ParquetScan.Bind(sources["facts"], null, null, options.BatchSize, parallelism: options.ParquetParallelism);

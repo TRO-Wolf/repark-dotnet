@@ -34,9 +34,20 @@ internal sealed class ParquetPayloadRead : IDisposable
     private readonly PayloadProbe probe;
     private readonly int batchSize;
     private readonly ResourceAccount scratch;
+    private readonly ParquetFixedWidthRead? keyPlan;
+    private readonly int[] keyColumns;
 
-    private ParquetPayloadRead(Schema schema, int[] columns, PayloadProbe probe, int batchSize, ResourceAccount scratch)
-        => (this.schema, this.columns, this.probe, this.batchSize, this.scratch) = (schema, columns, probe, batchSize, scratch);
+    private ParquetPayloadRead(Schema schema, int[] columns, PayloadProbe probe, int batchSize,
+        ResourceAccount scratch, ParquetFixedWidthRead? keyPlan)
+    {
+        this.schema = schema;
+        this.columns = columns;
+        this.probe = probe;
+        this.batchSize = batchSize;
+        this.scratch = scratch;
+        this.keyPlan = keyPlan;
+        keyColumns = [columns[probe.Ordinal]];
+    }
 
     internal static ParquetPayloadRead? TryCreate(FileReader reader, Schema schema, int[] columns,
         PayloadProbe probe, int batchSize, int parallelism, QueryResources resources)
@@ -54,7 +65,13 @@ internal sealed class ParquetPayloadRead : IDisposable
         // for every possible in-flight lane before reading the first key.
         if (readers < 1 || perReader > resources.AvailableMemoryBytes / 16 / readers) return null;
         var scratch = resources.MemoryAccount("Parquet join payload");
-        if (scratch.TryReserve(perReader * readers)) return new(schema, columns, probe, batchSize, scratch);
+        if (scratch.TryReserve(perReader * readers))
+        {
+            // The key descriptor was validated above. A tight budget can
+            // still use sparse payload reads with the ordinary key reader.
+            var keyPlan = ParquetFixedWidthRead.TryCreateKey(schema[probe.Ordinal], batchSize, readers, resources);
+            return new(schema, columns, probe, batchSize, scratch, keyPlan);
+        }
         scratch.Dispose();
         return null;
     }
@@ -64,20 +81,23 @@ internal sealed class ParquetPayloadRead : IDisposable
         // A lane is reused only after the previous job finishes. Values
         // and positions never escape into the consumer's Arrow batches.
         private readonly int[] positions = new int[plan.batchSize];
+        private readonly ParquetFixedWidthRead.Lane? keys = plan.keyPlan is { } key ? new(key) : null;
         private readonly ParquetPayloadBuffer buffer = new(1024);
 
         internal IEnumerable<RecordBatch> Read(FileReader reader, ParquetGroup selected, ParquetDecoderProfile? profile,
             Counters counters, CancellationToken token) =>
-            plan.Read(reader, selected, profile, counters, positions, buffer, token);
+            plan.Read(reader, selected, profile, counters, positions, buffer, keys, token);
     }
 
     private IEnumerable<RecordBatch> Read(FileReader reader, ParquetGroup selected, ParquetDecoderProfile? profile,
-        Counters counters, int[] positions, ParquetPayloadBuffer buffer, CancellationToken token)
+        Counters counters, int[] positions, ParquetPayloadBuffer buffer,
+        ParquetFixedWidthRead.Lane? keyReader, CancellationToken token)
     {
         int key = probe.Ordinal;
         using var parquet = reader.ParquetReader;
         using var group = parquet.RowGroup(selected.Index);
-        using var source = reader.GetRecordBatchReader([selected.Index], [columns[key]]);
+        using var source = keyReader is null ? reader.GetRecordBatchReader([selected.Index], keyColumns) : null;
+        using var keyBatches = keyReader?.Read(reader, selected, keyColumns, profile, token).GetEnumerator();
         var payload = new ParquetSelectedColumn?[columns.Length];
         long offset = 0;
         try
@@ -85,7 +105,8 @@ internal sealed class ParquetPayloadRead : IDisposable
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                using var batch = ParquetDecoderProfile.ReadNext(source, profile, token);
+                using var batch = keyBatches is null ? ParquetDecoderProfile.ReadNext(source!, profile, token)
+                    : keyBatches.MoveNext() ? keyBatches.Current : null;
                 if (batch is null) break;
                 if (batch.Length > positions.Length || batch.Length > selected.Rows - offset)
                     throw new InvalidDataException("Invalid membership batch length.");
@@ -123,5 +144,9 @@ internal sealed class ParquetPayloadRead : IDisposable
         finally { foreach (var column in payload) column?.Dispose(); }
     }
 
-    public void Dispose() => scratch.Dispose();
+    public void Dispose()
+    {
+        keyPlan?.Dispose();
+        scratch.Dispose();
+    }
 }

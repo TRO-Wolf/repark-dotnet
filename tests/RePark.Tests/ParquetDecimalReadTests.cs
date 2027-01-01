@@ -150,8 +150,11 @@ public sealed class ParquetDecimalReadTests : IDisposable
     {
         const int groupRows = BatchSize * 2 + 47;
         Write(groupRows, integer);
-        var ordinary = Drain(groupRows, Options with { ParquetParallelism = 1 });
+        var serial = Options with { ParquetParallelism = 1 };
+        var ordinary = Drain(groupRows, serial with { MaxMemoryBytes = 65536 });
         Assert.Equal(0, metrics!.ParquetDecimalRows);
+        Assert.Equal(ordinary, Drain(groupRows, serial));
+        Assert.Equal(integer ? groupRows * Groups + 37 : 0, metrics.ParquetDecimalRows);
         Assert.Equal(ordinary, Drain(groupRows, Options));
         Assert.Equal(integer ? groupRows * Groups + 37 : 0, metrics.ParquetDecimalRows);
         Assert.Equal(ordinary, Drain(groupRows, Options with { MaxMemoryBytes = 65536 }));

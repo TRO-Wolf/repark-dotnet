@@ -81,6 +81,40 @@ public sealed class ParquetPairReadTests : IDisposable
         return lengths;
     }
 
+    [Fact]
+    public void SerialKeyAndTwoDatesUseOneLaneAndPreserveNullsAndBoundaries()
+    {
+        Write(dates: true, required: false);
+        var options = Options with { ParquetParallelism = 1 };
+        var ordinary = DrainDates(options with { MaxMemoryBytes = 65536 });
+        Assert.Equal(0, metrics!.ParquetPairRows);
+        Assert.Equal(ordinary, DrainDates(options));
+        Assert.Equal(Rows, metrics.ParquetPairRows);
+        Assert.Equal(0, metrics.ParquetQueuedBatches);
+        Assert.Equal(1, metrics.MaxParquetReadersPerScan);
+
+        List<int> DrainDates(EngineOptions limits)
+        {
+            var input = ParquetScan.Bind(PathName, ["a", "d", "e"], null, limits.BatchSize, parallelism: 1);
+            var lengths = new List<int>();
+            int id = 0;
+            foreach (var batch in QueryResources.Execute(input, limits, default, m => metrics = m))
+                using (batch)
+                {
+                    lengths.Add(batch.Length);
+                    for (int i = 0; i < batch.Length; i++, id++)
+                    {
+                        Assert.Equal(Key(id), ((Int64Array)batch.Column(0)).GetValue(i));
+                        Assert.Equal(Value(id), ((Date32Array)batch.Column(1)).GetValue(i));
+                        Assert.Equal(1000 - id, ((Date32Array)batch.Column(2)).GetValue(i));
+                    }
+                }
+            Assert.Equal(Rows, id);
+            Released();
+            return lengths;
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

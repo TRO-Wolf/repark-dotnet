@@ -26,15 +26,23 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
         if (!BitConverter.IsLittleEndian || capacity is < 1024 or > MaximumRows ||
             columns.Length != schema.FieldsList.Count || columns.Length is < 2 or > 6) return null;
         bool decimals = schema.FieldsList.Any(f => f.DataType is Decimal128Type);
-        if (!decimals && (!allowPairs || columns.Length > 4 ||
+        if (parallelism == 1)
+        {
+            // Serial joins benefit from wide integer-backed decimal projections
+            // or a pair of dates alongside the key. Leave narrow scans alone.
+            if (!schema.FieldsList.Any(f => f.DataType is Int32Type or Int64Type)) return null;
+            if (decimals)
+            {
+                if (columns.Length < 4 || schema.FieldsList.Count(f => f.DataType is Decimal128Type) < 2)
+                    return null;
+            }
+            else if (!allowPairs || columns.Length != 3 || schema.FieldsList.Count(f => f.DataType is Date32Type) != 2)
+                return null;
+        }
+        else if (!decimals && (!allowPairs || columns.Length > 4 ||
             schema.FieldsList.Count(f => f.DataType is Int32Type or Int64Type) != 2)) return null;
         if (schema.FieldsList.Any(f => f.DataType is not (Int32Type or Int64Type or Date32Type or Decimal128Type)) ||
             reader.Schema.FieldsList.Any(f => ArrowValues.IsNested(f.DataType))) return null;
-        // Allow for descriptors, the largest levels bucket and one aligned
-        // builder per lane. Output uses the regular scan queue accounting.
-        long perReader = 2048L + MaximumRows * sizeof(short) + AlignedBytes(capacity * (decimals ? 16 : sizeof(long)));
-        long bytes = perReader * Math.Min(reader.NumRowGroups, parallelism);
-        if (bytes > resources.AvailableMemoryBytes / 16) return null;
         using var parquet = reader.ParquetReader;
         using var metadata = parquet.FileMetaData;
         for (int i = 0; i < columns.Length; i++)
@@ -44,7 +52,28 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
             if (schema[i].DataType is Decimal128Type && descriptor.PhysicalType != PhysicalType.Int64)
                 return null;
         }
-        var memory = resources.MemoryAccount(decimals ? "Parquet decimal reader" : "Parquet pair reader");
+        return Reserve(schema, capacity, decimals, Math.Min(reader.NumRowGroups, parallelism), resources);
+    }
+
+    // Called only after the sparse payload plan validates the physical
+    // descriptor. The membership key may be the only decoded column.
+    internal static ParquetFixedWidthRead? TryCreateKey(Field key, int capacity, int readers, QueryResources resources)
+    {
+        if (!BitConverter.IsLittleEndian || capacity is < 1024 or > MaximumRows ||
+            key.DataType is not (Int32Type or Int64Type)) return null;
+        return Reserve(new Schema([key], null), capacity, false, readers, resources);
+    }
+
+    private static ParquetFixedWidthRead? Reserve(Schema schema, int capacity, bool decimals, int readers,
+        QueryResources resources)
+    {
+        // Allow for descriptors, the largest levels bucket and one aligned
+        // builder per lane. Output uses the regular scan queue accounting.
+        long perReader = 2048L + MaximumRows * sizeof(short) + AlignedBytes(capacity * (decimals ? 16 : sizeof(long)));
+        long bytes = perReader * readers;
+        if (bytes > resources.AvailableMemoryBytes / 16) return null;
+        var memory = resources.MemoryAccount(decimals ? "Parquet decimal reader" :
+            schema.FieldsList.Count == 1 ? "Parquet membership key" : "Parquet pair reader");
         if (memory.TryReserve(bytes)) return new(schema, capacity, decimals, memory);
         memory.Dispose();
         return null;
@@ -130,14 +159,14 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
                     int count = (int)Math.Min(plan.Capacity, remaining);
                     var result = BatchViews.Build(plan.Schema, count, i =>
                         ReadColumn(sources[i], plan.Schema[i].DataType, count, levels.Memory, token));
-                    profile?.RecordFixedWidthBatch(start, count, plan.Decimals);
+                    profile?.RecordFixedWidthBatch(start, count, plan.Decimals, columns.Length);
                     remaining -= count;
                     yield return result;
                 }
                 long end = profile is null ? 0 : Stopwatch.GetTimestamp();
                 foreach (var source in sources)
                     if (source.HasNext) throw new InvalidDataException("Surplus Parquet column values.");
-                profile?.RecordFixedWidthBatch(end, 0, plan.Decimals);
+                profile?.RecordFixedWidthBatch(end, 0, plan.Decimals, columns.Length);
             }
             finally { foreach (var source in sources) source?.Dispose(); }
         }

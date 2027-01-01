@@ -52,13 +52,13 @@ internal sealed class ParquetDecoderProfile
     internal long DecimalRows { get; private set; }
     internal long PairRows { get; private set; }
 
-    internal void RecordFixedWidthBatch(long start, int rows, bool decimals)
+    internal void RecordFixedWidthBatch(long start, int rows, bool decimals, int columns)
     {
         readTicks += Stopwatch.GetTimestamp() - start;
         Calls++;
         if (rows == 0) return;
         if (decimals) DecimalRows += rows;
-        else PairRows += rows;
+        else if (columns > 1) PairRows += rows;
         Batches++;
         Rows += rows;
         MaxBatchRows = Math.Max(MaxBatchRows, rows);
