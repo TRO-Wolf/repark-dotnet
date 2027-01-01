@@ -173,6 +173,16 @@ A separate optimization applies to [filtered right inputs](../tools/benchmarks/n
 
 Column aliases and projections remap the key to its source ordinal. The first reader of a shared Parquet scan records the full predicate mask. Later readers can narrow their own row positions after reading the mask. Cached output pages and the shared mask never change. See the [Q7 comparison](../tools/benchmarks/sparse-and-shared-join-filters.md#q7-selection).
 
+## Selecting Parquet payloads with an inner join
+
+An inner join chain can use an already complete right-side integer bitset to avoid decoding unrelated fact payloads. This requires runtime filters, late Parquet materialization, batch probes and sparse probes. The planner offers a base key at the last selective join on that key, including the first join when eligible. The filtered dimension must have a Parquet footer upper bound and at most one distinct non-null key per 64 rows in that bound. The bitset supplies exact membership. The ordinary join remains responsible for matching and expanding duplicates. Other active chain filters still run.
+
+The [reader](../src/RePark/Storage/Parquet/ParquetPayloadRead.cs) handles unfiltered flat local files with multiple row groups, parallel readers, at least three projected columns and batches of at least 1,024 rows. It checks the physical mapping of each projected Int32, Int64 or Decimal128 column. Only Int32 and Int64 can drive selection. Swapped or spilled builds cannot supply that membership. Shared cached prefixes, grouped or coalesced reads, nested files, Iceberg and remote streams keep their existing paths.
+
+Before reading keys, reserve scratch for all active lanes within one sixteenth of available query memory. If the reservation fails, read normally. A lane checks the first key batch of each group and switches to the ordinary projection on the same pinned file if more than one eighth match. Otherwise, each payload reader advances through positions in order, joining ranges whose selected indices differ by at most 256. Groups without matches never open a payload reader. The key is gathered from the original batch. The consumer owns its Arrow output independently of the reusable lane scratch.
+
+Reader jobs publish separate profiles to the driver. Cancellation and early disposal drain pending jobs before the probe releases the bitset. See the [tests](../tests/RePark.Tests/ParquetJoinPayloadTests.cs), [profile counters](operations.md#selective-parquet-reads) and [Q8 and skew measurements](../tools/benchmarks/selective-join-payloads.md).
+
 ## Filtering before probe spill
 
 When the chosen build fits in memory, the spill-capable join reads Arrow probe batches directly and gathers selected rows. A spilled inner or left-semi join can instead construct a Bloom filter from all non-null build keys. It tests probe keys before copying payloads to spill partitions. A definite miss can be dropped. Every potential match still receives an exact key comparison. Left outer and anti joins must preserve misses and skip this optimization.

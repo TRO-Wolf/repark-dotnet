@@ -8,6 +8,8 @@ Each timed pass opens one or four independent native readers over contiguous ran
 
 The JSON lines contain elapsed time, process CPU, process-wide managed allocation, selected rows, skipped payload values and the sum of the readers' peak scratch reservations. Timing includes opening readers, selecting rows, gathering, verifying output and disposal. Scratch excludes output, the reference, resident key set and native memory. Skipped values count logical positions across four columns. Native decoders may still traverse those pages. This isolates decoding and leaves out production queueing, build cost, join expansion and aggregation.
 
+The payload counters separate successful native `ReadCalls` and `SkipCalls` from `DecodedValues` and `SkippedValues`. The latter count positions across all four payload columns. Decoded values include coalesced gaps and nulls. Skipped values include unread suffixes even when there was no call to skip them. The ordinary Arrow mode emits zeros for all four counters. One reader can reuse a single physical scratch buffer across columns and groups. See the [comparison with full Q8 execution](../selective-join-payloads.md#decoder-controls).
+
 ## Run locally
 
 Use the [RAM-backed setup](../ram-backed-analytical-checks.md#reproduce-safely-on-linux) from a private checkout copy in executable tmpfs. Set `A` to the installed benchmark interpreter, adjust the CPU list for the machine and make the cached NuGet packages available inside the loopback-only wrapper. The executable uses the same friend assembly name as the other native benchmark and builds into its own directory. It is outside the release solution.

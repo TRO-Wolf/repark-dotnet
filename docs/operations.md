@@ -152,4 +152,15 @@ Replicated coordinator failover, multi-tenant services and stateful event-time p
 
 For a single safe filter on an eligible local Parquet scan, RePark .NET can read predicate columns first and skip spans of unwanted payload values. The cost check currently requires at most 1/64 estimated matches in a row group. Estimates only select the reader. Every retained row still passes the full predicate. Unsupported types, insufficient scratch memory and less selective groups use ordinary Arrow decoding. Iceberg delete application keeps its existing reader.
 
-Inspect `parquetLatePredicateRows`, `parquetLateMaterializedValues` and `parquetLateSkippedValues` in a profile. The last two count values across payload columns. Native readers may decompress a page while skipping values, so these counters do not measure bytes read. Set `Session(late_parquet_materialization=False)` for a control run. Independent footer pruning can also use a supported necessary conjunct when the entire predicate is safe to evaluate.
+An eligible [parallel inner join](join-planning.md#selecting-parquet-payloads-with-an-inner-join) can also read a fact key first and select payloads with a completed bitset. The join still checks every returned row. Use `Session(late_parquet_materialization=False)` for a control run. Independent footer pruning can also use a supported necessary conjunct when the entire predicate is safe to evaluate.
+
+| Profile counter | Meaning |
+| --- | --- |
+| `parquetLatePredicateRows` | Input rows processed by a selective predicate or join key reader. Groups that switch back to the ordinary projection contribute zero. |
+| `parquetLateMaterializedValues` | Selected payload positions across columns, including nulls. |
+| `parquetLateDecodedValues` | Positions returned by native payload reads, including nulls and gaps between nearby matches. |
+| `parquetLateSkippedValues` | Payload positions skipped explicitly or left in an unread suffix. |
+| `parquetLateReadCalls` | Successful native payload `ReadBatch` calls. |
+| `parquetLateSkipCalls` | Successful native payload `Skip` calls. Unread suffixes require no call. |
+
+The ordinary Arrow decoder timer includes key batches and any dense retries. It excludes the separate native payload calls. Compare end-to-end time and process CPU when switching paths. Native readers may decompress pages while skipping values, so these counters cannot tell you how many bytes came from storage.
