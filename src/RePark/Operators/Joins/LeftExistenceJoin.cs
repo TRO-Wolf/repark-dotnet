@@ -39,7 +39,10 @@ internal static partial class RelationalOps
             // selected key column. Only emitted batches may mark left keys,
             // including when the source falls back to its ordinary reader.
             var input = options.RuntimeJoinFilters && right.ReadProbe is { } readProbe
-                ? readProbe(new ProbeSelection(rightKey, state.KeyMap.SelectCandidates), ct)
+                ? readProbe(new ProbeSelection(rightKey, state.KeyMap.SelectCandidates)
+                {
+                    ContainsInteger = drain && right.IsFilteredDistinctCount ? state.KeyMap.Contains : null
+                }, ct)
                 : right.Read(ct);
             foreach (var batch in input)
             {
@@ -279,6 +282,8 @@ internal static partial class RelationalOps
             }
         }
 
+        internal bool Contains(long key) => key == 0 ? hasZero : keys.Length != 0 && ContainsNonZero(key);
+
         internal int SelectCandidates(IArrowArray column, int[] rows, int count, CancellationToken ct) =>
             column is Int64Array longs ? Select(longs, rows, count, ct) : Select((Int32Array)column, rows, count, ct);
 
@@ -295,7 +300,7 @@ internal static partial class RelationalOps
                 int row = rows[i];
                 if (nullable && !column.IsValid(row)) continue;
                 long key = long.CreateChecked(values[row]);
-                if (key == 0 ? hasZero : keys.Length != 0 && ContainsNonZero(key))
+                if (Contains(key))
                     rows[kept++] = row;
             }
             return kept;

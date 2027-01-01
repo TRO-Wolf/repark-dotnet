@@ -304,6 +304,77 @@ public sealed class FilteredDistinctCountTests : IDisposable
         AssertClean(metrics, options);
     }
 
+    [Theory]
+    [InlineData(false, 0, 1025, true, false)]
+    [InlineData(true, 1, 2048, true, false)]
+    [InlineData(false, 1, 1025, true, true)]
+    [InlineData(true, 0, 1024, false, false)]
+    [InlineData(false, 1, 2049, false, false)]
+    public void DrainCanRejectCompletedGroupsBeforeStaging(bool wide, int first, int rows, bool prunes, bool allNull)
+    {
+        var key = new Field("k", wide ? Int64Type.Default : Int32Type.Default, true);
+        var schema = new Schema([key], null);
+        var pairSchema = PairSchema(first != 0 || wide, first == 0 || wide);
+        var counts = new Schema([key, new Field("n", Int64Type.Default, false)], null);
+        var options = Options() with { BatchSize = 512, MaxStateRows = 4096, MaxMemoryBytes = 64L << 20 };
+        long min = wide ? long.MinValue : int.MinValue;
+        long?[] probes = allNull ? [null] : [null, min, 0, 0, -1, 1, 2, 3, 100_000];
+        long?[] keys = [null, min, .. Enumerable.Range(-3000, 6000).Select(i => (long?)i)];
+        var expected = Run(false);
+        var actual = Run(true);
+        Assert.Equal(expected.Rows, actual.Rows);
+        Assert.Equal(Enumerable.Range(0, rows).Count(i => probes[i % probes.Length] is { } k &&
+            (k == min || k == -1 || k == 0 || k == 1 || k == 2)), actual.Rows.Length);
+        Assert.Equal(0, expected.Metrics.DistinctCountProbeRejectedGroups);
+        Assert.Equal(keys.Length, actual.Metrics.FilteredDistinctCountGroups);
+        Assert.Equal(1, actual.Metrics.FilteredDistinctCountRejectedGroups);
+        Assert.Equal(expected.Metrics.DistinctCountUniqueRows, actual.Metrics.DistinctCountUniqueRows);
+        // The count predicate rejects key 3 first. Null forms a group but
+        // cannot match, even when the entire left prefix is null.
+        int matchedKeys = allNull ? 0 : 5;
+        Assert.Equal(prunes ? keys.Length - 1 - matchedKeys : 0, actual.Metrics.DistinctCountProbeRejectedGroups);
+
+        (string[] Rows, QueryMetrics Metrics) Run(bool filters)
+        {
+            var settings = options with { RuntimeJoinFilters = filters };
+            var left = new Relation(schema, ReadLeft)
+            {
+                Estimate = _ => new RelationEstimate(rows, 128_000, false, "inner-join")
+            };
+            var plan = new RelationalOps.DistinctCountPlan(new Relation(pairSchema, ReadPairs), [first], counts, settings);
+            var predicate = JsonSerializer.SerializeToElement(Compare("eq", Col("n"), Lit(1)));
+            var right = plan.Filter(predicate)!.Project(schema, [0]).Reduce();
+            var join = RelationalOps.InnerJoin(left, right, ["k"], settings);
+            QueryMetrics? metrics = null;
+            var output = new List<string>();
+            foreach (var batch in QueryResources.Execute(join, settings, default, m => metrics = m))
+                using (batch) output.AddRange(Values(batch));
+            AssertClean(metrics, settings);
+            return (output.ToArray(), metrics!);
+        }
+
+        IEnumerable<RecordBatch> ReadLeft(CancellationToken ct)
+        {
+            foreach (var chunk in Enumerable.Range(0, rows).Chunk(512))
+                yield return new RecordBatch(schema, [Column(chunk.Select(i => probes[i % probes.Length]), wide)], chunk.Length);
+        }
+
+        IEnumerable<RecordBatch> ReadPairs(CancellationToken ct)
+        {
+            // Duplicate tuples across spill runs and a late second value
+            // for an otherwise matching key must participate in the count.
+            foreach (var chunk in keys.Concat(keys.Reverse()).Chunk(512))
+            {
+                var groups = Column(chunk, wide);
+                var values = Column(Enumerable.Repeat<long?>(null, chunk.Length), true);
+                yield return new RecordBatch(pairSchema, first == 0 ? [groups, values] : [values, groups], chunk.Length);
+            }
+            var lastKey = Column([3L], wide);
+            var lastValue = Column([7L], true);
+            yield return new RecordBatch(pairSchema, first == 0 ? [lastKey, lastValue] : [lastValue, lastKey], 1);
+        }
+    }
+
     private Relation Bind(JsonNode plan, EngineOptions options, Action<QueryMetrics>? completed = null) =>
         QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), new Dictionary<string, string> { ["t"] = Input },
             options, completed);

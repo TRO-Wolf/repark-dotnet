@@ -5,7 +5,12 @@ namespace RePark;
 // Intersect a scan's completed predicate selection with membership in place.
 // A hit still needs the exact join for collisions and duplicate expansion.
 internal readonly record struct ProbeSelection(int Ordinal,
-    Func<IArrowArray, int[], int, CancellationToken, int> Select);
+    Func<IArrowArray, int[], int, CancellationToken, int> Select)
+{
+    // A draining consumer can also test a completed group before it is
+    // staged as an Arrow row. This predicate never marks a join match.
+    internal Func<long, bool>? ContainsInteger { get; init; }
+}
 
 // Each job gets the same read-only view of a completed integer index.
 // Only the driver publishes counters. Reader jobs have no ambient query.

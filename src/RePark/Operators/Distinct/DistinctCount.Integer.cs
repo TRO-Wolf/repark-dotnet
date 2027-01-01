@@ -16,7 +16,7 @@ internal static partial class RelationalOps
     // dispatched once per page, and the hot loop never constructs object keys.
     private static IEnumerable<RecordBatch> ReadIntegerDistinctCount(Relation input, int[] groupKeys,
         Schema output, SortKey[] ordering, EngineOptions options, CancellationToken ct,
-        CountCondition? condition = null, int[]? outputKeys = null)
+        CountCondition? condition = null, int[]? outputKeys = null, Func<long, bool>? contains = null)
     {
         var resources = QueryResources.Current;
         using var memory = resources.MemoryAccount("Typed distinct count");
@@ -62,12 +62,13 @@ internal static partial class RelationalOps
         {
             reducer?.ReleaseStaging();
             resources.RecordDistinctCount(inputRows, reducer?.UniqueRows ?? 0);
-            resources.RecordFilteredDistinctCount(reducer?.FilteredGroups ?? 0, reducer?.RejectedGroups ?? 0);
+            resources.RecordFilteredDistinctCount(reducer?.FilteredGroups ?? 0, reducer?.RejectedGroups ?? 0,
+                reducer?.ProbeRejectedGroups ?? 0);
         }
 
         IntegerDistinctCountReducer GetReducer() =>
             reducer ??= new IntegerDistinctCountReducer(groupKeys, output, options, memory, condition,
-                outputKeys ?? groupKeys);
+                outputKeys ?? groupKeys, contains);
 
         IEnumerable<RecordBatch> CountInput(Relation range, CancellationToken token)
         {
@@ -90,6 +91,8 @@ internal static partial class RelationalOps
         private readonly int groupLimit;
         private readonly ResourceAccount memory;
         private readonly CountCondition? condition;
+        private readonly Func<long, bool>? contains;
+        internal long ProbeRejectedGroups { get; private set; }
         private readonly bool groupFirst, groupSecond;
         private readonly record struct Group(long? First, long? Second, long Count);
         private Group[] groups = [];
@@ -112,7 +115,7 @@ internal static partial class RelationalOps
             : this(groupKeys, output, options, memory, null, groupKeys) { }
 
         internal IntegerDistinctCountReducer(int[] groupKeys, Schema output, EngineOptions options,
-            ResourceAccount memory, CountCondition? condition, int[] outputKeys)
+            ResourceAccount memory, CountCondition? condition, int[] outputKeys, Func<long, bool>? contains = null)
         {
             memory.Reserve(128);
             this.outputKeys = outputKeys;
@@ -120,6 +123,7 @@ internal static partial class RelationalOps
             groupLimit = Math.Min(options.BatchSize, options.MaxStateRows);
             this.memory = memory;
             this.condition = condition;
+            this.contains = contains;
             groupFirst = groupKeys.Contains(0);
             groupSecond = groupKeys.Contains(1);
         }
@@ -221,6 +225,19 @@ internal static partial class RelationalOps
                 if (rejected)
                 {
                     rejectedGroups++;
+                    count = 0;
+                    return;
+                }
+            }
+            // Only a single projected integer group can receive this probe.
+            // Finish the full count and its predicate first, including null
+            // groups. The join still checks every emitted key for a match.
+            if (contains is not null)
+            {
+                long? key = groupFirst ? previousFirst : previousSecond;
+                if (!key.HasValue || !contains(key.Value))
+                {
+                    ProbeRejectedGroups++;
                     count = 0;
                     return;
                 }

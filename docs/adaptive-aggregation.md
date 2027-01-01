@@ -220,6 +220,8 @@ The reducer still counts every distinct tuple before comparing the group's non-n
 
 In `frame.profile()` the `filteredDistinctCount` stage reports work for the combined reduction. Query counters `filteredDistinctCountGroups` and `filteredDistinctCountRejectedGroups` count completed groups tested and discarded. Their difference is the number of accepted groups on a complete read. `distinctCountUniqueRows` still counts distinct tuples before rejection.
 
+When a spill-enabled join must drain this reduction and already holds its complete left input, it can also test a single accepted integer key against the left lookup. This happens after counting, before the reducer stages Arrow output. The separate `distinctCountProbeRejectedGroups` counter reports accepted groups removed here, including null keys. The stage's output rows therefore exclude both kinds of rejection. Disabling runtime join filters keeps the complete count-qualified output. See the [membership rules](join-planning.md) and the [equivalence tests](../tests/RePark.Tests/FilteredDistinctCountTests.cs).
+
 To measure predicate evaluation separately, use `Session(filter_distinct_count=False)` in Python, `EngineOptions.FilterDistinctCount = false` in C# or `options.filterDistinctCount` set to `false` in a CLI request. The typed reducer remains eligible and the filter runs on its output. Use `Session(typed_distinct_count=False)` to disable typed reduction or `Session(fuse_distinct_count=False)` to force the general plan. Compare the same inputs, memory and spill limits with the [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md).
 
 ### Reading clustered pairs from a single spill
