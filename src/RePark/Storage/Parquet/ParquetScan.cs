@@ -319,7 +319,11 @@ internal static partial class ParquetScan
                 using var sparse = payload is { } probe
                     ? ParquetPayloadRead.TryCreate(reader, schema, columns, probe, batchSize, parallelism, resources)
                     : null;
-                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, ahead, sparse);
+                using var pairs = physicalBatchSize == batchSize && !coalesce && !verifyRows &&
+                    handle is not null && iceberg is null && payload is null
+                    ? ParquetPairRead.TryCreate(reader, schema, columns, batchSize, parallelism, resources)
+                    : null;
+                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, ahead, sparse, pairs);
                 if (selected is not null) batches = snapshot!.Capture(schema, columns, selected, batches, token);
                 foreach (var batch in batches)
                     yield return iceberg is not null && !QueryEngine.SchemaMatches(schema, batch.Schema)

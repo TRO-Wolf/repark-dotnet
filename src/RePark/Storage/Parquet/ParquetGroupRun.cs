@@ -41,9 +41,15 @@ internal sealed class ParquetGroupRun(ParquetGroup[] groups)
     }
 
     internal IEnumerable<RecordBatch> Read(FileReader reader, int[] columns, ParquetDecoderProfile? profile,
-        CancellationToken token, ParquetPayloadRead.Lane? sparse = null)
+        CancellationToken token, ParquetPayloadRead.Lane? sparse = null, ParquetPairRead.Lane? pairs = null)
     {
         token.ThrowIfCancellationRequested();
+        if (pairs is not null && groups.Length == 1)
+        {
+            startedGroups = 1;
+            foreach (var batch in pairs.Read(reader, groups[0], columns, profile, token)) yield return batch;
+            yield break;
+        }
         if (sparse is not null)
         {
             if (groups.Length != 1) throw new InvalidOperationException("Expected an individual row group.");

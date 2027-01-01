@@ -350,7 +350,7 @@ internal static partial class RequestDispatch
                 metrics.DistinctCountInputRows, metrics.DistinctCountUniqueRows,
                 metrics.FilteredDistinctCountGroups, metrics.FilteredDistinctCountRejectedGroups,
                 metrics.ParquetDecodeRuns, metrics.ParquetDecodeGroups,
-                metrics.ParquetDecoderCalls, metrics.ParquetDecoderBatches, metrics.ParquetDecoderRows,
+                metrics.ParquetDecoderCalls, metrics.ParquetDecoderBatches, metrics.ParquetDecoderRows, metrics.ParquetPairRows,
                 metrics.MaxParquetInputBufferBytes,
                 metrics.ParquetInputProfiledReaders, metrics.ParquetInputReadCalls, metrics.ParquetInputReadBytes,
                 metrics.MaxParquetInputReadRequestBytes, metrics.MaxParquetInputReadBytes,

@@ -73,10 +73,12 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long BatchPredicateRows { get; init; }
     public long ParquetDecodeRuns { get; init; }
     public long ParquetDecodeGroups { get; init; }
-    /// <summary>Completed native Arrow pulls including end of stream, when profiling.</summary>
+    /// <summary>Completed decoder pulls including end of stream, when profiling.</summary>
     public long ParquetDecoderCalls { get; init; }
     public long ParquetDecoderBatches { get; init; }
     public long ParquetDecoderRows { get; init; }
+    /// <summary>Decoder rows read into pooled Arrow buffers for integer key ranges.</summary>
+    public long ParquetPairRows { get; init; }
     public int MaxParquetDecoderBatchRows { get; init; }
     /// <summary>Parallel decoder batches split by the driver into logical slices.</summary>
     public long ParquetSlicedParents { get; init; }
@@ -562,6 +564,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         ParquetDecoderCalls = ParquetDecoder?.Calls ?? 0,
         ParquetDecoderBatches = ParquetDecoder?.Batches ?? 0,
         ParquetDecoderRows = ParquetDecoder?.Rows ?? 0,
+        ParquetPairRows = ParquetDecoder?.PairRows ?? 0,
         MaxParquetDecoderBatchRows = ParquetDecoder?.MaxBatchRows ?? 0,
         ParquetSlicedParents = ParquetParents?.Batches ?? 0,
         PeakParquetSlicedParents = ParquetParents?.PeakCount ?? 0,

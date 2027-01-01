@@ -49,6 +49,19 @@ internal sealed class ParquetDecoderProfile
         return batch;
     }
 
+    internal long PairRows { get; private set; }
+
+    internal void RecordPairBatch(long start, int rows)
+    {
+        readTicks += Stopwatch.GetTimestamp() - start;
+        Calls++;
+        if (rows == 0) return;
+        PairRows += rows;
+        Batches++;
+        Rows += rows;
+        MaxBatchRows = Math.Max(MaxBatchRows, rows);
+    }
+
     internal bool WaitForReader(ValueTask<bool> ready)
     {
         if (ready.IsCompletedSuccessfully) return ready.Result;
@@ -61,6 +74,7 @@ internal sealed class ParquetDecoderProfile
     internal void MergeReads(ParquetDecoderProfile job)
     {
         Calls += job.Calls;
+        PairRows += job.PairRows;
         Batches += job.Batches;
         Rows += job.Rows;
         MaxBatchRows = Math.Max(MaxBatchRows, job.MaxBatchRows);
