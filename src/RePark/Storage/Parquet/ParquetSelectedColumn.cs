@@ -7,12 +7,34 @@ using ParquetSharp;
 
 namespace RePark;
 
+// A serial scan or a single parallel job owns its counters. A trailing
+// unread suffix contributes no native call, even if it spans whole pages.
+internal sealed class ParquetPayloadProfile
+{
+    internal long ReadCalls;
+    internal long SkipCalls;
+    internal long DecodedValues;
+    internal long SkippedValues;
+}
+
+// Only one physical column reads at a time on a given reader. The output
+// always owns its Arrow buffers, including copies of native binary values.
+internal sealed class ParquetPayloadBuffer(int capacity)
+{
+    private readonly byte[] values = new byte[checked(16 * capacity)];
+    internal short[] Levels { get; } = new short[capacity];
+    internal Span<T> Values<T>() where T : unmanaged => MemoryMarshal.Cast<byte, T>(values)[..Levels.Length];
+
+    internal static long Bytes(int columns, int capacity) => columns * 512L + capacity * 18L;
+}
+
 // Physical reads avoid materializing Arrow buffers for rejected payload values.
 // Nearby selections share one read; long gaps use the native page-aware Skip.
 internal abstract class ParquetSelectedColumn : IDisposable
 {
     internal abstract long Position { get; }
-    internal abstract IArrowArray Read(long offset, ReadOnlySpan<int> rows, CancellationToken token);
+    internal abstract IArrowArray Read(long offset, ReadOnlySpan<int> rows,
+        ParquetPayloadProfile profile, CancellationToken token);
     public abstract void Dispose();
 
     internal static bool Supports(Field field, ColumnDescriptor descriptor)
@@ -34,7 +56,7 @@ internal abstract class ParquetSelectedColumn : IDisposable
         };
     }
 
-    internal static ParquetSelectedColumn Create(Field field, ColumnReader reader, int capacity, int coalesceGap = 32)
+    internal static ParquetSelectedColumn Create(Field field, ColumnReader reader, ParquetPayloadBuffer buffer, int coalesceGap = 32)
     {
         try
         {
@@ -43,38 +65,38 @@ internal abstract class ParquetSelectedColumn : IDisposable
                 switch (field.DataType)
                 {
                     case Int32Type:
-                        return new DirectPrimitiveSelectedColumn<int>((ColumnReader<int>)reader, capacity, coalesceGap,
+                        return new DirectPrimitiveSelectedColumn<int>((ColumnReader<int>)reader, buffer, coalesceGap,
                             static (v, b, n, nulls) => new Int32Array(v, b, n, nulls, 0));
                     case Int64Type:
-                        return new DirectPrimitiveSelectedColumn<long>((ColumnReader<long>)reader, capacity, coalesceGap,
+                        return new DirectPrimitiveSelectedColumn<long>((ColumnReader<long>)reader, buffer, coalesceGap,
                             static (v, b, n, nulls) => new Int64Array(v, b, n, nulls, 0));
                     case FloatType:
-                        return new DirectPrimitiveSelectedColumn<float>((ColumnReader<float>)reader, capacity, coalesceGap,
+                        return new DirectPrimitiveSelectedColumn<float>((ColumnReader<float>)reader, buffer, coalesceGap,
                             static (v, b, n, nulls) => new FloatArray(v, b, n, nulls, 0));
                     case DoubleType:
-                        return new DirectPrimitiveSelectedColumn<double>((ColumnReader<double>)reader, capacity, coalesceGap,
+                        return new DirectPrimitiveSelectedColumn<double>((ColumnReader<double>)reader, buffer, coalesceGap,
                             static (v, b, n, nulls) => new DoubleArray(v, b, n, nulls, 0));
                     case Date32Type:
-                        return new DirectPrimitiveSelectedColumn<int>((ColumnReader<int>)reader, capacity, coalesceGap,
+                        return new DirectPrimitiveSelectedColumn<int>((ColumnReader<int>)reader, buffer, coalesceGap,
                             static (v, b, n, nulls) => new Date32Array(v, b, n, nulls, 0));
                     case TimestampType ts:
-                        return new DirectPrimitiveSelectedColumn<long>((ColumnReader<long>)reader, capacity, coalesceGap,
+                        return new DirectPrimitiveSelectedColumn<long>((ColumnReader<long>)reader, buffer, coalesceGap,
                             (v, b, n, nulls) => new TimestampArray(ts, v, b, n, nulls, 0));
                     case Decimal128Type dec:
-                        return DirectDecimal(reader, dec, capacity, coalesceGap);
+                        return DirectDecimal(reader, dec, buffer, coalesceGap);
                 }
             }
             return field.DataType switch
             {
-                Int32Type => New<int>(reader, capacity, coalesceGap, () => Numbers<int, Int32Array, Int32Array.Builder>(new())),
-                Int64Type => New<long>(reader, capacity, coalesceGap, () => Numbers<long, Int64Array, Int64Array.Builder>(new())),
-                FloatType => New<float>(reader, capacity, coalesceGap, () => Numbers<float, FloatArray, FloatArray.Builder>(new())),
-                DoubleType => New<double>(reader, capacity, coalesceGap, () => Numbers<double, DoubleArray, DoubleArray.Builder>(new())),
-                BooleanType => New<bool>(reader, capacity, coalesceGap, () => Numbers<bool, BooleanArray, BooleanArray.Builder>(new())),
-                Date32Type => New<int>(reader, capacity, coalesceGap, () => Numbers<int, Date32Array, ArrowValues.RawDateBuilder>(new())),
-                TimestampType type => New<long>(reader, capacity, coalesceGap, () => Numbers<long, TimestampArray, TimestampBuilder>(new(type))),
-                StringType => New<ByteArray>(reader, capacity, coalesceGap, Strings),
-                Decimal128Type type => Decimal(reader, type, capacity, coalesceGap),
+                Int32Type => New<int>(reader, buffer, coalesceGap, () => Numbers<int, Int32Array, Int32Array.Builder>(new())),
+                Int64Type => New<long>(reader, buffer, coalesceGap, () => Numbers<long, Int64Array, Int64Array.Builder>(new())),
+                FloatType => New<float>(reader, buffer, coalesceGap, () => Numbers<float, FloatArray, FloatArray.Builder>(new())),
+                DoubleType => New<double>(reader, buffer, coalesceGap, () => Numbers<double, DoubleArray, DoubleArray.Builder>(new())),
+                BooleanType => New<bool>(reader, buffer, coalesceGap, () => Numbers<bool, BooleanArray, BooleanArray.Builder>(new())),
+                Date32Type => New<int>(reader, buffer, coalesceGap, () => Numbers<int, Date32Array, ArrowValues.RawDateBuilder>(new())),
+                TimestampType type => New<long>(reader, buffer, coalesceGap, () => Numbers<long, TimestampArray, TimestampBuilder>(new(type))),
+                StringType => New<ByteArray>(reader, buffer, coalesceGap, Strings),
+                Decimal128Type type => Decimal(reader, type, buffer, coalesceGap),
                 _ => throw new NotSupportedException("Unsupported selected Parquet column.")
             };
         }
@@ -104,30 +126,30 @@ internal abstract class ParquetSelectedColumn : IDisposable
             () => builder.AppendNull(), () => builder.Build());
     }
 
-    private static ParquetSelectedColumn Decimal(ColumnReader reader, Decimal128Type type, int capacity, int coalesceGap)
+    private static ParquetSelectedColumn Decimal(ColumnReader reader, Decimal128Type type, ParquetPayloadBuffer buffer, int coalesceGap)
     {
         int width = reader.ColumnDescriptor.TypeLength;
         return reader.Type switch
         {
-            PhysicalType.Int32 => New<int>(reader, capacity, coalesceGap, () => Decimals<int>(type, value => value)),
-            PhysicalType.Int64 => New<long>(reader, capacity, coalesceGap, () => Decimals<long>(type, value => value)),
-            PhysicalType.ByteArray => New<ByteArray>(reader, capacity, coalesceGap,
+            PhysicalType.Int32 => New<int>(reader, buffer, coalesceGap, () => Decimals<int>(type, value => value)),
+            PhysicalType.Int64 => New<long>(reader, buffer, coalesceGap, () => Decimals<long>(type, value => value)),
+            PhysicalType.ByteArray => New<ByteArray>(reader, buffer, coalesceGap,
                 () => Decimals<ByteArray>(type, value => DecimalBytes(value.Pointer, value.Length))),
-            PhysicalType.FixedLenByteArray => New<FixedLenByteArray>(reader, capacity, coalesceGap,
+            PhysicalType.FixedLenByteArray => New<FixedLenByteArray>(reader, buffer, coalesceGap,
                 () => Decimals<FixedLenByteArray>(type, value => DecimalBytes(value.Pointer, width))),
             _ => throw new NotSupportedException("Unsupported Parquet decimal storage.")
         };
     }
 
-    private static ParquetSelectedColumn DirectDecimal(ColumnReader reader, Decimal128Type type, int capacity, int coalesceGap)
+    private static ParquetSelectedColumn DirectDecimal(ColumnReader reader, Decimal128Type type, ParquetPayloadBuffer buffer, int coalesceGap)
     {
         int width = reader.ColumnDescriptor.TypeLength;
         return reader.Type switch
         {
-            PhysicalType.Int32 => new DirectDecimalSelectedColumn<int>((ColumnReader<int>)reader, type, capacity, coalesceGap, width),
-            PhysicalType.Int64 => new DirectDecimalSelectedColumn<long>((ColumnReader<long>)reader, type, capacity, coalesceGap, width),
-            PhysicalType.ByteArray => new DirectDecimalSelectedColumn<ByteArray>((ColumnReader<ByteArray>)reader, type, capacity, coalesceGap, width),
-            PhysicalType.FixedLenByteArray => new DirectDecimalSelectedColumn<FixedLenByteArray>((ColumnReader<FixedLenByteArray>)reader, type, capacity, coalesceGap, width),
+            PhysicalType.Int32 => new DirectDecimalSelectedColumn<int>((ColumnReader<int>)reader, type, buffer, coalesceGap, width),
+            PhysicalType.Int64 => new DirectDecimalSelectedColumn<long>((ColumnReader<long>)reader, type, buffer, coalesceGap, width),
+            PhysicalType.ByteArray => new DirectDecimalSelectedColumn<ByteArray>((ColumnReader<ByteArray>)reader, type, buffer, coalesceGap, width),
+            PhysicalType.FixedLenByteArray => new DirectDecimalSelectedColumn<FixedLenByteArray>((ColumnReader<FixedLenByteArray>)reader, type, buffer, coalesceGap, width),
             _ => throw new NotSupportedException("Unsupported Parquet decimal storage.")
         };
     }
@@ -155,35 +177,36 @@ internal abstract class ParquetSelectedColumn : IDisposable
         return BinaryPrimitives.ReadInt128BigEndian(bytes);
     }
 
-    private static ParquetSelectedColumn New<T>(ColumnReader reader, int capacity, int coalesceGap, Func<Appender<T>> create)
-        where T : unmanaged => new SelectedColumn<T>((ColumnReader<T>)reader, capacity, coalesceGap, create);
+    private static ParquetSelectedColumn New<T>(ColumnReader reader, ParquetPayloadBuffer buffer, int coalesceGap, Func<Appender<T>> create)
+        where T : unmanaged => new SelectedColumn<T>((ColumnReader<T>)reader, buffer, coalesceGap, create);
 
     private sealed class DirectPrimitiveSelectedColumn<T> : ParquetSelectedColumn where T : unmanaged
     {
         private readonly ColumnReader<T> reader;
-        private readonly T[] values;
-        private readonly short[] levels;
+        private readonly ParquetPayloadBuffer buffer;
         private readonly short definition;
         private readonly int coalesceGap;
         private readonly Func<ArrowBuffer, ArrowBuffer, int, int, IArrowArray> build;
         private long position;
 
-        internal DirectPrimitiveSelectedColumn(ColumnReader<T> reader, int capacity, int coalesceGap,
+        internal DirectPrimitiveSelectedColumn(ColumnReader<T> reader, ParquetPayloadBuffer buffer, int coalesceGap,
             Func<ArrowBuffer, ArrowBuffer, int, int, IArrowArray> build)
         {
             this.reader = reader;
             this.coalesceGap = coalesceGap;
             this.build = build;
             definition = reader.ColumnDescriptor.MaxDefinitionLevel;
-            values = new T[capacity];
-            levels = definition == 0 ? [] : new short[capacity];
+            this.buffer = buffer;
         }
 
         internal override long Position => position;
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal override IArrowArray Read(long offset, ReadOnlySpan<int> rows, CancellationToken token)
+        internal override IArrowArray Read(long offset, ReadOnlySpan<int> rows,
+            ParquetPayloadProfile profile, CancellationToken token)
         {
+            var values = buffer.Values<T>();
+            var levels = definition == 0 ? Span<short>.Empty : buffer.Levels.AsSpan();
             int count = rows.Length;
             var data = new byte[checked(count * Unsafe.SizeOf<T>())];
             var dst = MemoryMarshal.Cast<byte, T>(data.AsSpan());
@@ -203,7 +226,8 @@ internal abstract class ParquetSelectedColumn : IDisposable
                     if (skipped <= 0 || skipped > skip) throw new InvalidDataException("Incomplete Parquet payload skip.");
                     position += skipped;
                     skip -= skipped;
-                    QueryResources.Current.RecordParquetLateSkip(skipped);
+                    profile.SkipCalls++;
+                    profile.SkippedValues += skipped;
                 }
                 int end = selected + 1;
                 while (end < count && rows[end] - rows[end - 1] <= coalesceGap) end++;
@@ -215,6 +239,8 @@ internal abstract class ParquetSelectedColumn : IDisposable
                     long read = reader.ReadBatch(length, levels, Span<short>.Empty, values, out long actualValues);
                     if (read <= 0 || read > length || actualValues < 0 || actualValues > read)
                         throw new InvalidDataException("Incomplete Parquet payload read.");
+                    profile.ReadCalls++;
+                    profile.DecodedValues += read;
                     if (definition == 0)
                     {
                         if (actualValues != read) throw new InvalidDataException("Invalid Parquet payload definition levels.");
@@ -270,22 +296,20 @@ internal abstract class ParquetSelectedColumn : IDisposable
     {
         private readonly ColumnReader<T> reader;
         private readonly Decimal128Type type;
-        private readonly T[] values;
-        private readonly short[] levels;
+        private readonly ParquetPayloadBuffer buffer;
         private readonly short definition;
         private readonly int coalesceGap;
         private readonly int width;
         private long position;
 
-        internal DirectDecimalSelectedColumn(ColumnReader<T> reader, Decimal128Type type, int capacity, int coalesceGap, int width)
+        internal DirectDecimalSelectedColumn(ColumnReader<T> reader, Decimal128Type type, ParquetPayloadBuffer buffer, int coalesceGap, int width)
         {
             this.reader = reader;
             this.type = type;
             this.coalesceGap = coalesceGap;
             this.width = width;
             definition = reader.ColumnDescriptor.MaxDefinitionLevel;
-            values = new T[capacity];
-            levels = definition == 0 ? [] : new short[capacity];
+            this.buffer = buffer;
         }
 
         internal override long Position => position;
@@ -304,8 +328,11 @@ internal abstract class ParquetSelectedColumn : IDisposable
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal override IArrowArray Read(long offset, ReadOnlySpan<int> rows, CancellationToken token)
+        internal override IArrowArray Read(long offset, ReadOnlySpan<int> rows,
+            ParquetPayloadProfile profile, CancellationToken token)
         {
+            var values = buffer.Values<T>();
+            var levels = definition == 0 ? Span<short>.Empty : buffer.Levels.AsSpan();
             int count = rows.Length;
             var data = new byte[checked(count * 16)];
             var dst = MemoryMarshal.Cast<byte, Int128>(data.AsSpan());
@@ -325,7 +352,8 @@ internal abstract class ParquetSelectedColumn : IDisposable
                     if (skipped <= 0 || skipped > skip) throw new InvalidDataException("Incomplete Parquet payload skip.");
                     position += skipped;
                     skip -= skipped;
-                    QueryResources.Current.RecordParquetLateSkip(skipped);
+                    profile.SkipCalls++;
+                    profile.SkippedValues += skipped;
                 }
                 int end = selected + 1;
                 while (end < count && rows[end] - rows[end - 1] <= coalesceGap) end++;
@@ -337,6 +365,8 @@ internal abstract class ParquetSelectedColumn : IDisposable
                     long read = reader.ReadBatch(length, levels, Span<short>.Empty, values, out long actualValues);
                     if (read <= 0 || read > length || actualValues < 0 || actualValues > read)
                         throw new InvalidDataException("Incomplete Parquet payload read.");
+                    profile.ReadCalls++;
+                    profile.DecodedValues += read;
                     if (definition == 0)
                     {
                         if (actualValues != read) throw new InvalidDataException("Invalid Parquet payload definition levels.");
@@ -392,27 +422,28 @@ internal abstract class ParquetSelectedColumn : IDisposable
     private sealed class SelectedColumn<T> : ParquetSelectedColumn where T : unmanaged
     {
         private readonly ColumnReader<T> reader;
-        private readonly T[] values;
-        private readonly short[] levels;
+        private readonly ParquetPayloadBuffer buffer;
         private readonly Func<Appender<T>> create;
         private readonly short definition;
         private readonly int coalesceGap;
         private long position;
 
-        internal SelectedColumn(ColumnReader<T> reader, int capacity, int coalesceGap, Func<Appender<T>> create)
+        internal SelectedColumn(ColumnReader<T> reader, ParquetPayloadBuffer buffer, int coalesceGap, Func<Appender<T>> create)
         {
             this.reader = reader;
             this.coalesceGap = coalesceGap;
             this.create = create;
             definition = reader.ColumnDescriptor.MaxDefinitionLevel;
-            values = new T[capacity];
-            levels = definition == 0 ? [] : new short[capacity];
+            this.buffer = buffer;
         }
 
         internal override long Position => position;
 
-        internal override IArrowArray Read(long offset, ReadOnlySpan<int> rows, CancellationToken token)
+        internal override IArrowArray Read(long offset, ReadOnlySpan<int> rows,
+            ParquetPayloadProfile profile, CancellationToken token)
         {
+            var values = buffer.Values<T>();
+            var levels = definition == 0 ? Span<short>.Empty : buffer.Levels.AsSpan();
             var output = create();
             int selected = 0;
             while (selected < rows.Length)
@@ -428,7 +459,8 @@ internal abstract class ParquetSelectedColumn : IDisposable
                     if (skipped <= 0 || skipped > skip) throw new InvalidDataException("Incomplete Parquet payload skip.");
                     position += skipped;
                     skip -= skipped;
-                    QueryResources.Current.RecordParquetLateSkip(skipped);
+                    profile.SkipCalls++;
+                    profile.SkippedValues += skipped;
                 }
                 // Native calls are bounded by coalescing nearby matches. Only
                 // selected rows are copied into the Arrow output buffers.
@@ -442,6 +474,8 @@ internal abstract class ParquetSelectedColumn : IDisposable
                     long read = reader.ReadBatch(length, levels, Span<short>.Empty, values, out long actualValues);
                     if (read <= 0 || read > length || actualValues < 0 || actualValues > read)
                         throw new InvalidDataException("Incomplete Parquet payload read.");
+                    profile.ReadCalls++;
+                    profile.DecodedValues += read;
                     int value = 0;
                     for (int row = 0; row < read; row++)
                     {

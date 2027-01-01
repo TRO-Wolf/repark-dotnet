@@ -7,6 +7,10 @@ namespace RePark;
 internal readonly record struct ProbeSelection(int Ordinal,
     Func<IArrowArray, int[], int, CancellationToken, int> Select);
 
+// Each job gets the same read-only view of a completed integer index.
+// Only the driver publishes counters. Reader jobs have no ambient query.
+internal readonly record struct PayloadProbe(int Ordinal, Func<IArrowArray, int[], CancellationToken, int> Select);
+
 // One physical join borrows a completed index only while pulling its probe.
 // Selection can also borrow the spill Bloom filter before partition staging.
 // The other chain filters still require a resident build.
@@ -18,6 +22,19 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
     internal long? SelectionKeyLimit { get; private set; }
     internal bool CanNarrowBuild { get; private set; }
     private ProbeSelection? probe;
+    private PayloadProbe? payload;
+    internal long? PayloadLimit { get; private set; }
+    internal bool PayloadOnly { get; private set; }
+
+    internal void OfferPayload(long limit, bool only)
+    {
+        PayloadLimit = limit;
+        PayloadOnly = only;
+    }
+
+    internal void ActivatePayload<TKey>(Func<PrimitiveArray<TKey>, int[], CancellationToken, int> matches)
+        where TKey : struct, IEquatable<TKey> =>
+        payload = new(column, (keys, rows, ct) => matches((PrimitiveArray<TKey>)keys, rows, ct));
 
     internal Relation ApplyToSelection(Relation source, long keyLimit)
     {
@@ -96,11 +113,21 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
         {
             // Cached prefixes and late payload reads may bypass selection.
             // Check those rows and all survivors with the existing filter.
-            Read = token => ApplyFilter(probe is { } active && producer.ReadProbe is { } readProbe
-                ? readProbe(active, token) : producer.Read(token), token),
+            Read = token => ApplyFilter(ReadSource(token), token),
+            ReadPayload = producer.ReadPayload is { } selective
+                ? (selection, token) => ApplyFilter(selective(selection, token), token) : null,
             ReadProbe = producer.ReadProbe is { } read
                 ? (selection, token) => ApplyFilter(read(selection, token), token) : null
         };
+
+        IEnumerable<RecordBatch> ReadSource(CancellationToken token)
+        {
+            if (payload is { } sparse && producer.ReadPayload is { } readPayload)
+                return readPayload(sparse, token);
+            if (probe is { } active && producer.ReadProbe is { } readProbe)
+                return readProbe(active, token);
+            return producer.Read(token);
+        }
 
         IEnumerable<RecordBatch> ApplyFilter(IEnumerable<RecordBatch> batches, CancellationToken token) =>
             select is { } active ? Filter(batches, ordinal, active, token) : batches;
@@ -141,6 +168,7 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
 
     public void Dispose()
     {
+        payload = null;
         probe = null;
         select = null;
     }

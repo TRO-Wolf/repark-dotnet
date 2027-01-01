@@ -334,6 +334,7 @@ internal static partial class RequestDispatch
                 metrics.S3ObjectBytes, metrics.S3FetchedBytes, metrics.S3GetRequests,
                 metrics.ParquetRowGroupsRead, metrics.ParquetRowGroupsSkipped, metrics.ParquetColumnChunksRead,
                 metrics.ParquetLatePredicateRows, metrics.ParquetLateMaterializedValues, metrics.ParquetLateSkippedValues,
+                metrics.ParquetLateReadCalls, metrics.ParquetLateSkipCalls, metrics.ParquetLateDecodedValues,
                 metrics.AggregateResidentGroups, metrics.AggregateResidentRows, metrics.AggregateOverflowRows,
                 metrics.AggregateBoundInputRows,
                 metrics.JoinOrders, metrics.JoinFilterProbeRows, metrics.JoinFilterRejectedRows, metrics.JoinFilterBytes,

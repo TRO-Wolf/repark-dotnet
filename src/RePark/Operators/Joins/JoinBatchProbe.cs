@@ -167,6 +167,12 @@ internal static partial class RelationalOps
         where TKey : struct, IEquatable<TKey>
     {
         if (filter is null) return null;
+        // The bitset is immutable and lives until probe enumeration
+        // (including cancellation of all Parquet jobs) has finished.
+        if (filter.PayloadLimit is long maximum && bitset is not null && lookup is { Count: > 0 } &&
+            lookup.Count <= maximum)
+            filter.ActivatePayload<TKey>(bitset.SelectMatches);
+        if (filter.PayloadOnly) return filter;
         // Scan survivors still need the exact join. Only borrow cheap
         // membership from a complete, substantially reduced build.
         if (filter.SelectionKeyLimit is long limit)

@@ -86,10 +86,35 @@ public sealed class ParquetLateMaterializationTests : IDisposable
         Assert.Equal(Rows, late!.ParquetLatePredicateRows);
         Assert.Equal(8 * 6, late.ParquetLateMaterializedValues);
         Assert.True(late.ParquetLateSkippedValues > Rows * 5);
+        Assert.Equal(Rows * 6, late.ParquetLateDecodedValues + late.ParquetLateSkippedValues);
+        Assert.True(late.ParquetLateReadCalls > 0);
+        Assert.True(late.ParquetLateSkipCalls > 0);
+        Assert.True(late.ParquetLateDecodedValues >= late.ParquetLateMaterializedValues);
+        Assert.Equal(0, baseline!.ParquetLateReadCalls);
+        Assert.Equal(0, baseline.ParquetLateSkipCalls);
+        Assert.Equal(0, baseline.ParquetLateDecodedValues);
         Assert.Equal(4, late.ParquetRowGroupsRead);
         Assert.Equal(baseline!.ParquetColumnChunksRead, late.ParquetColumnChunksRead);
         Assert.Equal(0, late.CurrentMemoryBytes);
         Assert.Equal(0, late.CurrentSpillBytes);
+    }
+
+    [Fact]
+    public void UnreadPayloadSuffixDoesNotCountAsANativeSkip()
+    {
+        Write();
+        const string first = """{"op":"lt","left":{"col":"id"},"right":{"lit":1}}""";
+        QueryMetrics? metrics = null;
+        Assert.Single(Drain(Bind(first, result => metrics = result, batchSize: 4096)));
+        // Row zero has six null payloads. Each physical reader returns one
+        // definition level and no stored values. The trailing rows are unread.
+        Assert.Equal(6, metrics!.ParquetLateReadCalls);
+        Assert.Equal(6, metrics.ParquetLateDecodedValues);
+        Assert.Equal(6, metrics.ParquetLateMaterializedValues);
+        Assert.Equal(0, metrics.ParquetLateSkipCalls);
+        Assert.Equal((metrics.ParquetLatePredicateRows - 1) * 6, metrics.ParquetLateSkippedValues);
+        Assert.True(metrics.ParquetLateSkippedValues > 0);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
     [Theory]

@@ -136,6 +136,7 @@ public sealed record Relation(Schema Schema, Func<CancellationToken, IEnumerable
     // iterator owns the pinned file, and ranges are strictly ordered by key.
     internal Func<int, CancellationToken, IEnumerable<Relation>>? KeyRanges { get; init; }
     internal JoinChainFilter? ChainFilter { get; init; }
+    internal Func<PayloadProbe, CancellationToken, IEnumerable<RecordBatch>>? ReadPayload { get; init; }
     internal Func<ProbeSelection, CancellationToken, IEnumerable<RecordBatch>>? ReadProbe { get; init; }
     internal RelationalOps.DistinctCountPlan? DistinctCount { get; init; }
     internal bool IsFilteredDistinctCount { get; init; }

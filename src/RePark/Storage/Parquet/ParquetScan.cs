@@ -70,6 +70,11 @@ internal static partial class ParquetScan
             expectedFullSchema: selection is null ? null : fullSchema, iceberg: iceberg, selection: selection,
             parallelism: parallelism, coalesce: coalesce, grouped: grouped ? GroupRead.Sliced : GroupRead.None))
         {
+            ReadPayload = predicate is null && iceberg is null && selection is null && !grouped &&
+                !coalesce && parallelism > 1 && schema.FieldsList.Count >= 3 &&
+                fullSchema.FieldsList.All(field => !ArrowValues.IsNested(field.DataType))
+                ? (probe, token) => ReadFile(path, schema, required, null, batchSize, token,
+                    parallelism: parallelism, payload: probe) : null,
             ReadGrouped = grouped && iceberg is null && parallelism > 1
                 ? token => ReadFile(path, schema, required, predicate, batchSize, token, parallelism: parallelism,
                     coalesce: coalesce, grouped: GroupRead.Native)
@@ -137,7 +142,7 @@ internal static partial class ParquetScan
     private static IEnumerable<RecordBatch> ReadFile(string path, Schema schema, HashSet<string>? required,
         JsonElement? predicate, int batchSize, CancellationToken token, Schema? expectedFullSchema = null,
         IcebergParquetFile? iceberg = null, int parallelism = 1, bool coalesce = false, GroupRead grouped = GroupRead.None,
-        IcebergFieldSelection? selection = null)
+        IcebergFieldSelection? selection = null, PayloadProbe? payload = null)
     {
         token.ThrowIfCancellationRequested();
         using var options = ArrowReaderProperties.GetDefault();
@@ -161,7 +166,7 @@ internal static partial class ParquetScan
             throw new InvalidDataException($"Parquet schema changed after binding '{path}'.");
 
         foreach (var batch in ReadOpened(reader, handle, schema, predicate, batchSize, token, iceberg,
-            parallelism, coalesce, grouped: grouped, snapshot: snapshot)) yield return batch;
+            parallelism, coalesce, grouped: grouped, snapshot: snapshot, payload: payload)) yield return batch;
     }
 
     private static IEnumerable<RecordBatch> ReadStreamedFile(Func<Stream> streamFactory, string displayPath, Schema schema,
@@ -229,7 +234,8 @@ internal static partial class ParquetScan
         JsonElement? predicate, int batchSize, CancellationToken token, IcebergParquetFile? iceberg = null,
         int parallelism = 1, bool coalesce = false, int firstGroup = 0, int? groupCount = null,
         ParquetParallelScan? sharedReaders = null, GroupRead grouped = GroupRead.None, WorkerParquetPages.Scan? snapshot = null,
-        Func<Stream>? streamFactory = null, bool verifyRows = false, int? physicalBatchSize = null)
+        Func<Stream>? streamFactory = null, bool verifyRows = false, int? physicalBatchSize = null,
+        PayloadProbe? payload = null)
     {
         int endGroup = checked(firstGroup + (groupCount ?? reader.NumRowGroups));
         var current = reader.Schema;
@@ -310,7 +316,10 @@ internal static partial class ParquetScan
                          sharedReaders is null && !coalesce)
                     ahead = ParquetParallelScan.ReadAhead.Filtered(
                         ParquetParallelScan.FilterSlotBytes(schema, batchSize, parallelism, resources.AvailableMemoryBytes));
-                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, ahead);
+                using var sparse = payload is { } probe
+                    ? ParquetPayloadRead.TryCreate(reader, schema, columns, probe, batchSize, parallelism, resources)
+                    : null;
+                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, ahead, sparse);
                 if (selected is not null) batches = snapshot!.Capture(schema, columns, selected, batches, token);
                 foreach (var batch in batches)
                     yield return iceberg is not null && !QueryEngine.SchemaMatches(schema, batch.Schema)

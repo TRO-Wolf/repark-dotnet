@@ -84,10 +84,11 @@ internal sealed class PayloadScan
         return result.ToArray();
     }
 
-    internal (long SkippedValues, long ScratchBytes) Check(int readers, int gap, Row[] reference, CancellationToken token)
+    internal (long SkippedValues, long ScratchBytes, long ReadCalls, long SkipCalls, long DecodedValues)
+        Check(int readers, int gap, Row[] reference, CancellationToken token)
     {
         int groups = starts.Length - 1;
-        long skipped = 0, scratch = 0;
+        long skipped = 0, scratch = 0, reads = 0, skips = 0, decoded = 0;
         Parallel.For(0, readers, new ParallelOptions { MaxDegreeOfParallelism = readers, CancellationToken = token }, lane =>
         {
             int begin = groups * lane / readers, end = groups * (lane + 1) / readers;
@@ -101,6 +102,9 @@ internal sealed class PayloadScan
             {
                 if (metrics.CurrentMemoryBytes != 0) throw new InvalidDataException("Leaked tracked memory.");
                 Interlocked.Add(ref skipped, metrics.ParquetLateSkippedValues);
+                Interlocked.Add(ref reads, metrics.ParquetLateReadCalls);
+                Interlocked.Add(ref skips, metrics.ParquetLateSkipCalls);
+                Interlocked.Add(ref decoded, metrics.ParquetLateDecodedValues);
                 Interlocked.Add(ref scratch, metrics.PeakMemoryBytes);
             }))
             {
@@ -114,7 +118,9 @@ internal sealed class PayloadScan
             }
             if (next != limit) throw new InvalidDataException($"Incomplete lane {lane} with gap {gap}.");
         });
-        return (skipped, scratch);
+        if (gap != 0 && decoded + skipped != starts[^1] * (Names.Length - 1))
+            throw new InvalidDataException("Incomplete payload accounting.");
+        return (skipped, scratch, reads, skips, decoded);
 
         int LowerBound(long position)
         {
@@ -134,7 +140,8 @@ internal sealed class PayloadScan
     {
         using var memory = QueryResources.Current.MemoryAccount("Payload benchmark");
         memory.Reserve(1024L + BatchSize * sizeof(int) +
-            (gap == 0 ? 0 : (Names.Length - 1) * (512L + Capacity * 18L)));
+            (gap == 0 ? 0 : ParquetPayloadBuffer.Bytes(Names.Length - 1, Capacity)));
+        var buffer = gap == 0 ? null : new ParquetPayloadBuffer(Capacity);
         using var properties = ArrowReaderProperties.GetDefault();
         properties.BatchSize = BatchSize;
         properties.PreBuffer = false;
@@ -170,8 +177,8 @@ internal sealed class PayloadScan
                                 if (gap == 0 || c == Key)
                                     return ArrowValues.Gather(c == Key ? keys : batch.Column(c), selected, token);
                                 var column = payload[c] ??= ParquetSelectedColumn.Create(projection[c],
-                                    group.Column(physical[c]), Capacity, gap);
-                                return column.Read(offset, selected, token);
+                                    group.Column(physical[c]), buffer!, gap);
+                                return column.Read(offset, selected, QueryResources.Current.ParquetPayload, token);
                             });
                         }
                         offset += batch.Length;
@@ -181,7 +188,7 @@ internal sealed class PayloadScan
                     throw new InvalidDataException("Unexpected row-group size.");
                 if (gap > 0)
                     for (int c = 0; c < payload.Length; c++)
-                        if (c != Key) QueryResources.Current.RecordParquetLateSkip(offset - (payload[c]?.Position ?? 0));
+                        if (c != Key) QueryResources.Current.ParquetPayload.SkippedValues += offset - (payload[c]?.Position ?? 0);
             }
             finally { foreach (var column in payload) column?.Dispose(); }
         }

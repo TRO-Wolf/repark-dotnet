@@ -11,6 +11,7 @@ internal readonly record struct ParquetGroup(int Index, long Rows);
 internal sealed class ParquetGroupRun(ParquetGroup[] groups)
 {
     private int startedGroups;
+    private ParquetPayloadRead.Counters? payload;
 
     internal static IEnumerable<ParquetGroupRun> Plan(IEnumerator<ParquetGroup> selected, int maxGroups,
         long maxRows, CancellationToken token)
@@ -40,9 +41,17 @@ internal sealed class ParquetGroupRun(ParquetGroup[] groups)
     }
 
     internal IEnumerable<RecordBatch> Read(FileReader reader, int[] columns, ParquetDecoderProfile? profile,
-        CancellationToken token)
+        CancellationToken token, ParquetPayloadRead.Lane? sparse = null)
     {
         token.ThrowIfCancellationRequested();
+        if (sparse is not null)
+        {
+            if (groups.Length != 1) throw new InvalidOperationException("Expected an individual row group.");
+            startedGroups = 1;
+            payload = new();
+            foreach (var selected in sparse.Read(reader, groups[0], profile, payload, token)) yield return selected;
+            if (!payload.ReadAll) yield break;
+        }
         int group = 0;
         long consumed = 0;
         startedGroups = 1;
@@ -75,6 +84,11 @@ internal sealed class ParquetGroupRun(ParquetGroup[] groups)
 
     internal void RecordMetrics(QueryResources resources, int columns)
     {
+        if (payload is not null)
+        {
+            payload.Publish(resources);
+            return;
+        }
         for (int i = 0; i < startedGroups; i++) resources.RecordParquetRead(columns);
         if (startedGroups > 1) resources.RecordParquetDecodeRun(startedGroups);
     }

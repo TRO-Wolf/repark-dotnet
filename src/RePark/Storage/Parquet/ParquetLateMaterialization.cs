@@ -53,7 +53,7 @@ internal static partial class ParquetScan
             // Managed physical buffers, optional definition levels, selection,
             // descriptors and builders. Arrow output retains its usual ownership.
             long scratchBytes = 1024L + (long)options.BatchSize * sizeof(int) +
-                payload.Length * (512L + capacity * 18L);
+                ParquetPayloadBuffer.Bytes(payload.Length, capacity);
             using var memory = resources.MemoryAccount("Parquet late materialization");
             bool eligible = payload.All(field => ParquetSelectedColumn.Supports(field,
                 metadata.Schema.Column(physical[field.Name]))) && HasSelectiveGroup() &&
@@ -64,6 +64,7 @@ internal static partial class ParquetScan
                 yield break;
             }
             var positions = new int[options.BatchSize];
+            var buffer = new ParquetPayloadBuffer(capacity);
             int[] predicateColumns = test.FieldsList.Select(field => physical[field.Name]).ToArray();
             int[] outputTest = fallback.Schema.FieldsList.Select(field => test.GetFieldIndex(field.Name,
                 StringComparer.Ordinal)).ToArray();
@@ -117,10 +118,11 @@ internal static partial class ParquetScan
                                 {
                                     int coalesceGap = info.NumRows >= 4096 ? 256 : 32;
                                     columns[ordinal] = ParquetSelectedColumn.Create(payload[ordinal],
-                                        group.Column(physical[payload[ordinal].Name]), capacity, coalesceGap);
+                                        group.Column(physical[payload[ordinal].Name]), buffer, coalesceGap);
                                     resources.RecordParquetChunks(1);
                                 }
-                                return columns[ordinal]!.Read(offset, positions.AsSpan(0, selected), token);
+                                return columns[ordinal]!.Read(offset, positions.AsSpan(0, selected),
+                                    resources.ParquetPayload, token);
                             });
                             offset += batch.Length;
                             yield return result;
@@ -130,7 +132,7 @@ internal static partial class ParquetScan
                     if (offset != info.NumRows) throw new InvalidDataException("Invalid Parquet predicate row count.");
                     // A trailing rejected suffix need not be decoded or read.
                     foreach (var column in columns)
-                        resources.RecordParquetLateSkip(info.NumRows - (column?.Position ?? 0));
+                        resources.ParquetPayload.SkippedValues += info.NumRows - (column?.Position ?? 0);
                 }
                 finally { foreach (var column in columns) column?.Dispose(); }
             }

@@ -39,7 +39,8 @@ for (int round = 0; round < 2 * modes.Length; round++)
         {
             round, slot, readers, gap, selectedRows = reference.Length,
             elapsedMs = elapsed.TotalMilliseconds, cpuMs = used.TotalMilliseconds,
-            allocatedBytes = bytes, result.SkippedValues, result.ScratchBytes
+            allocatedBytes = bytes, result.SkippedValues, result.ScratchBytes,
+            result.ReadCalls, result.SkipCalls, result.DecodedValues
         }));
     }
 }

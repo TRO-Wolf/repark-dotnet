@@ -123,6 +123,8 @@ public static partial class QueryEngine
         {
             UniqueKey = key >= 0 ? key : null,
             DistinctCount = distinctCount,
+            ReadPayload = source.ReadPayload is { } readPayload ? (probe, ct) =>
+                projection.Project(readPayload(probe with { Ordinal = ordinals[probe.Ordinal] }, ct), ct) : null,
             ReadProbe = source.ReadProbe is { } readProbe ? (probe, ct) =>
                 projection.Project(readProbe(probe with { Ordinal = ordinals[probe.Ordinal] }, ct), ct) : null,
             // Views retain whole input buffers even after dropping fields.

@@ -32,6 +32,12 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ParquetLateMaterializedValues { get; init; }
     /// <summary>Physical payload row values bypassed by native Skip or an unread suffix.</summary>
     public long ParquetLateSkippedValues { get; init; }
+    /// <summary>Successful native payload ReadBatch calls, excluding the predicate reader.</summary>
+    public long ParquetLateReadCalls { get; init; }
+    /// <summary>Successful native payload Skip calls, excluding unread suffixes.</summary>
+    public long ParquetLateSkipCalls { get; init; }
+    /// <summary>Payload positions returned by ReadBatch, including nulls and gaps between matches.</summary>
+    public long ParquetLateDecodedValues { get; init; }
     /// <summary>Decisions for in-memory inner joins that began execution.</summary>
     public IReadOnlyList<JoinDecision> JoinDecisions { get; init; } = [];
     public IReadOnlyList<JoinDecision> SpillJoinDecisions { get; init; } = [];
@@ -483,13 +489,14 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     internal void RecordParquetSkip() => groupsSkipped++;
 
-    private long parquetLatePredicateRows, parquetLateMaterializedValues, parquetLateSkippedValues;
-    internal void RecordParquetLateRows(int rows, long values)
+    private long parquetLatePredicateRows, parquetLateMaterializedValues;
+    private ParquetPayloadProfile? payload;
+    internal ParquetPayloadProfile ParquetPayload => payload ??= new();
+    internal void RecordParquetLateRows(long rows, long values)
     {
         parquetLatePredicateRows += rows;
         parquetLateMaterializedValues += values;
     }
-    internal void RecordParquetLateSkip(long values) => parquetLateSkippedValues += values;
     internal void RecordParquetChunks(int columns) => chunksRead += columns;
 
     internal void RecordArrowScan() => arrowScans++;
@@ -516,7 +523,10 @@ internal sealed partial class QueryResources(EngineOptions options)
         MaxParquetInputReadBytes = ParquetDecoder?.MaxInputReadBytes ?? 0,
         ParquetLatePredicateRows = parquetLatePredicateRows,
         ParquetLateMaterializedValues = parquetLateMaterializedValues,
-        ParquetLateSkippedValues = parquetLateSkippedValues,
+        ParquetLateSkippedValues = payload?.SkippedValues ?? 0,
+        ParquetLateReadCalls = payload?.ReadCalls ?? 0,
+        ParquetLateSkipCalls = payload?.SkipCalls ?? 0,
+        ParquetLateDecodedValues = payload?.DecodedValues ?? 0,
         JoinDecisions = joinDecisions?.ToArray() ?? [],
         SpillJoinDecisions = spillJoinDecisions?.ToArray() ?? [],
         JoinOrders = joinOrders?.ToArray() ?? [],

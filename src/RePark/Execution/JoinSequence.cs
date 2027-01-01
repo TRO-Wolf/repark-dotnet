@@ -191,7 +191,15 @@ internal static class JoinSequence
                         // earlier probe. Do not double-probe the first step.
                         bool last = !remaining.Any(i => inputs[i].Keys is [var key] && key == input.Keys[0] &&
                             stats[i]?.ExactRows != true);
-                        if (!baseFilter || (steps.Count > 0 && last))
+                        // For a filtered dimension, require a complete bitset
+                        // with at most one distinct key per 64 footer rows.
+                        // The first step can lend the bitset without a second
+                        // base filter. The ordinary join checks all survivors.
+                        bool canReadPayload = baseFilter && last && first.ReadPayload is not null &&
+                            options.LateParquetMaterialization && options.BatchJoinProbe && options.SparseJoinProbe &&
+                            sharedKey is null && buildStats is { Source: "parquet-footer", ExactRows: false };
+                        if (canReadPayload) link.OfferPayload(buildStats!.Rows / 64, only: steps.Count == 0);
+                        if (!baseFilter || (steps.Count > 0 && last) || canReadPayload)
                         {
                             links.Remove(input.Keys[0]);
                             current = current with { ChainFilter = link };
