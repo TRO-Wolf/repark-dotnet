@@ -174,6 +174,20 @@ internal static partial class RelationalOps
                         Int64Array a => OutsideRange(a.Values, minimum, maximum, token),
                         _ => false
                     };
+                if (outside && checkRuns && metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }])
+                {
+                    // No row can revisit the frozen table. Forward contiguous
+                    // windows and let the partial reducer find the runs once.
+                    for (int start = 0; start < batch.Length;)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int size = Math.Min(window, batch.Length - start);
+                        overflow += size;
+                        yield return owner.Slice(start, size);
+                        start += size;
+                    }
+                    continue;
+                }
                 var firstString = compact is null && labels is null ? null : (StringArray)batch.Column(keys[0]);
                 var numbers = labels is null ? null : batch.Column(keys[1]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;

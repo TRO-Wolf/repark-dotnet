@@ -67,7 +67,8 @@ internal static partial class RelationalOps
                 partialCapacity = PartialAggregateCapacity(source, groupKeys, arguments, limits, memory.AvailableBytes);
                 if (partialCapacity > 0 && sample.First is { } first && HasPartialAggregateRuns(first, groupKeys[0], arguments, ct))
                 {
-                    source = PartialAggregateRuns(source, groupKeys, arguments, partialCapacity, out reductions);
+                    source = PartialAggregateRuns(source, groupKeys, arguments, partialCapacity,
+                        limits.BatchDecimalExpressions, out reductions);
                     checkOrder = partialCapacity >= 64 && limits.MaxStateRows >= 1024;
                     reductionKeys = Enumerable.Range(0, groupKeys.Length).ToArray();
                     ordering = reductionKeys.Select(i => new SortKey(i, false)).ToArray();

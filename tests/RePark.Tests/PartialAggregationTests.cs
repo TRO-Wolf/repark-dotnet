@@ -544,6 +544,89 @@ public sealed class PartialAggregationTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SingleDecimalRunCarriesAcrossCompleteAndNullablePages(bool narrow)
+    {
+        const string sql = "SELECT k,sum(amount) AS s FROM t GROUP BY k";
+        // One full output page ends exactly at a 65,536-row partial split.
+        var rows = Enumerable.Range(0, 255).SelectMany(k => Enumerable.Repeat(new Row(k, -1, null), 3))
+            .Concat(Enumerable.Range(0, 65539).Select(i => new Row(255, i is 1 or 65537 ? null : 2, null)))
+            .Append(new Row(256, null, null)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 333, narrowKeys: narrow);
+        QueryMetrics? metrics = null;
+        var plan = Bind(sql, OrderedOptions, m => metrics = m);
+        var sums = new List<Int128?>();
+        foreach (var batch in plan.Read(default))
+            using (batch)
+                for (int i = 0; i < batch.Length; i++)
+                    sums.Add(DecimalMath.Read((Decimal128Array)batch.Column(1), i));
+        Assert.Equal(Enumerable.Repeat<Int128?>(-3, 255).Concat([131074, null]), sums);
+        Assert.Equal(rows.Length, metrics!.PartialAggregationInputRows);
+        Assert.Equal(258, metrics.PartialAggregationOutputRows);
+        AssertClean(metrics);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CompleteDecimalPagesSurvivePoolReuseAndLateDisorder(bool narrow)
+    {
+        const string sql = "SELECT k,sum(amount) AS s FROM t GROUP BY k";
+        const int groups = 4500;
+        var options = OrderedOptions with { BatchSize = 1024, MaxStateRows = 2048 };
+        var rows = Enumerable.Range(0, groups).SelectMany(k =>
+            Enumerable.Repeat(new Row(k - 100, k - 25, null), 4)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 1337, narrowKeys: narrow);
+        QueryMetrics? metrics = null;
+        var plan = Bind(sql, options, m => metrics = m);
+        using var first = RetainFirstPage(plan);
+        AssertClean(metrics);
+        Consume(plan);
+        Assert.True(metrics!.SpillRuns > 0);
+        Assert.Equal(groups, metrics.FinalPartialRows);
+        AssertClean(metrics);
+        Check(first, 7);
+
+        Write([.. rows, new Row(-100, -23, null)], new Decimal128Type(15, 2), split: 1337, narrowKeys: narrow);
+        int index = 0;
+        foreach (var page in Bind(sql, options, m => metrics = m).Read(default))
+        {
+            using (page)
+            {
+                Check(page, index, true);
+                index += page.Length;
+            }
+        }
+        Assert.Equal(groups, index);
+        Assert.Equal(1, metrics!.PartialOrderFallbacks);
+        AssertClean(metrics);
+        Check(first, 7);
+
+        static RecordBatch RetainFirstPage(Relation plan)
+        {
+            using var reader = plan.Read(default).GetEnumerator();
+            Assert.True(reader.MoveNext());
+            // The IPC reader owns one backing allocation for all columns.
+            // Keep it alive throughout the lifetime of the retained slice.
+            using var owner = new BatchOwner(reader.Current);
+            return owner.Slice(7, 100);
+        }
+
+        static void Check(RecordBatch page, int start, bool extra = false)
+        {
+            for (int i = 0; i < page.Length; i++)
+            {
+                long k = start + i;
+                var key = page.Column(0) is Int32Array ints ? ints.GetValue(i) : ((Int64Array)page.Column(0)).GetValue(i);
+                Assert.Equal(k - 100, key);
+                Assert.Equal((Int128)((k - 25) * 4 - (extra && k == 0 ? 23 : 0)),
+                    DecimalMath.Read((Decimal128Array)page.Column(1), i));
+            }
+        }
+    }
+
     [Fact]
     public void DecimalSumPartialsCheckFinalPrecisionAndCleanUpQuotaFailure()
     {
