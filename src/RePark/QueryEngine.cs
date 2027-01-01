@@ -730,14 +730,14 @@ public static partial class QueryEngine
     }
 
     internal static RecordBatch? SelectRows(BatchOwner owner, SelectIndices select, CancellationToken token,
-        SelectionOutput? output = null)
+        SelectionOutput? output = null, bool allowSlice = true)
     {
         var batch = owner.Batch;
         var rows = ArrayPool<int>.Shared.Rent(batch.Length);
         try
         {
             int count = select(batch, rows, token);
-            return count == 0 ? null : MaterializeSelection(owner, rows, count, token, output);
+            return count == 0 ? null : MaterializeSelection(owner, rows, count, token, output, allowSlice);
         }
         finally
         {
@@ -746,10 +746,10 @@ public static partial class QueryEngine
     }
 
     internal static RecordBatch MaterializeSelection(BatchOwner owner, int[] rows, int count,
-        CancellationToken token, SelectionOutput? output)
+        CancellationToken token, SelectionOutput? output, bool allowSlice = true)
     {
         var batch = owner.Batch;
-        if (rows[count - 1] - rows[0] + 1 == count)
+        if (allowSlice && rows[count - 1] - rows[0] + 1 == count)
             return output is null ? owner.Slice(rows[0], count) : output.Slice(owner, rows[0], count);
         if (output is not null) return output.Gather(batch, rows, count, token);
         return BatchViews.Build(batch.Schema, count, column => ArrowValues.Gather(batch.Column(column), rows.AsSpan(0, count), token));

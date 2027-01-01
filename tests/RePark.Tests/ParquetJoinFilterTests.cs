@@ -288,5 +288,103 @@ public sealed class ParquetJoinFilterTests : IDisposable
         Assert.Empty(root.EnumerateDirectories());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SparseDownstreamKeysNarrowFilteredBuildBeforeProjection(bool wide)
+    {
+        IArrowArray Keys(params long?[] values) => wide
+            ? ArrowValues.Build(Int64Type.Default, values.Cast<object?>())
+            : ArrowValues.Build(Int32Type.Default, values.Select(v => (object?)(int?)v));
+
+        // The predicate drops a key at its exact date boundary and a null
+        // date. Both the intermediate and final builds have duplicate keys.
+        Write("purchases",
+            ("day", ArrowValues.Build(Date32Type.Default, [-1, -1, -1, -1, -1, 0, null, -1, -1, 1, -1, 0])),
+            ("member", Keys(-9, -9, null, 100, 33, 1, 1, 1, 99, 1, 1, 100)),
+            ("id", ArrowValues.Build(Int32Type.Default, [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])));
+        Write("selected", ("account", Keys(-9, -9, 100, 1)));
+        Write("other", ("account", Keys(33, 99)));
+        object Chain(string table)
+        {
+            var filtered = new { op = "filter", input = Table("purchases"),
+                predicate = new { op = "lt", left = new { col = "day" },
+                    right = new { lit = new { type = "date32", days = 0 } } } };
+            var projected = new { op = "project", input = filtered, columns = new[]
+            {
+                new { name = "id", expr = new { col = "id" } },
+                new { name = "account", expr = new { col = "member" } }
+            } };
+            return Join(Join(Table("fact"), projected, "id"), Table(table), "account");
+        }
+
+        var options = Options with { ProfileOperators = true, BatchSize = 12, MaxStateRows = 64,
+            JoinStrategy = JoinStrategy.BuildRight };
+        int[] Run(EngineOptions settings, object plan)
+        {
+            var query = QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, settings, m => metrics = m);
+            var ids = new List<int>();
+            foreach (var batch in query.Read(default))
+                using (batch) ids.AddRange(((Int32Array)batch.Column(0)).Values.ToArray());
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentSpillBytes);
+            Assert.Empty(root.EnumerateDirectories());
+            return ids.Order().ToArray();
+        }
+
+        int[] expected = [1, 1, 1, 1, 3, 7, 10];
+        var chain = Chain("selected");
+        Assert.Equal(expected, Run(options with { SparseJoinProbe = false }, chain));
+        Assert.Contains(metrics!.Operators, op => op.Rows == 8);
+        Assert.Equal(expected, Run(options, chain));
+        Assert.Equal(8, metrics!.JoinChainFilterRows);
+        Assert.Equal(3, metrics.JoinChainFilterRejectedRows);
+        Assert.DoesNotContain(metrics.Operators, op => op.Rows == 8);
+        Assert.Contains(metrics.Operators, op => op.Rows == 5);
+        Assert.Equal(expected, Run(options with { RuntimeJoinFilters = false }, chain));
+
+        // The second consumer must see the rows rejected by the first.
+        var both = new { op = "union", left = chain, right = Chain("other") };
+        foreach (bool pages in new[] { true, false })
+        {
+            Assert.Equal(expected.Concat([4, 8]).Order(), Run(options with { ReuseParquetPages = pages }, both));
+            Assert.Equal(16, metrics!.JoinChainFilterRows);
+            Assert.Equal(9, metrics.JoinChainFilterRejectedRows);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 5)] // Includes null and non-member keys.
+    [InlineData(3, 2)] // All keys match, but a larger parent is still live.
+    [InlineData(3, 2, 2)] // Full batches keep the existing slice.
+    public void NarrowedBuildRechecksCachedSlices(int start, int length, int batchSize = 8)
+    {
+        var schema = new Schema([new Field("id", Int32Type.Default, true)], null);
+        IEnumerable<RecordBatch> Cached(ProbeSelection selection, CancellationToken token)
+        {
+            Assert.Equal(0, selection.Ordinal);
+            // A cached prefix was produced before the index became active.
+            // It can contain both nulls and keys missing from the index.
+            var keys = ArrowValues.Build(Int32Type.Default, [99, 3, null, 7, 7, 4, 99]);
+            using var owner = new BatchOwner(new RecordBatch(schema, [keys], 7));
+            yield return owner.Slice(start, length);
+        }
+
+        var source = new Relation(schema, _ => throw new InvalidOperationException("Expected probe read"))
+        {
+            ReadProbe = Cached
+        };
+        using var filter = new JoinChainFilter(0, 1, batchSize);
+        var plan = filter.Apply(source);
+        filter.ActivateSelection((_, _, _, _) => throw new InvalidOperationException("Already cached"));
+        filter.Activate<int>(key => key == 7);
+        using var result = Assert.Single(QueryResources.Execute(plan, Options, default, m => metrics = m));
+        Assert.Equal(length == batchSize, result is ISourceView);
+        Assert.Equal([7, 7], ((Int32Array)result.Column(0)).Values.ToArray());
+        Assert.Equal(length, metrics!.JoinChainFilterRows);
+        Assert.Equal(length - 2, metrics.JoinChainFilterRejectedRows);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+    }
+
     public void Dispose() => root.Delete(true);
 }

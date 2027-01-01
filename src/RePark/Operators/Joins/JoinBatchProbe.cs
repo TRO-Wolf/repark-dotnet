@@ -180,7 +180,11 @@ internal static partial class RelationalOps
             return filter.ActivateDirect<TKey>(directInt.SelectMatches,
                 directInt.HasContiguousRange ? directInt.ContainsAll : null);
         if (probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct)
+        {
+            if (filter.CanNarrowBuild && direct.HasSparseIndex)
+                filter.ActivateSelection(direct.NarrowSparseRows);
             return filter.ActivateDirect<TKey>(direct.SelectMatches, direct.HasContiguousRange ? direct.ContainsAll : null);
+        }
         if (bitset is not null)
             return filter.ActivateDirect<TKey>(bitset.SelectMatches);
         return filter.Activate<TKey>(lookup!.ContainsKey);
@@ -835,8 +839,18 @@ internal static partial class RelationalOps
             return selected;
         }
 
+        internal int SelectSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct) =>
+            SelectSparseRows(array, rows, count, ct, recheck: false);
+
+        internal int NarrowSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct)
+        {
+            // A contiguous predicate already produces a zero-copy slice.
+            if (count == 0 || rows[count - 1] - rows[0] + 1 == count) return count;
+            return SelectSparseRows(array, rows, count, ct, recheck: true);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal int SelectSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct)
+        private int SelectSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct, bool recheck)
         {
             var keys = (PrimitiveArray<TKey>)array;
             var values = keys.Values;
@@ -853,7 +867,8 @@ internal static partial class RelationalOps
                 ulong slot = unchecked((ulong)Integer(values[row]) - (ulong)min);
                 if (slot < length && slots[(int)slot] != 0) rows[kept++] = row;
             }
-            QueryResources.Current.RecordChainFilter(count, count - kept);
+            // The mandatory build filter counts survivors during its check.
+            QueryResources.Current.RecordChainFilter(recheck ? count - kept : count, count - kept);
             return kept;
         }
 

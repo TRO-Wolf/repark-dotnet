@@ -16,6 +16,7 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
     internal bool FiltersBuild { get; private set; }
 
     internal long? SelectionKeyLimit { get; private set; }
+    internal bool CanNarrowBuild { get; private set; }
     private ProbeSelection? probe;
 
     internal Relation ApplyToSelection(Relation source, long keyLimit)
@@ -86,11 +87,17 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
 
     private Relation Apply(Relation producer, int ordinal)
     {
+        // Only an introduced right-side column is eligible. A base filter
+        // can also be shared by a different build with a different ordinal.
+        CanNarrowBuild = ProducerInput != 0 && producer.ReadProbe is not null;
         // A scan selection runs before any other downstream filters. Keep
         // those filters on both read paths, including when their index is idle.
         return producer with
         {
-            Read = token => ApplyFilter(producer.Read(token), token),
+            // Cached prefixes and late payload reads may bypass selection.
+            // Check those rows and all survivors with the existing filter.
+            Read = token => ApplyFilter(probe is { } active && producer.ReadProbe is { } readProbe
+                ? readProbe(active, token) : producer.Read(token), token),
             ReadProbe = producer.ReadProbe is { } read
                 ? (selection, token) => ApplyFilter(read(selection, token), token) : null
         };
@@ -124,7 +131,11 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
                 continue;
             }
             using var owner = new BatchOwner(batch);
-            if (QueryEngine.SelectRows(owner, selectRows, token) is { } selected) yield return selected;
+            // A narrowed projection can pin a much larger parent in the
+            // build. Full batches cannot have lost rows to this selection.
+            bool allowSlice = probe is null || batch.Length >= batchSize || batch is not ISourceView;
+            if (QueryEngine.SelectRows(owner, selectRows, token, allowSlice: allowSlice) is { } selected)
+                yield return selected;
         }
     }
 
