@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [resident Parquet join comparison](resident-parquet-selection.md) measures Q3, Q7 and Q10 before and after applying the existing join lookup to a filtered scan. It includes both 22-query runs with spill disabled.
+
 The [count filter and Arrow partition study](count-key-and-replay-buffers.md) measures Q21 and Q9 worker allocation, separates fresh and prestarted execution, and checks the warm regressions from the 22-query comparison.
 
 The [integer replay study](strided-replay-and-first-pull.md) checks Q9 across 96 warm calls, splits Q3 and Q21 startup at schema delivery and repeats the [five-engine grouped query](strided-replay-and-first-pull.md#five-engine-check) with and without page reuse.
