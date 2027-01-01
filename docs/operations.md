@@ -24,6 +24,8 @@ Set `max_memory_bytes` to bound simultaneously retained operator state, `max_spi
 
 For example, eight 256 MiB query reservations and eight 1 GiB disk allowances can claim up to 2 GiB of tracked state and 8 GiB of live spill. Measure the additional working set and filesystem headroom on the intended host. A large result consumed with `collect()` also needs memory in Python. Use `with frame.iter_batches() as batches` to stream results and release a partially consumed query.
 
+Clustered distinct-count runs with two physical Int32 columns and decimal group runs can [reuse Arrow IPC read buffers](../tools/benchmarks/spill-replay-and-reader-width.md#q21-in-one-worker). The reservation covers pool rounding. A reader keeps its page until the reducer advances or closes. Returning the page releases the query charge, while the shared pool may keep idle storage. Track worker RSS alongside pause time and the query profile.
+
 ### Find expensive aggregate stages
 
 Call `profile()` on a representative frame in a disposable environment. It executes the query again. Rank operators by exclusive time to find the work each operator performed itself.
@@ -104,6 +106,8 @@ On little-endian hosts, a local parallel scan can decode flat projections of two
 This path supports 1,024 to 8,192 rows per batch. All reader scratch together must fit one sixteenth of available query memory. At the maximum batch size each reader reserves 146 KiB. Four idle builders can retain up to 512 KiB of payload per worker after the readers finish. The ordinary Arrow pool and scan queues are separate. See the [first-batch and GC results](../tools/benchmarks/decimal-readers-and-first-actions.md#parquet-reads).
 
 When replaying a filter mask on two Int64 columns, the [selection code](../src/RePark/Arrow/SelectionOutput.cs) can reserve one builder per enumeration. At 1,024–8,192 rows the builder needs at most 64 KiB and must fit one sixty-fourth of available state memory. Contiguous selections keep their shared slices. For other selections, each null-free column gets its own reference-counted Arrow buffer. A column with nulls uses the usual gather. See the [Q21 worker measurements](../tools/benchmarks/bounded-counts-and-replay.md#q21-long-sessions).
+
+For short wide local filters with at least two row groups per requested reader, the engine can [reduce the reader count](../tools/benchmarks/spill-replay-and-reader-width.md#q6-reader-scheduling) to fit an extra batch per reader within one thirty-second of available state memory. Each extra slot is capped at 1 MiB. If fewer than two readers fit, the scan stays serial. Check `maxParquetReadersPerScan`, `peakParquetQueuedBytes` and worker CPU when raising the configured maximum.
 
 For enlarged local parallel pulls, try `Session(buffer_parquet_input=True)` in Python or `EngineOptions.BufferParquetInput` in C#. The wire option is `options.bufferParquetInput`. It enables a 64 KiB native input buffer to read compressed data incrementally. The default is off. Serial scans, ordinary pulls, captured worker images and remote streams keep their existing behavior.
 
