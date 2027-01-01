@@ -268,7 +268,9 @@ All three compact probes reserve selected rows and output frames against the sha
 
 ### A buffered left prefix
 
-For a spill-enabled membership test, the engine can hold a small left input and mark its matching keys as it reads the right input. This applies to eligible semi and anti joins and to an inner join when the right side is a single proven-unique integer key. It can use up to a quarter of the state rows, capped at 262,144, and a quarter of available tracked memory, capped at 64 MiB.
+For a spill-enabled membership test, the engine can hold a small left input and mark its matching keys as it reads the right input. This applies to eligible semi and anti joins and to an inner join when the right side is a single proven-unique integer key. Usually this uses up to a quarter of the state rows. An inner join on a single unique integer key from a [filtered distinct count](../tools/benchmarks/filtered-count-join.md) can use up to half the rows. Each left row needs at most one distinct lookup entry. For a prefix above the ordinary limit the engine consumes the complete grouped input, even after matching every left key, so errors in its remaining rows are visible.
+
+Both forms stop at 262,144 left rows and a quarter of available tracked memory, capped at 64 MiB.
 
 When the left input exceeds that allowance the [join](../src/RePark/Operators/Joins/LeftExistenceJoin.cs) drops its lookup and builds the right side. It retains the left batches, including the batch that triggered fallback, and resumes the original cursor after replay. Shared buffers count once and remain charged until the last buffered view transfers. The pending data must fit the overall query memory limit even when the right side spills. The [lifetime checks](../tools/benchmarks/membership-prefix-ownership.md) cover an empty right build, failures, cancellation, early disposal and normal replay.
 

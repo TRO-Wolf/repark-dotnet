@@ -4,7 +4,21 @@ Run from 01:38 to 09:38 UTC on 1 January 2027, or 20:38 on 31 December through 0
 
 Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet/pull/101). Compare to `aeea12e` only when reproducing the [previous regression](../tools/benchmarks/compact-page-and-width-checks.md#all-22-queries). Use the actual branch tip for each subsequent change. Record the revision and wheel digest for every comparison. Check the working tree and branch before writing, committing or pushing.
 
-The [baseline checkpoint](../tools/benchmarks/overnight-reader-widths.md) records the controls, reader sweep and native decoder measurements. The [first execution change](../tools/benchmarks/early-spill-selection.md) applies the spill filter before copying columns. The [resident Q3 check](../tools/benchmarks/narrowing-filtered-builds.md) reduced copies from orders at both scales. The [Q8 integration](../tools/benchmarks/selective-join-payloads.md) uses an existing bitset in both physical orders and reserves scratch for each reader. The [Q21 worker study](../tools/benchmarks/parallel-parquet-pairs.md) separates startup from the two distinct counts and measures a bounded reader change through call 52. The [Q9 session and join trace](../tools/benchmarks/late-session-join-cpu.md) uses `52ae93b` at SF 0.1 and 0.5. The [Q9 grouping comparison](../tools/benchmarks/adaptive-text-integer-groups.md) measures allocation, worker CPU and spill through `c7890c3`. The [membership fix](../tools/benchmarks/membership-prefix-ownership.md) at `7778792` keeps the buffered prefix charged and closes the original cursor on fallback. Use that engine as the next baseline. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
+## Evidence by checkpoint
+
+| Engine | Measurement | Finding |
+| --- | --- | --- |
+| `cac82cf` | [Baseline](../tools/benchmarks/overnight-reader-widths.md) | The Q3 regression was on a resident plan. Reader width alone did not explain it. |
+| `137effa` | [Spill probes](../tools/benchmarks/early-spill-selection.md) | The spill filter can reject misses before copying columns. |
+| `911d2ad` | [Filtered builds](../tools/benchmarks/narrowing-filtered-builds.md) | Intersecting row selections reduced orders payload copies for Q3 and Q8. |
+| `8797020` | [Q8 payload decoding](../tools/benchmarks/selective-join-payloads.md) | Both physical join orders can borrow a completed filter, with scratch reserved for every reader. |
+| `52ae93b` | [Q21 pair reader](../tools/benchmarks/parallel-parquet-pairs.md) | At SF 0.1, generation 2 collections dropped from ten to two per action. Startup varied. |
+| `52ae93b` | [Q9 join trace](../tools/benchmarks/late-session-join-cpu.md) | Calls 13–24 used more CPU than calls 49–96. The trace separated lookup, replay and output costs. |
+| `c7890c3` | [Q9 grouping](../tools/benchmarks/adaptive-text-integer-groups.md) | At SF 0.5, worker allocation fell from 70.23 to 55.71 MiB. Profile CPU rose after five warm calls. |
+| `7778792` | [Membership ownership](../tools/benchmarks/membership-prefix-ownership.md) | Fallback now retains the memory charge and closes the cursor even when replay never starts. |
+| `56d91a8` | [Q21 filtered counts](../tools/benchmarks/filtered-count-join.md) | The first grouped join avoided 16 runs at SF 0.1. At SF 0.25 the larger prefix still fell back. |
+
+Use `56d91a8` as the next baseline. Use a single reference thread for further studies, with four RePark lanes in bounded runs. Check for reference failures even with one thread. Keep Q3, Q6, Q8, Q10, Q14 and Q21 in the controls.
 
 ## Work windows
 

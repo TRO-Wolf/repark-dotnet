@@ -23,7 +23,7 @@ Keep the ownership correction. Q21 now reports an extra 390,752 bytes at peak at
 
 At SF 0.1, warm time changed from 102.8 to 103.0 ms, with the orders split. The first SF 0.25 comparison was slower in both orders, from 301.1 to 323.3 ms. Forward rose 10.5% against a 3.3% control. Reverse rose 4.3% against a 10.4% control. Profile CPU and join self time rose by 24.6 and 19.5 ms respectively, while the cold action moved from 410.0 to 408.0 ms.
 
-Treat the SF 0.25 warm result as an open regression check. Two longer comparisons failed before all legs finished. The first native crash occurred in DuckDB 2.0.0's `JoinHashTable::InsertHashes`. The retry stopped in the Python reference query. Both used one DuckDB thread and four RePark lanes. Exclude both attempts and their unchanged-wheel control. The next check uses the [action driver](tpch-cold-actions.md) to compute the reference once per leg, then time 32 warm calls on each worker. The ownership fix makes no speed claim.
+Treat the SF 0.25 warm result as an open regression check. Two longer comparisons failed before all legs finished. The first native crash occurred in DuckDB 2.0.0's `JoinHashTable::InsertHashes`. The retry stopped in the Python reference query. Both used one DuckDB thread and four RePark lanes. Exclude both attempts and their unchanged-wheel control. The [follow-up](#follow-up-at-sf-025) uses the action driver to compute the reference once per leg, then time 32 warm calls on each worker. The ownership fix makes no speed claim.
 
 Use the [same host, dependencies and generated inputs](overnight-reader-widths.md#inputs-and-method). A and AA are two installations of the previous engine, unchanged in `ea2c143`. B includes the ownership fix. All builds, inputs and spills were local and RAM-backed with loopback-only data tests.
 
@@ -236,4 +236,57 @@ study h6midctrl "$A" "$AA" .25 16 4 21 21
 study h6mid "$A" "$B" .25 16 4 21 21
 study h6joinctrl "$A" "$AA" .1 32 5 9,13 13,9
 study h6join "$A" "$B" .1 32 5 9,13 13,9
+```
+
+## Follow-up at SF 0.25
+
+The first 16 warm calls did not repeat the original 22.2 ms slowdown. Fresh workers moved from 316.4 to 316.3 ms and prestarted workers from 318.5 to 312.6 ms. The first action fell from 414.6 to 409.6 ms on fresh workers and from 395.9 to 382.9 ms on prestarted workers.
+
+A smaller prestarted regression remains over all 32 calls. Elapsed rose from 279.5 to 291.5 ms. Both changes (+8.2% and +0.5%) exceeded the absolute control movement (3.1% and 0.3%). The reverse margin was small. Calls 17–32 cost 20.0 ms more in this mode, but the reverse control moved 16.9%. CPU split by order. In separate instrumented sessions, calls 17–32 ran faster and allocated the same 55.8 MiB per action. Fresh workers moved from 277.3 to 271.5 ms across all 32 warm calls. Keep the accounting correction and track prestarted latency separately.
+
+Use the same generated input hashes and installations A, AA and B as above. The [worker action driver](tpch-cold-actions.md) computes a reference with one DuckDB thread per invocation. It checks each result against that reference. Each invocation contains a fresh, a prestarted and an instrumented prestarted session. A fresh first action includes launch and the prestarted first action follows two parse requests. Each session uses one worker for the first and 32 warm actions. Timings below use means of session medians in milliseconds, with MAD within each window. For the first action, use means and MAD across sessions. The 1–32 row combines both halves. RSS is sampled in MiB. The instrumented mode measures CPU, allocation, collection, pauses and compilation independently.
+
+
+| Study | Launch and parse | Repeat parse | Sessions per mode and side | Tree peak MiB |
+| --- | --- | --- | --- | --- |
+| Same ×32 | 41.1 / 40.1 | 1.2 / 1.2 | 4 | 748 |
+| Change ×32 | 40.9 / 41.5 | 1.3 / 1.2 | 4 | 745 |
+
+
+| Study | Mode | Action | Elapsed | MAD | F | R | First pull | CPU | CPU F | CPU R | RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Same ×32 | fresh | First | 412.3 / 414.0 | 0.8 / 2.6 | +0.8% | -0.0% | 409.5 / 411.2 | 535.0 / 537.5 | -1.9% | +2.8% | 154.3 / 151.3 |
+| Same ×32 | fresh | 1–16 | 310.3 / 306.9 | 20.1 / 27.8 | +1.6% | -3.8% | 305.7 / 302.0 | 532.5 / 526.2 | +2.4% | -4.6% | 215.9 / 219.7 |
+| Same ×32 | fresh | 17–32 | 249.0 / 253.0 | 16.8 / 20.7 | +6.6% | -3.3% | 244.4 / 248.3 | 447.5 / 448.8 | +6.3% | -5.5% | 243.7 / 253.3 |
+| Same ×32 | fresh | 1–32 | 278.5 / 277.5 | 30.7 / 30.9 | +1.7% | -2.4% | 274.0 / 272.9 | 492.5 / 492.5 | +2.1% | -2.0% | 235.2 / 240.4 |
+| Same ×32 | prestarted | First | 381.6 / 379.9 | 3.2 / 4.9 | -3.2% | +2.4% | 377.2 / 375.6 | 502.5 / 512.5 | -1.0% | +5.0% | 159.6 / 157.6 |
+| Same ×32 | prestarted | 1–16 | 312.0 / 298.1 | 17.5 / 22.1 | -7.3% | -1.6% | 307.1 / 293.6 | 523.8 / 526.2 | -3.8% | +4.7% | 225.8 / 220.8 |
+| Same ×32 | prestarted | 17–32 | 251.9 / 267.1 | 22.6 / 34.0 | -3.6% | +16.9% | 247.2 / 262.7 | 457.5 / 485.0 | -0.5% | +12.9% | 255.5 / 240.5 |
+| Same ×32 | prestarted | 1–32 | 287.9 / 283.9 | 38.8 / 30.8 | -3.1% | +0.3% | 283.2 / 279.5 | 498.8 / 506.2 | -2.5% | +5.5% | 245.6 / 236.2 |
+| Change ×32 | fresh | First | 414.6 / 409.6 | 5.4 / 2.2 | -1.9% | -0.5% | 411.9 / 406.6 | 547.5 / 532.5 | -3.6% | -1.9% | 153.0 / 154.8 |
+| Change ×32 | fresh | 1–16 | 316.4 / 316.3 | 16.8 / 31.2 | -2.2% | +2.2% | 312.0 / 311.8 | 535.0 / 540.0 | -2.3% | +4.2% | 213.8 / 218.2 |
+| Change ×32 | fresh | 17–32 | 245.8 / 252.1 | 15.8 / 23.1 | +3.1% | +2.1% | 241.3 / 247.8 | 451.2 / 457.5 | +4.0% | -1.1% | 250.4 / 247.8 |
+| Change ×32 | fresh | 1–32 | 277.3 / 271.5 | 33.9 / 39.8 | -0.9% | -3.2% | 273.0 / 266.9 | 505.0 / 501.2 | -0.5% | -1.0% | 241.4 / 239.5 |
+| Change ×32 | prestarted | First | 395.9 / 382.9 | 3.4 / 7.0 | -3.9% | -2.6% | 392.1 / 377.5 | 517.5 / 512.5 | -1.9% | +0.0% | 161.0 / 161.1 |
+| Change ×32 | prestarted | 1–16 | 318.5 / 312.6 | 27.9 / 28.7 | +1.8% | -5.2% | 314.1 / 308.3 | 536.2 / 543.8 | +4.9% | -1.8% | 213.0 / 218.4 |
+| Change ×32 | prestarted | 17–32 | 254.1 / 274.1 | 29.1 / 25.8 | +12.2% | +3.6% | 249.1 / 269.5 | 465.0 / 478.8 | +6.5% | -0.5% | 243.6 / 247.9 |
+| Change ×32 | prestarted | 1–32 | 279.5 / 291.5 | 38.9 / 36.1 | +8.2% | +0.5% | 274.6 / 286.7 | 503.8 / 513.8 | +4.6% | -0.5% | 235.2 / 234.8 |
+
+
+| Study | Action | Instrumented elapsed | CPU | Worker alloc MiB | Gen2 | Pause | JIT |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Same ×32 | First | 385.6 / 388.5 | 530.0 / 522.5 | 60.0 / 60.0 | 7.0 / 7.0 | 20.1 / 20.2 | 62.1 / 63.4 |
+| Same ×32 | 1–16 | 294.8 / 307.9 | 522.5 / 545.0 | 55.8 / 55.8 | 6.9 / 7.0 | 19.0 / 20.0 | 88.2 / 82.1 |
+| Same ×32 | 17–32 | 277.1 / 252.5 | 496.2 / 476.2 | 55.8 / 55.8 | 6.0 / 6.0 | 17.7 / 16.8 | 88.9 / 87.4 |
+| Same ×32 | 1–32 | 289.8 / 280.2 | 506.2 / 508.8 | 55.8 / 55.8 | 6.2 / 6.5 | 18.2 / 18.5 | 87.2 / 89.4 |
+| Change ×32 | First | 387.6 / 392.0 | 520.0 / 537.5 | 60.0 / 60.0 | 7.0 / 7.0 | 17.6 / 19.7 | 62.3 / 65.4 |
+| Change ×32 | 1–16 | 310.0 / 308.5 | 533.8 / 536.2 | 55.8 / 55.8 | 7.0 / 6.9 | 20.9 / 19.9 | 82.5 / 84.2 |
+| Change ×32 | 17–32 | 266.0 / 256.7 | 476.2 / 455.0 | 55.8 / 55.8 | 6.0 / 6.0 | 16.7 / 18.3 | 80.6 / 88.9 |
+| Change ×32 | 1–32 | 282.9 / 272.4 | 505.0 / 495.0 | 55.8 / 55.8 | 6.6 / 6.1 | 19.8 / 19.2 | 81.3 / 85.1 |
+
+Use the [sessions function](parallel-parquet-pairs.md#verification-and-reproduction) with `--scale-factor .25` in place of `.1`. Keep the same bounded limits and the offline resource supervisor. Run the control and the comparison sequentially with one invocation per leg.
+
+```bash
+sessions h6workerctrl32 "$A" "$AA" 32 1
+sessions h6worker32 "$A" "$B" 32 1
 ```
