@@ -106,6 +106,12 @@ internal static partial class RelationalOps
             input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
             input.Schema[keys[1]].DataType is Int32Type or Int64Type
             ? new Dictionary<DecimalPairKey, Accumulator[]>() : null;
+        // Repeated integer and date keys can share a lookup without changing
+        // the admission budget or the window boundaries for spilled rows.
+        bool dateRuns = options.BatchDecimalExpressions && keys.Length > 1 &&
+            metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
+            SupportsDateRuns(input.Schema, keys);
+        bool compositeRuns = adjacent || dateRuns;
         bool frozen = false;
         long minimum = long.MaxValue, maximum = long.MinValue;
         long rows = 0, overflow = 0, boundRows = 0;
@@ -151,7 +157,8 @@ internal static partial class RelationalOps
                 for (int row = prefix; row < batch.Length;)
                 {
                     if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                    int end = adjacent ? CompositeRunEnd(batch, keys, row) : GroupRunEnd(singleKey, row, token);
+                    int end = compositeRuns ? CompositeRunEnd(batch, keys, row, dateRuns)
+                        : GroupRunEnd(singleKey, row, token);
                     var compactKey = default(CompactStringGroupCache.Key);
                     bool cacheable = compact is not null &&
                         CompactStringGroupCache.TryRead(firstString!, secondString, row, out compactKey);
@@ -197,7 +204,7 @@ internal static partial class RelationalOps
                     {
                         overflow += end - row;
                         // Keep the original overflow windows for composite keys.
-                        if (end - row >= window && !adjacent)
+                        if (end - row >= window && !compositeRuns)
                         {
                             if (pending > 0) yield return Flush();
                             yield return owner.Slice(row, end - row);

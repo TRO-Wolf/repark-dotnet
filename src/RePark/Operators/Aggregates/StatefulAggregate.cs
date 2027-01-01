@@ -896,10 +896,22 @@ internal static partial class RelationalOps
         metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
         keys.Any(i => schema[i].DataType is StringType);
 
+    private static bool SupportsDateRuns(Schema schema, int[] keys)
+    {
+        bool hasDate = false;
+        foreach (int key in keys)
+        {
+            var type = schema[key].DataType;
+            if (type is Date32Type) hasDate = true;
+            else if (type is not (Int32Type or Int64Type)) return false;
+        }
+        return hasDate;
+    }
+
     // Repeated dimension rows can share a single hash lookup. An integer ID
     // alone never proves equality. Check every field against the first row.
     // Unsupported types or unequal raw bytes fall back to ordinary grouping.
-    private static int CompositeRunEnd(RecordBatch batch, int[] keys, int start)
+    private static int CompositeRunEnd(RecordBatch batch, int[] keys, int start, bool dateRuns = false)
     {
         int limit = start + Math.Min(batch.Length - start, 1024 - (start & 1023));
         for (int row = start + 1; row < limit; row++)
@@ -912,6 +924,7 @@ internal static partial class RelationalOps
                 {
                     Int32Array a => a.Values[start] == a.Values[row],
                     Int64Array a => a.Values[start] == a.Values[row],
+                    Date32Array a when dateRuns => a.Values[start] == a.Values[row],
                     StringArray a => a.GetBytes(start).SequenceEqual(a.GetBytes(row)),
                     Decimal128Array a => a.GetBytes(start).SequenceEqual(a.GetBytes(row)),
                     _ => false
