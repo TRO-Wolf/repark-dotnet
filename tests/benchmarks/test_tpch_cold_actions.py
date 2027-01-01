@@ -808,8 +808,9 @@ def test_runtime_observers_must_be_outside_the_actual_action_timer(bounds: tuple
 
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("thread_scheduler", [False, True])
+@pytest.mark.parametrize("schema_timings", [False, True])
 def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
-    empty: bool, thread_scheduler: bool, monkeypatch: pytest.MonkeyPatch
+    empty: bool, thread_scheduler: bool, schema_timings: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     batch = pa.record_batch({"n": pa.array([1], type=pa.int32())})
     slot = SimpleNamespace(_process=None)
@@ -839,15 +840,25 @@ def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
             return Frame()
 
     monkeypatch.setattr(cold, "snapshot", capture)
-    clocks = iter([10, 20, 50, 60])
+    clocks = iter([10, 12, 17, 20, 50, 60] if schema_timings else [10, 20, 50, 60])
     monkeypatch.setattr(cold, "perf_counter_ns", lambda: next(clocks))
     table, rows, result = cold.query_action(
-        cast(Session, QuerySession()), "SELECT n FROM t", 100, thread_scheduler=thread_scheduler
+        cast(Session, QuerySession()),
+        "SELECT n FROM t",
+        100,
+        thread_scheduler=thread_scheduler,
+        schema_timings=schema_timings,
     )
     assert rows == ([] if empty else [{"n": 1}])
     assert table.schema == batch.schema
     assert captures == [None, 123, 123]
     assert scheduler_captures == [thread_scheduler] * 3
+    if schema_timings:
+        assert result["sql_seconds"] == 2e-9
+        assert result["schema_seconds"] == 7e-9
+        assert result["schema_to_first_pull_seconds"] == 3e-9
+    else:
+        assert not {"sql_seconds", "schema_seconds", "schema_to_first_pull_seconds"}.intersection(result)
     assert result["first_pull_seconds"] == 10e-9
     assert result["seconds"] == 50e-9 and result["included_observation_seconds"] == 5e-9
     first = result["first_pull_counters"]
@@ -917,8 +928,9 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         return {"seconds": 0}
 
     def query(
-        current: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool
+        current: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool, schema_timings: bool
     ) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+        assert schema_timings
         assert current is session and sql == "SELECT n FROM t" and ticks_per_second > 0
         assert (slot._process is not None) == (prestarted or "query" in events)
         events.append("query")
@@ -955,6 +967,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         worker_totals=worker_totals,
         worker_residency=False,
         thread_scheduler=thread_scheduler,
+        schema_timings=True,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,
@@ -1054,6 +1067,7 @@ def test_separate_runtime_arm_primes_the_observer_and_bounds_each_actual_query(
         worker_totals=worker_totals,
         worker_residency=False,
         thread_scheduler=False,
+        schema_timings=False,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,
@@ -1209,6 +1223,7 @@ def test_session_sample_collects_worker_residency_before_runtime_observation(
         worker_totals=False,
         worker_residency=True,
         thread_scheduler=False,
+        schema_timings=False,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,

@@ -656,6 +656,9 @@ class QueryAction(TypedDict):
     first_pull_ns: int
     end_ns: int
     seconds: float
+    sql_seconds: NotRequired[float]
+    schema_seconds: NotRequired[float]
+    schema_to_first_pull_seconds: NotRequired[float]
     first_pull_seconds: float
     arrow_seconds: float
     python_seconds: float
@@ -699,12 +702,15 @@ def parse_action(
 
 
 def query_action(
-    session: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool = False
+    session: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool = False, schema_timings: bool = False
 ) -> tuple[pa.Table, list[dict[str, object]], QueryAction]:
     before = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     started = perf_counter_ns()
     frame = session.sql(sql)
+    sql_at = perf_counter_ns() if schema_timings else None
     with frame.iter_batches() as stream:
+        # No observer requests or procfs reads between schema and first pull.
+        schema_at = perf_counter_ns() if schema_timings else None
         first = next(stream, None)
         first_at = perf_counter_ns()
         pulled = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
@@ -713,22 +719,23 @@ def query_action(
     rows = table.to_pylist()
     finished = perf_counter_ns()
     after = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
-    return (
-        table,
-        rows,
-        {
-            "start_ns": started,
-            "first_pull_ns": first_at,
-            "end_ns": finished,
-            "seconds": (finished - started) / 1_000_000_000,
-            "first_pull_seconds": (first_at - started) / 1_000_000_000,
-            "arrow_seconds": (arrow_at - started) / 1_000_000_000,
-            "python_seconds": (finished - arrow_at) / 1_000_000_000,
-            "included_observation_seconds": (pulled.read_end_ns - pulled.read_start_ns) / 1_000_000_000,
-            "first_pull_counters": counter_delta(before, pulled, ticks_per_second),
-            "action_counters": counter_delta(before, after, ticks_per_second),
-        },
-    )
+    action: QueryAction = {
+        "start_ns": started,
+        "first_pull_ns": first_at,
+        "end_ns": finished,
+        "seconds": (finished - started) / 1_000_000_000,
+        "first_pull_seconds": (first_at - started) / 1_000_000_000,
+        "arrow_seconds": (arrow_at - started) / 1_000_000_000,
+        "python_seconds": (finished - arrow_at) / 1_000_000_000,
+        "included_observation_seconds": (pulled.read_end_ns - pulled.read_start_ns) / 1_000_000_000,
+        "first_pull_counters": counter_delta(before, pulled, ticks_per_second),
+        "action_counters": counter_delta(before, after, ticks_per_second),
+    }
+    if sql_at is not None and schema_at is not None:
+        action["sql_seconds"] = (sql_at - started) / 1_000_000_000
+        action["schema_seconds"] = (schema_at - started) / 1_000_000_000
+        action["schema_to_first_pull_seconds"] = (first_at - schema_at) / 1_000_000_000
+    return table, rows, action
 
 
 class Controls(TypedDict, total=False):
@@ -811,7 +818,9 @@ def session_sample(
                     raise ValueError("Missing runtime baseline")
                 runtime_delta(baseline, next_baseline)
                 baseline = next_baseline
-            table, rows, action = query_action(session, workload.sql, ticks, thread_scheduler=args.thread_scheduler)
+            table, rows, action = query_action(
+                session, workload.sql, ticks, thread_scheduler=args.thread_scheduler, schema_timings=args.schema_timings
+            )
             if args.worker_residency:
                 action["residency"] = worker_residency(action["action_counters"])
             if runtime_deltas:
@@ -891,6 +900,11 @@ def main() -> None:
     parser.add_argument("--max-state-rows", type=int, default=tpch.STATE_ROWS)
     parser.add_argument("--max-spill-bytes", type=int, default=tpch.SPILL_BYTES)
     parser.add_argument("--no-spill", action="store_true")
+    parser.add_argument(
+        "--schema-timings",
+        action="store_true",
+        help="Time session.sql, Arrow schema arrival and the interval from schema to first batch or EOF.",
+    )
     parser.add_argument("--no-filter-distinct-count", action="store_true")
     parser.add_argument(
         "--pair-filter-distinct-count",
@@ -1011,6 +1025,8 @@ def main() -> None:
         "Context-switch counts do not measure runnable wait or explain elapsed latency. Reads are sequential, "
         "not atomic. Extra first-pull reads are included in included_observation_seconds and total/Arrow time.",
         "timing_scope": "Instrumented same-interpreter sessions; imports and input generation excluded; OS caches shared. "
+        "Optional SQL and schema times are cumulative from the action start. "
+        "Schema to first pull measures only the interval after opening the Arrow stream. "
         "First pull includes startup in fresh mode and observes EOF for empty results. "
         "The first-pull snapshot is included in total/Arrow seconds. Startup parse includes initialization and parsing, "
         "not a separate worker-ready measurement. No later profiles are attributed to these actions.",
