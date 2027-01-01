@@ -17,11 +17,17 @@ internal static partial class RelationalOps
         // A filtered count contributes only unique integer keys. Keep at
         // most one left row and one lookup entry per pair of state slots.
         // The byte allowance and absolute prefix ceiling stay unchanged.
-        int divisor = compact && right.IsFilteredDistinctCount ? 2 : 4;
+        bool countKeys = compact && right.IsFilteredDistinctCount;
+        int divisor = countKeys ? 2 : 4;
         int prefixLimit = Math.Min(options.MaxStateRows / divisor, LeftExistenceMaxRows);
+        // A preceding join can lose its estimate after a grouped input.
+        // Measure its actual output under the same row and byte limits.
+        bool unestimatedJoin = countKeys &&
+            left is { PredictJoin: not null, Estimate: null } && right.Estimate is null;
         using var prefix = (compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
-            rightColumns.Length == 0 && options.MaxStateRows >= LeftExistenceMinStateRows &&
-            ShouldTryLeftExistenceBuild(left, right, prefixLimit, options, existence, ct) &&
+            rightColumns.Length == 0 && options.BatchSize >= 512 &&
+            options.MaxStateRows >= LeftExistenceMinStateRows &&
+            (unestimatedJoin || ShouldTryLeftExistenceBuild(left, right, prefixLimit, options, existence, ct)) &&
             QueryResources.Current.AvailableMemoryBytes >= LeftExistenceMinAvailableBytes
             ? new LeftExistenceState() : null;
         if (prefix is not null)
@@ -29,7 +35,10 @@ internal static partial class RelationalOps
             if (prefix.Buffer(left, leftKeys[0], prefixLimit, ct))
             {
                 onBuild?.Invoke(prefix.TotalRows, 0);
-                foreach (var batch in ExecuteLeftExistence(prefix, right, leftKeys[0], 0, mode, options, ct))
+                // These joins used to read the entire build. Keep trailing
+                // failures visible even if all keys have already matched.
+                bool drain = unestimatedJoin || prefix.TotalRows > options.MaxStateRows / 4;
+                foreach (var batch in ExecuteLeftExistence(prefix, right, leftKeys[0], 0, mode, options, drain, ct))
                     yield return batch;
                 yield break;
             }

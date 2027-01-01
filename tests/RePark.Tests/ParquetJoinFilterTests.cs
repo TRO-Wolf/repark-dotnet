@@ -197,7 +197,29 @@ public sealed class ParquetJoinFilterTests : IDisposable
         var triple = new { op = "union", left = both, right = Chain("lt") };
         Assert.Equal(combined.Concat(actual).Order(), Run(options with { ReuseParquetPages = false }, triple));
         Assert.Equal(64, metrics!.ParquetFilterReuseRows);
+        // All three consumers narrow their own positions. Even the one
+        // creating the mask filters 31 eligible facts before gathering.
+        Assert.Equal(3 * 39, metrics.JoinChainFilterRows);
         Assert.True(metrics.JoinChainFilterRejectedRows >= 28);
+        Assert.Equal(0, metrics.ParquetPageReuseRows);
+
+        // A complete page prefix must keep both sets of keys.
+        Assert.Equal(combined, Run(options with { MaxStateRows = 64 }, both));
+        Assert.InRange(metrics!.ParquetPageReuseRows, 31L, 39L);
+
+        // Decline pages after a dense sample. The first index rejects
+        // the last row, but replay must still visit it with the second.
+        const int count = 81_921;
+        Write("dense", ("id", ArrowValues.Build(Int32Type.Default, Enumerable.Range(0, count).Cast<object>())),
+            ("supplier", ArrowValues.Build(Int64Type.Default, Enumerable.Repeat<object>(7L, count))),
+            ("k", ArrowValues.Build(Int32Type.Default, Enumerable.Range(0, count).Select(i =>
+                (object)(i == 1 ? 1 : i == count - 1 ? 4 : 90)))));
+        sources["fact"] = sources["dense"];
+        Assert.Equal([1, 1, 1, 1, 4], Run(options with { BatchSize = 4096, MaxStateRows = 4096 }, both));
+        Assert.Equal(1, metrics!.ParquetPageCacheBypasses);
+        Assert.Equal(count, metrics.ParquetFilterReuseRows);
+        Assert.InRange(metrics.ParquetPageReuseRows, 0L, 8L);
+        Assert.True(metrics.JoinChainFilterRows > count + 8192);
     }
 
     [Theory]

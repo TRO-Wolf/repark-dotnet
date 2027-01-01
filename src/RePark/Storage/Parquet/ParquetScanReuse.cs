@@ -100,14 +100,17 @@ public static partial class QueryEngine
                     int matches = select!(batch, positions, ct);
                     if (valid) valid = entry.Mask.Append(batch.Length, positions.AsSpan(0, matches), ct);
                     if (valid) entry.ObserveSelection();
-                    return matches;
+                    // The mask owns the full predicate result. Only the
+                    // private positions can be narrowed, and only after
+                    // page capture is disabled or has been abandoned.
+                    if (entry.Prefix is not null || probe is not { } first) return matches;
+                    int column = output?.SourceOrdinal(first.Ordinal) ?? first.Ordinal;
+                    return first.Select(batch.Column(column), positions, matches, ct);
                 }
                 int count = entry.Mask.Select(offset, batch.Length, positions, ct);
                 resources.RecordParquetFilterReuse(batch.Length, offset == 0
                     ? raw.FieldsList.Count - schema.FieldsList.Count : 0);
                 offset += batch.Length;
-                // Only a private replay selection can be narrowed. The
-                // shared mask and any cached pages stay valid for later readers.
                 return probe is { } active ? active.Select(batch.Column(active.Ordinal), positions, count, ct) : count;
             }
         }

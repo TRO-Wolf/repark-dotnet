@@ -15,7 +15,6 @@ internal static partial class RelationalOps
     private static bool ShouldTryLeftExistenceBuild(Relation left, Relation right, int maxLeftRows,
         EngineOptions options, bool existence, CancellationToken ct)
     {
-        if (options.BatchSize < 512) return false;
         var lc = left.Estimate?.Invoke(ct);
         if (lc is { ExactRows: true } && lc.Rows > maxLeftRows) return false;
         var rc = right.Estimate?.Invoke(ct);
@@ -28,15 +27,12 @@ internal static partial class RelationalOps
 
     private static IEnumerable<RecordBatch> ExecuteLeftExistence(
         LeftExistenceState state, Relation right, int leftKey, int rightKey, JoinMode mode,
-        EngineOptions options, CancellationToken ct)
+        EngineOptions options, bool drain, CancellationToken ct)
     {
         bool keepMatches = mode != JoinMode.Anti;
-        if (state.TotalRows == 0) yield break;
+        if (state.TotalRows == 0 && !drain) yield break;
 
         bool wide = right.Schema[rightKey].DataType is Int64Type;
-        // Larger prefixes previously staged the complete right input.
-        // Preserve errors and cancellation after the final matching key.
-        bool drain = state.TotalRows > options.MaxStateRows / 4;
         if (drain || state.KeyMap.DistinctCount > 0)
         {
             // A total filter can drop definite misses before gathering the
@@ -49,6 +45,7 @@ internal static partial class RelationalOps
             {
                 using (batch)
                 {
+                    ct.ThrowIfCancellationRequested();
                     if (batch.Length == 0 || state.KeyMap.MatchedCount == state.KeyMap.DistinctCount) continue;
                     bool allMatched = wide
                         ? state.KeyMap.ProbeRight((Int64Array)batch.Column(rightKey), ct)
