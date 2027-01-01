@@ -884,7 +884,9 @@ def test_default_controls_are_omitted_for_baseline_wheel_compatibility() -> None
 @pytest.mark.parametrize("no_spill", [False, True])
 @pytest.mark.parametrize("thread_scheduler", [False, True])
 @pytest.mark.parametrize("worker_totals", [False, True])
+@pytest.mark.parametrize("expected_pool", [None, "system"])
 def test_session_control_keeps_parse_probes_before_queries_and_checks_every_result(
+    expected_pool: str | None,
     prestarted: bool,
     no_spill: bool,
     thread_scheduler: bool,
@@ -948,6 +950,12 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         events.append("totals")
         return runtime_report()
 
+    def pool(current: Session, expected: str) -> str:
+        assert current is session and expected == expected_pool
+        events.append("pool")
+        return expected
+
+    monkeypatch.setattr(cold.tpch, "worker_arrow_pool", pool)
     monkeypatch.setattr(cold, "runtime_totals", totals)
 
     def unexpected_observer(*args: object) -> cold.RuntimeObservation:
@@ -965,6 +973,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         timeout_seconds=2,
         warm_repeats=1,
         worker_totals=worker_totals,
+        expect_arrow_pool=expected_pool,
         worker_residency=False,
         thread_scheduler=thread_scheduler,
         schema_timings=True,
@@ -990,8 +999,13 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         "query",
         "query",
         *(["totals"] if worker_totals else []),
+        *(["pool"] if expected_pool else []),
         "close",
     ]
+    if expected_pool:
+        assert result["observed_arrow_pool"] == expected_pool
+    else:
+        assert "observed_arrow_pool" not in result
     assert scheduler_options == [thread_scheduler] * (4 if prestarted else 2)
     assert result["worker_pid"] == 123 and result["verified"] is True
     assert result["worker_runtime_totals"] == (runtime_report() if worker_totals else None)

@@ -840,6 +840,9 @@ def session_sample(
             pid = worker_pid(session)
             actions.append({"kind": "first_query" if index == 0 else "warm_query", **action})
         totals = runtime_totals(session, pid, args.timeout_seconds) if args.worker_totals else None
+        # Probe the same process only after all timing and counter observations.
+        expected_pool = getattr(args, "expect_arrow_pool", None)
+        observed_pool = tpch.worker_arrow_pool(session, expected_pool) if expected_pool else None
     if not args.no_spill and any(spill.iterdir()):
         raise ValueError("Spill directory is not empty after closing the diagnostic worker")
     if schema is None:
@@ -854,6 +857,8 @@ def session_sample(
         "remaining_spill_files": 0 if not args.no_spill else None,
         "verified": True,
     }
+    if observed_pool is not None:
+        result["observed_arrow_pool"] = observed_pool
     if diagnostic is not None:
         result["worker_runtime_diagnostic"] = diagnostic
     return result, schema
@@ -936,6 +941,11 @@ def main() -> None:
         help="Add per-thread CPU, context switches and separate born-between-snapshots coverage; "
         "runnable waits still require enabled schedstats.",
     )
+    parser.add_argument(
+        "--expect-arrow-pool",
+        choices=("system", "mimalloc", "jemalloc"),
+        help="Verify the Arrow memory pool in each .NET worker after timing. Does not select the allocator.",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.pair_filter_distinct_count and (
@@ -995,7 +1005,7 @@ def main() -> None:
         "configuration": {
             key: value
             for key, value in vars(args).items()
-            if key != "output" and (key != "pair_filter_distinct_count" or value)
+            if key != "output" and (key not in {"pair_filter_distinct_count", "expect_arrow_pool"} or value)
         },
         "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
         "residency_scope": "Optional post-action status read outside the timer. VmRSS is current, VmHWM is the "
