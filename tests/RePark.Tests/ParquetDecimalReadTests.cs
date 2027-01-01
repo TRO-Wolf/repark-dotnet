@@ -1,0 +1,182 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using ParquetSharp;
+using ParquetSharp.Arrow;
+using Xunit;
+
+namespace RePark.Tests;
+
+public sealed class ParquetDecimalReadTests : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-decimal-scan-");
+    private string FileName => Path.Combine(root.FullName, "numbers.parquet");
+    private const int BatchSize = 1537;
+    private const int Groups = 8;
+    private static EngineOptions Options => new(BatchSize: BatchSize, MaxMemoryBytes: 32 << 20)
+        { ParquetParallelism = 3, ProfileOperators = true };
+    private QueryMetrics? metrics;
+
+    private static long Value(int row) => (row % 2 == 0 ? 1L : -1L) * (999_999_999_999_999_999L - row);
+    private static bool Missing(int row) => row % 7 == 2 || row / BatchSize == 3;
+
+    private void Write(int groupRows, bool integer = true)
+    {
+        var type = new Decimal128Type(18, 3);
+        var schema = new Schema([new Field("id", Int32Type.Default, false), new Field("amount", type, true),
+            new Field("required", type, false), new Field("date", Date32Type.Default, true)], null);
+        int rows = groupRows * Groups + 37;
+        var ids = new Int32Array.Builder();
+        var amounts = new Decimal128Array.Builder(type);
+        var required = new Decimal128Array.Builder(type);
+        var dates = new Date32Array.Builder();
+        for (int i = 0; i < rows; i++)
+        {
+            ids.Append(i);
+            if (Missing(i)) amounts.AppendNull();
+            else DecimalMath.Append(amounts, Value(i));
+            DecimalMath.Append(required, -Value(i));
+            if (i % 3 == 0) dates.AppendNull();
+            else dates.Append(DateTime.UnixEpoch.AddDays(i - 50));
+        }
+        using var batch = new RecordBatch(schema, [ids.Build(), amounts.Build(), required.Build(), dates.Build()], rows);
+        using var builder = new WriterPropertiesBuilder();
+        if (integer) builder.EnableStoreDecimalAsInteger();
+        using var properties = builder.Build();
+        using var writer = new FileWriter(FileName, schema, properties);
+        writer.WriteRecordBatch(batch, groupRows);
+    }
+
+    private IEnumerable<RecordBatch> Read(EngineOptions options, bool coalesce, CancellationToken ct = default)
+    {
+        var source = ParquetScan.Bind(FileName, null, null, options.BatchSize,
+            parallelism: options.ParquetParallelism, coalesce: coalesce);
+        return QueryResources.Execute(source, options, ct, m => metrics = m);
+    }
+
+    private static void Check(RecordBatch batch, int first)
+    {
+        var amounts = (Decimal128Array)batch.Column(1);
+        var required = (Decimal128Array)batch.Column(2);
+        Assert.Equal(3, ((Decimal128Type)amounts.Data.DataType).Scale);
+        Assert.Equal(18, ((Decimal128Type)required.Data.DataType).Precision);
+        for (int row = 0; row < batch.Length; row++)
+        {
+            int id = first + row;
+            Assert.Equal(id, ((Int32Array)batch.Column(0)).GetValue(row));
+            Assert.Equal(Missing(id) ? null : (Int128?)Value(id), DecimalMath.Read(amounts, row));
+            Assert.Equal((Int128)(-Value(id)), DecimalMath.Read(required, row));
+            Assert.Equal(id % 3 == 0 ? null : (int?)(id - 50), ((Date32Array)batch.Column(3)).GetValue(row));
+        }
+    }
+
+    private void Released()
+    {
+        Assert.Equal(0, metrics!.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
+        Assert.Equal(0, metrics.ParquetPairRows);
+    }
+
+    private List<int> Drain(int groupRows, EngineOptions options, bool coalesce = false)
+    {
+        var lengths = new List<int>();
+        int start = 0;
+        foreach (var batch in Read(options, coalesce))
+            using (batch)
+            {
+                Check(batch, start);
+                lengths.Add(batch.Length);
+                start += batch.Length;
+            }
+        Assert.Equal(Groups * groupRows + 37, start);
+        Released();
+        return lengths;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SupportsSignedValuesAndNullsWithOrdinaryFallbacks(bool integer)
+    {
+        const int groupRows = BatchSize * 2 + 47;
+        Write(groupRows, integer);
+        var ordinary = Drain(groupRows, Options with { ParquetParallelism = 1 });
+        Assert.Equal(0, metrics!.ParquetDecimalRows);
+        Assert.Equal(ordinary, Drain(groupRows, Options));
+        Assert.Equal(integer ? groupRows * Groups + 37 : 0, metrics.ParquetDecimalRows);
+        Assert.Equal(ordinary, Drain(groupRows, Options with { MaxMemoryBytes = 65536 }));
+        Assert.Equal(0, metrics.ParquetDecimalRows);
+        Assert.Equal(ordinary, Drain(groupRows, Options with { ProfileOperators = false }));
+        Assert.Equal(0, metrics.ParquetDecimalRows);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RetainedSliceStaysValidAfterDisposalAndRerent(bool cancel)
+    {
+        Write(BatchSize * 2);
+        using var stop = new CancellationTokenSource();
+        using var reader = Read(Options, false, stop.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var slice = reader.Current.SliceShared(3, 1400);
+        reader.Current.Dispose();
+        if (cancel)
+        {
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        }
+        reader.Dispose();
+        Released();
+        Assert.True(metrics!.ParquetDecimalRows > 0);
+        Drain(BatchSize * 2, Options);
+        Check(slice, 3);
+    }
+
+    [Fact]
+    public void CoalescedStreamsKeepTheNativeReader()
+    {
+        const int groupRows = BatchSize * 2 + 13;
+        Write(groupRows);
+        var ordinary = Drain(groupRows, Options with { MaxMemoryBytes = 65536 }, coalesce: true);
+        Assert.Equal(ordinary, Drain(groupRows, Options, coalesce: true));
+        Assert.True(metrics!.ParquetDecodeRuns > 0);
+        Assert.Equal(0, metrics.ParquetDecimalRows);
+    }
+
+    [Fact]
+    public async Task FullDecimalBuildersCanBeReusedAfterConcurrentScans()
+    {
+        const int groupRows = 8192;
+        Write(groupRows);
+        var options = Options with { BatchSize = groupRows };
+        using var reader = Read(options, false).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var retained = reader.Current.SliceShared(4095, 4097);
+        reader.Current.Dispose();
+        reader.Dispose();
+        Released();
+        Assert.True(metrics!.ParquetDecimalRows > 0);
+
+        await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+        {
+            var source = ParquetScan.Bind(FileName, null, null, groupRows,
+                parallelism: options.ParquetParallelism);
+            QueryMetrics? completed = null;
+            int start = 0;
+            foreach (var batch in QueryResources.Execute(source, options, default, m => completed = m))
+                using (batch)
+                {
+                    Check(batch, start);
+                    start += batch.Length;
+                }
+            Assert.Equal(groupRows * Groups + 37, start);
+            Assert.Equal(start, completed!.ParquetDecimalRows);
+            Assert.Equal(0, completed.CurrentParquetQueuedBytes);
+            Assert.Equal(0, completed.CurrentMemoryBytes);
+        })));
+        Check(retained, 4095);
+    }
+
+    public void Dispose() => root.Delete(recursive: true);
+}

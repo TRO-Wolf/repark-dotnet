@@ -41,13 +41,13 @@ internal sealed class ParquetGroupRun(ParquetGroup[] groups)
     }
 
     internal IEnumerable<RecordBatch> Read(FileReader reader, int[] columns, ParquetDecoderProfile? profile,
-        CancellationToken token, ParquetPayloadRead.Lane? sparse = null, ParquetPairRead.Lane? pairs = null)
+        CancellationToken token, ParquetPayloadRead.Lane? sparse = null, ParquetFixedWidthRead.Lane? fixedWidth = null)
     {
         token.ThrowIfCancellationRequested();
-        if (pairs is not null && groups.Length == 1)
+        if (fixedWidth is not null && groups.Length == 1)
         {
             startedGroups = 1;
-            foreach (var batch in pairs.Read(reader, groups[0], columns, profile, token)) yield return batch;
+            foreach (var batch in fixedWidth.Read(reader, groups[0], columns, profile, token)) yield return batch;
             yield break;
         }
         if (sparse is not null)

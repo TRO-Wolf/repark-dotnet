@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using Apache.Arrow;
 using Apache.Arrow.Memory;
 using Apache.Arrow.Types;
@@ -10,10 +11,10 @@ using ParquetSharp.Arrow;
 
 namespace RePark;
 
-// Range scans of integer pairs can decode directly into managed Arrow
+// Integer pairs and integer-backed decimals can decode into managed Arrow
 // batches. Each job borrows one buffer for definition levels.
 // The returned buffers belong to Arrow, including shared slices.
-internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccount scratch) : IDisposable
+internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool decimals, ResourceAccount scratch) : IDisposable
 {
     private const int MaximumRows = 8192;
     private static int AlignedBytes(int bytes) => (bytes + 63) & ~63;
@@ -34,39 +35,74 @@ internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccou
 
     private static readonly ManagedAllocator Allocator = new();
 
-    internal static ParquetPairRead? TryCreate(FileReader reader, Schema schema, int[] columns,
-        int capacity, int parallelism, QueryResources resources)
+    internal static ParquetFixedWidthRead? TryCreate(FileReader reader, Schema schema, int[] columns,
+        int capacity, int parallelism, QueryResources resources, bool allowPairs)
     {
         if (!BitConverter.IsLittleEndian || capacity is < 1024 or > MaximumRows ||
-            columns.Length != schema.FieldsList.Count || columns.Length is < 2 or > 4 ||
-            schema.FieldsList.Count(f => f.DataType is Int32Type or Int64Type) != 2 ||
-            schema.FieldsList.Any(f => f.DataType is not (Int32Type or Int64Type or Date32Type)) ||
+            columns.Length != schema.FieldsList.Count || columns.Length is < 2 or > 6) return null;
+        bool decimals = schema.FieldsList.Any(f => f.DataType is Decimal128Type);
+        if (!decimals && (!allowPairs || columns.Length > 4 ||
+            schema.FieldsList.Count(f => f.DataType is Int32Type or Int64Type) != 2)) return null;
+        if (schema.FieldsList.Any(f => f.DataType is not (Int32Type or Int64Type or Date32Type or Decimal128Type)) ||
             reader.Schema.FieldsList.Any(f => ArrowValues.IsNested(f.DataType))) return null;
         // Allow for descriptors, the largest levels bucket and one aligned
         // builder per lane. Output uses the regular scan queue accounting.
-        long perReader = 2048L + MaximumRows * sizeof(short) + AlignedBytes(capacity * sizeof(long));
+        long perReader = 2048L + MaximumRows * sizeof(short) + AlignedBytes(capacity * (decimals ? 16 : sizeof(long)));
         long bytes = perReader * Math.Min(reader.NumRowGroups, parallelism);
         if (bytes > resources.AvailableMemoryBytes / 16) return null;
         using var parquet = reader.ParquetReader;
         using var metadata = parquet.FileMetaData;
         for (int i = 0; i < columns.Length; i++)
-            if (!ParquetSelectedColumn.Supports(schema[i], metadata.Schema.Column(columns[i]))) return null;
-        var memory = resources.MemoryAccount("Parquet pair reader");
-        if (memory.TryReserve(bytes)) return new(schema, capacity, memory);
+        {
+            var descriptor = metadata.Schema.Column(columns[i]);
+            if (!ParquetSelectedColumn.Supports(schema[i], descriptor)) return null;
+            if (schema[i].DataType is Decimal128Type && descriptor.PhysicalType != PhysicalType.Int64)
+                return null;
+        }
+        var memory = resources.MemoryAccount(decimals ? "Parquet decimal reader" : "Parquet pair reader");
+        if (memory.TryReserve(bytes)) return new(schema, capacity, decimals, memory);
         memory.Dispose();
         return null;
     }
 
-    public void Dispose() => scratch.Dispose();
+    // A full decimal lane would otherwise allocate a fresh 128 KiB
+    // builder on every scan. Keep at most four idle builders (512 KiB).
+    // The driver creates the lanes and joins every job before disposal.
+    private static readonly Channel<ArrowBuffer.Builder<byte>> Idle = Channel.CreateBounded<ArrowBuffer.Builder<byte>>(4);
+    private readonly List<ArrowBuffer.Builder<byte>>? borrowed = decimals && capacity == MaximumRows ? [] : null;
 
+    private ArrowBuffer.Builder<byte> CreateBuffer()
+    {
+        if (borrowed is null) return new(AlignedBytes(capacity * (decimals ? 16 : sizeof(long))));
+        if (!Idle.Reader.TryRead(out var data)) data = new(MaximumRows * 16);
+        borrowed.Add(data);
+        return data;
+    }
+
+    public void Dispose()
+    {
+        if (borrowed is not null)
+        {
+            foreach (var data in borrowed)
+            {
+                data.Resize(MaximumRows * 16);
+                data.Span.Clear();
+                Idle.Writer.TryWrite(data);
+            }
+            borrowed.Clear();
+        }
+        scratch.Dispose();
+    }
+
+    private bool Decimals => decimals;
     private Schema Schema => schema;
     private int Capacity => capacity;
 
-    internal sealed class Lane(ParquetPairRead plan)
+    internal sealed class Lane(ParquetFixedWidthRead plan)
     {
         // Reuse only the scratch. Build copies the decoded values into
         // independent Arrow buffers before the next column is decoded.
-        private readonly ArrowBuffer.Builder<byte> data = new(AlignedBytes(plan.Capacity * sizeof(long)));
+        private readonly ArrowBuffer.Builder<byte> data = plan.CreateBuffer();
 
         internal IEnumerable<RecordBatch> Read(FileReader reader, ParquetGroup selected, int[] columns,
             ParquetDecoderProfile? profile, CancellationToken token)
@@ -86,14 +122,14 @@ internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccou
                     int count = (int)Math.Min(plan.Capacity, remaining);
                     var result = BatchViews.Build(plan.Schema, count, i =>
                         ReadColumn(sources[i], plan.Schema[i].DataType, count, levels.Memory, token));
-                    profile?.RecordPairBatch(start, count);
+                    profile?.RecordFixedWidthBatch(start, count, plan.Decimals);
                     remaining -= count;
                     yield return result;
                 }
                 long end = profile is null ? 0 : Stopwatch.GetTimestamp();
                 foreach (var source in sources)
-                    if (source.HasNext) throw new InvalidDataException("Surplus Parquet pair values.");
-                profile?.RecordPairBatch(end, 0);
+                    if (source.HasNext) throw new InvalidDataException("Surplus Parquet column values.");
+                profile?.RecordFixedWidthBatch(end, 0, plan.Decimals);
             }
             finally { foreach (var source in sources) source?.Dispose(); }
         }
@@ -106,12 +142,21 @@ internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccou
             int nulls = 0;
             if (source is ColumnReader<long> longs) Decode(longs);
             else Decode((ColumnReader<int>)source);
+            if (type is Decimal128Type)
+            {
+                // Widen the unscaled signed values in place. Null slots have
+                // already been expanded and zeroed by the physical reader.
+                var input = MemoryMarshal.Cast<byte, long>(data.Span);
+                var output = MemoryMarshal.Cast<byte, Int128>(data.Span);
+                for (int i = count - 1; i >= 0; i--) output[i] = input[i];
+            }
             var values = data.Build(Allocator);
             try
             {
                 var bitmap = validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity);
                 return type switch
                 {
+                    Decimal128Type => new Decimal128Array(new ArrayData(type, count, nulls, 0, [bitmap, values])),
                     Int64Type => new Int64Array(values, bitmap, count, nulls, 0),
                     Int32Type => new Int32Array(values, bitmap, count, nulls, 0),
                     Date32Type => new Date32Array(values, bitmap, count, nulls, 0),
@@ -123,8 +168,9 @@ internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccou
             void Decode<T>(ColumnReader<T> column) where T : unmanaged
             {
                 int bytes = count * Unsafe.SizeOf<T>();
-                data.Resize(AlignedBytes(bytes));
-                data.Span[bytes..data.Length].Clear();
+                int payload = type is Decimal128Type ? count * 16 : bytes;
+                data.Resize(AlignedBytes(payload));
+                data.Span[payload..data.Length].Clear();
                 var output = MemoryMarshal.Cast<byte, T>(data.Span[..bytes]);
                 for (int offset = 0; offset < count;)
                 {
@@ -136,7 +182,7 @@ internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccou
                         default, dest, out long stored);
                     if (read <= 0 || read > length || stored < 0 || stored > read ||
                         (definition == 0 && stored != read))
-                        throw new InvalidDataException("Invalid Parquet pair value count.");
+                        throw new InvalidDataException("Invalid Parquet column value count.");
                     if (read != stored)
                     {
                         if (validity is null)
@@ -158,9 +204,9 @@ internal sealed class ParquetPairRead(Schema schema, int capacity, ResourceAccou
                                 dest[j] = default;
                                 nulls++;
                             }
-                            else throw new InvalidDataException("Invalid Parquet pair definition level.");
+                            else throw new InvalidDataException("Invalid Parquet column definition level.");
                         }
-                        if (packed != 0) throw new InvalidDataException("Invalid Parquet pair definition count.");
+                        if (packed != 0) throw new InvalidDataException("Invalid Parquet column definition count.");
                     }
                     offset += (int)read;
                 }
