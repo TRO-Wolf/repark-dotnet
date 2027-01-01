@@ -323,27 +323,41 @@ internal static partial class RelationalOps
             }
         }
 
-        // Use unfilled output slots as a direct index. Consuming each run
-        // once per window avoids comparing every head for every output key.
+        // The key is implicit in the window offset. Each of at most eight
+        // sorted runs contributes one Int32 sum and count, so both totals
+        // fit in Int64. Zero means absent, one means a group of only nulls.
+        private struct RangeTotal
+        {
+            internal long Sum;
+            internal long CountPlusOne;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private int MergeRange(RunCursor[] readers, Span<GroupSum> slots, ref long first)
         {
-            slots.Clear();
+            // Keep the smaller accumulators at the end of the existing output
+            // space. Expanding left to right can reach the current accumulator,
+            // never the next one. Copy both fields before writing a group.
+            var totals = MemoryMarshal.Cast<GroupSum, RangeTotal>(slots)[^slots.Length..];
+            totals.Clear();
             long next = long.MaxValue;
             foreach (var reader in readers)
             {
                 token.ThrowIfCancellationRequested();
-                next = Math.Min(next, reader.AddRange(first, slots, token));
+                next = Math.Min(next, reader.AddRange(first, totals, token));
+            }
+            int used = 0;
+            for (int i = 0; i < totals.Length; i++)
+            {
+                var total = totals[i];
+                if (total.CountPlusOne == 0) continue;
+                slots[used++] = new GroupSum(new DecimalPairKey(first + i, 0, 3))
+                {
+                    Present = total.CountPlusOne - 1,
+                    Total = new DecimalReduction.Total(total.Sum, total.Sum < 0 ? -1 : 0)
+                };
             }
             first = next;
-            int used = 0;
-            for (int i = 0; i < slots.Length; i++)
-            {
-                ref var group = ref slots[i];
-                if (group.Key.Valid == 0) continue;
-                group.Total.High = group.Total.Low < 0 ? -1 : 0;
-                slots[used++] = group;
-            }
             return used;
         }
 

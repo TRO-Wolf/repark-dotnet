@@ -179,7 +179,7 @@ internal static partial class RelationalOps
                 (count8 is not null || count32 is not null);
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-            internal long AddRange(long first, Span<GroupSum> slots, CancellationToken token)
+            internal long AddRange(long first, Span<RangeTotal> slots, CancellationToken token)
             {
                 while (HasBatch)
                 {
@@ -192,14 +192,12 @@ internal static partial class RelationalOps
                         long key = keys[Index];
                         long offset = key - first;
                         if (offset >= slots.Length) return key;
-                        ref var group = ref slots[(int)offset];
-                        if (group.Key.Valid == 0) group = new(new DecimalPairKey(key, 0, 3));
-                        // Private partials have count zero exactly for null sums.
-                        // At most FanIn Int32 amounts contribute to each total.
+                        ref var total = ref slots[(int)offset];
                         int count = small.IsEmpty ? counts[Index] : small[Index];
-                        if (count == 0) continue;
-                        group.Present = checked(group.Present + count);
-                        group.Total.Low += amounts[Index];
+                        total.CountPlusOne = Math.Max(total.CountPlusOne, 1L) + count;
+                        // A zero count represents a null subtotal. Ignore its
+                        // physical payload, just as the general merge does.
+                        if (count != 0) total.Sum += amounts[Index];
                     }
                     Load(token);
                 }

@@ -7,6 +7,32 @@ namespace RePark.Tests;
 public sealed partial class PairDecimalGroupTests
 {
     [Theory]
+    [InlineData(-2147483648L, 1024)]
+    [InlineData(2147481600L, 1027)]
+    public void DenseMergeExpandsInPlaceWithGapsNullSumsAndWideTotals(long first, int pageRows)
+    {
+        const int size = 1536;
+        var rows = new (long? A, long? B, Int128? Value)[8 * size + 1111];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int key = i % size;
+            // A full window reaches the final accumulator. The next window
+            // has holes and a partial page that carries into the next merge.
+            long value = key % 2 == 0 ? -900_000_000 : 900_000_000;
+            rows[i] = (first + key + Math.Max(0, key - 1024) / 2, null, key % 13 == 0 ? null : value);
+        }
+        Write(true, false, rows);
+        var options = SpillOptions with { BatchSize = pageRows, MaxStateRows = size, MaxMemoryBytes = 16 << 20 };
+        var expected = Read(SumCount(options with { BatchDecimalExpressions = false }, _ => { }));
+        QueryMetrics? metrics = null;
+        var actual = Read(SumCount(options, m => metrics = m));
+        Assert.Equal(expected, actual);
+        Assert.Equal(size, actual.Count);
+        Assert.Equal(10, metrics!.SpillRuns);
+        AssertCleanSpill(metrics);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void InitialPagesOnlyExpandForPackedCounts(bool packed)
