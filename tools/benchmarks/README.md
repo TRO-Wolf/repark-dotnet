@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [bounded count and replay study](bounded-counts-and-replay.md) follows Q16 through sorting, Q21 through 60 calls on one worker, Q17 through a dense spill merge and Q6 through decimal expansion. It includes both orderings and same-build controls.
+
 The [decimal reader and first-action study](decimal-readers-and-first-actions.md) compares Q6 first batches, Q9 garbage collection, Q18 and Q21 startup and Q17 spill pages. It includes all 22 queries and same-wheel controls.
 
 The [ordered join and decimal page study](ordered-join-and-decimal-pages.md) traces Q9 allocation spikes and Q18 page churn. It measures Q21 distinct counts, worker startup and all 22 queries in three execution modes.
