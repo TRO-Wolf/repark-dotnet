@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [grouped join and worker memory study](left-count-and-resident-joins.md) measures Q13 serial counts, Q20 parallel joins, Q21 worker RSS and Q6 first actions. Its [reproduction steps](left-count-and-resident-joins.md#reproduce) include allocator verification for each worker.
+
 The [spill replay and Parquet reader study](spill-replay-and-reader-width.md) measures Q21 mid-session p95, Q6 at different reader counts, Q17 run generation and serial Q13 against two earlier wheels. It includes the full 22-query comparison and same-build controls.
 
 The [bounded count and replay study](bounded-counts-and-replay.md) follows Q16 through sorting, Q21 through 60 calls on one worker, Q17 through a dense spill merge and Q6 through decimal expansion. It includes both orderings and same-build controls.

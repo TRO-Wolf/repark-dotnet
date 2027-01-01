@@ -10,7 +10,9 @@ The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-
 
 ## Current priorities
 
-The [spill replay and reader study](../tools/benchmarks/spill-replay-and-reader-width.md) reduced bounded Q6 from 29.00 to 21.01 ms when eight readers were requested and only four fit. Recheck the four-reader schedule under contention. The [serial Q13 comparisons](../tools/benchmarks/spill-replay-and-reader-width.md#serial-q13) still show small losses against the older wheel. Separate order-comment decoding, join projection and worker scheduling on a quiet core. Follow up on [parallel Q12 and Q20](../tools/benchmarks/spill-replay-and-reader-width.md#whole-matrix) before attributing the full-suite results to the engine.
+The [grouped join and worker memory study](../tools/benchmarks/left-count-and-resident-joins.md) recovered serial Q13 and reduced parallel Q20 CPU with spill disabled at two scales. Prioritize serial Q5 and bounded Q20 CPU, then check Q7 variability and Q13 replay. Keep results for the two execution modes separate. Recheck [individual regressions](../tools/benchmarks/left-count-and-resident-joins.md#full-matrix) on quiet cores before changing defaults.
+
+Q21 used less memory with the system Arrow allocator, with higher p95 on fresh workers. Keep the existing default and [verify each worker](../tools/benchmarks/left-count-and-resident-joins.md#q21-worker-memory) when testing memory limits. For Q6, measure startup through schema delivery separately from the first scan. Preserve the [bounded reader gains](../tools/benchmarks/spill-replay-and-reader-width.md#q6-reader-scheduling) while testing smaller first-action costs.
 
 The [bounded count and replay study](../tools/benchmarks/bounded-counts-and-replay.md) reduced Q16 warm time from 103.53 to 62.05 ms in the focused run and from 491.53 to 427.63 ms with two actual spills. Across all 22 queries warm time fell 3.4% bounded and 2.6% parallel with spill off, and rose 0.1% serial. Repeat [individual regressions](../tools/benchmarks/bounded-counts-and-replay.md#regression-checks) on a quiet host before changing parallelism or retention.
 

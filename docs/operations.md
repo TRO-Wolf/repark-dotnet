@@ -26,7 +26,11 @@ For example, eight 256 MiB query reservations and eight 1 GiB disk allowances ca
 
 Clustered distinct-count runs with two physical Int32 columns and decimal group runs can [reuse Arrow IPC read buffers](../tools/benchmarks/spill-replay-and-reader-width.md#q21-in-one-worker). The reservation covers pool rounding. A reader keeps its page until the reducer advances or closes. Returning the page releases the query charge, while the shared pool may keep idle storage. Track worker RSS alongside pause time and the query profile.
 
+For memory-sensitive Linux jobs, compare the [Arrow allocators](../tools/benchmarks/left-count-and-resident-joins.md#q21-worker-memory) in separate disposable processes. Set `ARROW_DEFAULT_MEMORY_POOL=system` in the test environment before starting Python and use `--expect-arrow-pool system` with `tools.benchmarks.tpch_cold_actions`. The flag verifies the worker after the final timed action. It leaves the pool unchanged. Check tail latency alongside RSS before adopting a job-specific override.
+
 ### Find expensive aggregate stages
+
+With spill disabled, `leftJoinCount` reports both the [join and the grouped count](../tools/benchmarks/left-count-and-resident-joins.md#serial-q13) in one operator. Look for `filtered-group-keys` in `joinOrders` when a small dimension filters a [completed grouped build](../tools/benchmarks/left-count-and-resident-joins.md#parallel-q20). Compare `buildRows` and `buildStateBytes` on the corresponding entry in `joinDecisions`.
 
 Call `profile()` on a representative frame in a disposable environment. It executes the query again. Rank operators by exclusive time to find the work each operator performed itself.
 
