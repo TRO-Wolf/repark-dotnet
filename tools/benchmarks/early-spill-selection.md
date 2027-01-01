@@ -240,7 +240,7 @@ sweep() {
         run_checked "$label$suffix" python3 -m tools.benchmarks.run_tpch_matrix \
             --baseline "$left" --candidate "$right" --cpus "${cpus[@]}" --scale-factor .1 \
             --runs 1 --warm-repeats "$warm" --profile-repeats "$profiles" --schema-timings \
-            --output-dir "$scratch/$label$suffix" "${options[@]}" "${selection[@]}"
+            --output-dir "$scratch/$label$suffix" "${options[@]}" "${selection[@]}" "${@:9}"
         left=$4
         right=$3
         q=$reverse

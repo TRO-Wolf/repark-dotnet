@@ -92,6 +92,11 @@ class Mode:
     clients: int = 1
     spill: Literal["off", "default", "bounded"] = "off"
     readers: int | None = None
+    duckdb_threads: int | None = None
+
+    @property
+    def reference_threads(self) -> int:
+        return self.threads if self.duckdb_threads is None else self.duckdb_threads
 
     @property
     def parquet_parallelism(self) -> int:
@@ -114,7 +119,7 @@ class Mode:
             "--execution-parallelism",
             size,
             "--duckdb-threads",
-            size,
+            str(self.reference_threads),
             *limits,
         ]
 
@@ -172,7 +177,7 @@ def check_plan(
         "scale_factor": workload.scale_factor,
         "execution_parallelism": mode.threads,
         "parquet_parallelism": mode.parquet_parallelism,
-        "duckdb_threads": mode.threads,
+        "duckdb_threads": mode.reference_threads,
         "repark_dotnet_limits": {
             "spill_enabled": mode.spill != "off",
             "max_memory_bytes": (64 if mode.spill == "bounded" else 256) << 20,
@@ -254,6 +259,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
         mode = replace(mode, threads=args.execution_parallelism)
     if args.parquet_parallelism is not None:
         mode = replace(mode, readers=args.parquet_parallelism)
+    if args.duckdb_threads is not None:
+        mode = replace(mode, duckdb_threads=args.duckdb_threads)
     if args.clients is not None:
         mode = replace(mode, clients=args.clients)
     if args.spill is not None:
@@ -399,6 +406,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--parquet-parallelism", type=int, choices=range(1, 9), help="Readers per client, independently of CPUs"
+    )
+    parser.add_argument(
+        "--duckdb-threads", type=int, choices=range(1, 9), help="DuckDB threads per client, matching lanes by default"
     )
     parser.add_argument("--clients", type=int, choices=range(1, 9), help="Independent local clients")
     parser.add_argument(

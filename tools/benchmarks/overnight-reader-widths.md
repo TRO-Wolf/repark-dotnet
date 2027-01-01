@@ -139,7 +139,7 @@ study() {
             --baseline "$left" --candidate "$right" --cpus "${cpus[@]}" \
             --scale-factor "$sf" --runs 1 --warm-repeats "$warm" --profile-repeats "$profiles" \
             --schema-timings --output-dir "$scratch/$name$suffix" --mode parallel-spill \
-            --spill bounded --queries "$query"
+            --spill bounded --queries "$query" "${@:9}"
         left=$3
         right=$2
         query=$reverse

@@ -35,6 +35,15 @@ def test_reader_sweep_keeps_execution_lanes_and_cpu_groups_fixed(readers: int) -
         assert arguments[arguments.index(flag) + 1] == "4"
 
 
+def test_single_thread_reference_keeps_four_lanes_and_independent_readers() -> None:
+    mode = Mode(threads=4, clients=2, readers=3, duckdb_threads=1)
+    assert mode.placements(list(range(8))) == [list(range(4)), list(range(4, 8))]
+    arguments = mode.arguments()
+    assert arguments[arguments.index("--duckdb-threads") + 1] == "1"
+    assert arguments[arguments.index("--execution-parallelism") + 1] == "4"
+    assert arguments[arguments.index("--parquet-parallelism") + 1] == "3"
+
+
 @pytest.mark.parametrize("name", list(MODES))
 def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str) -> None:
     mode = MODES[name]
@@ -64,6 +73,11 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
         "repark_dotnet_limits": limits,
     }
     check_plan(report, mode, 3)
+    reference = 1 if expected_threads == 4 else 2
+    override = Mode(threads=mode.threads, clients=mode.clients, spill=mode.spill, duckdb_threads=reference)
+    check_plan({**report, "duckdb_threads": reference}, override, 3)
+    with pytest.raises(ValueError, match="duckdb_threads"):
+        check_plan(report, override, 3)
     focused = Workload(1.0, (17, 9))
     subset = {**report, "scale_factor": 1.0, "queries": {"17": {}, "9": {}}}
     check_plan(subset, mode, 3, workload=focused)
