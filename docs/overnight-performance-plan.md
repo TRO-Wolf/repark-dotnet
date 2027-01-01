@@ -4,6 +4,8 @@ Run from 01:38 to 09:38 UTC on 1 January 2027, or 20:38 on 31 December through 0
 
 Start from `cac82cf` on [draft PR 101](https://github.com/TRO-Wolf/repark-dotnet/pull/101). Compare to `aeea12e` only when reproducing the [previous regression](../tools/benchmarks/compact-page-and-width-checks.md#all-22-queries). Use the actual branch tip for each subsequent change. Record the revision and wheel digest for every comparison. Check the working tree and branch before writing, committing or pushing.
 
+The [first checkpoint](../tools/benchmarks/overnight-reader-widths.md) records the baseline controls, reader sweep and native decoder measurements.
+
 ## Work windows
 
 | Elapsed | New York | Work | Decision at the end of the window |
