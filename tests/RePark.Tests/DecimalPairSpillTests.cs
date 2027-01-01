@@ -8,6 +8,62 @@ public sealed partial class PairDecimalGroupTests
     private EngineOptions SpillOptions => new(BatchSize: 13, MaxStateRows: 64,
         MaxMemoryBytes: 4 << 20, SpillDirectory: path + ".spill") { AdaptiveAggregation = false };
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdaptivePairSumsRouteLateMatchesAcrossFullBuffersAndReleaseOnCancellation(bool wide)
+    {
+        // Eight admitted groups, then a full 120-row overflow buffer.
+        // The next hit must stay resident without triggering an early spill.
+        var rows = Enumerable.Range(0, 128).Select(i => ((long?)i, (long?)-i, (Int128?)1)).ToList();
+        rows.Add((0, 0, 9));
+        var options = SpillOptions with { AdaptiveAggregation = true, MaxStateRows = 128 };
+        QueryMetrics? metrics = null;
+        Write(wide, !wide, rows.ToArray());
+        var output = Read(Bind(options, x => metrics = x));
+        Assert.Equal(128, output.Count);
+        Assert.Contains("0|0|10", output);
+        Assert.Equal(9, metrics!.AggregateResidentRows);
+        Assert.Equal(120, metrics.OrderedPairDecimalRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertCleanSpill(metrics);
+
+        rows.AddRange([(128, -128, 1), (7, -7, 11), (127, -127, 14), (null, null, null)]);
+        Write(wide, !wide, rows.ToArray());
+        var plan = Bind(options, x => metrics = x);
+        using var stop = new CancellationTokenSource();
+        using (var reader = plan.Read(stop.Token).GetEnumerator())
+        {
+            Assert.True(reader.MoveNext());
+            reader.Current.Dispose();
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        }
+        AssertCleanSpill(metrics);
+        output = Read(plan);
+        Assert.Contains("7|-7|12", output);
+        Assert.Contains("127|-127|15", output);
+        Assert.Contains("||", output);
+        Assert.Equal(10, metrics.AggregateResidentRows);
+        Assert.Equal(rows.Count - 10, metrics.OrderedPairDecimalRows);
+        Assert.True(metrics.SpillRuns > 0);
+        AssertCleanSpill(metrics);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(18)]
+    public void AdaptivePairOverflowIsCheckedOnBothSidesOfAdmission(int key)
+    {
+        var rows = Enumerable.Range(0, 256).Select(i => ((long?)i, (long?)1, (Int128?)1)).ToList();
+        rows.Add((key, 1, Wide));
+        Write(true, false, rows.ToArray());
+        QueryMetrics? metrics = null;
+        var options = SpillOptions with { AdaptiveAggregation = true, MaxStateRows = 128 };
+        Assert.Throws<OverflowException>(() => Read(Bind(options, x => metrics = x)));
+        AssertCleanSpill(metrics!);
+    }
+
     [Fact]
     public void TypedAdaptiveAdmissionKeepsNullablePairsOnTheSamePathAcrossSpillRuns()
     {

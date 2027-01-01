@@ -100,7 +100,7 @@ internal static partial class RelationalOps
             }
         }
 
-        internal IEnumerable<RecordBatch> Read()
+        internal IEnumerable<RecordBatch> Read(Func<DecimalPairKey, RecordBatch, int, bool>? resident = null)
         {
             var resources = QueryResources.Current;
             var operation = WithCount ? "Decimal sum and count" : "Decimal pair sum";
@@ -137,18 +137,24 @@ internal static partial class RelationalOps
                         ? MemoryMarshal.Cast<byte, Int128>(amounts.Data.Buffers[1].Span)
                             .Slice(amounts.Offset, amounts.Length)
                         : default;
+                    int admitted = 0;
                     for (int row = 0; row < batch.Length; row++)
                     {
                         if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                        var key = nonNullBatch
+                            ? new DecimalPairKey(left32.IsEmpty ? left64[row] : left32[row],
+                                right is null ? 0L : right32.IsEmpty ? right64[row] : right32[row], 3)
+                            : new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
+                        if (resident is not null && resident(key, batch, row))
+                        {
+                            admitted++;
+                            continue;
+                        }
                         if (count == buffer.Length && !Grow())
                         {
                             if (count == 0) throw new StateLimitException($"{operation} exceeded maxMemoryBytes.");
                             if (Compact(allowRefill: true)) AddRun(WriteRun());
                         }
-                        var key = nonNullBatch
-                            ? new DecimalPairKey(left32.IsEmpty ? left64[row] : left32[row],
-                                right is null ? 0L : right32.IsEmpty ? right64[row] : right32[row], 3)
-                            : new DecimalPairKey(IntegerKey(left, row), right is null ? 0L : IntegerKey(right, row));
                         int slot = count;
                         if (refill.Active)
                         {
@@ -174,7 +180,7 @@ internal static partial class RelationalOps
                         item.Total.Add(value);
                         item.Present = checked(item.Present + 1);
                     }
-                    if (!WithCount) resources.RecordOrderedPairDecimal(batch.Length);
+                    if (!WithCount) resources.RecordOrderedPairDecimal(batch.Length - admitted);
                 }
             }
 

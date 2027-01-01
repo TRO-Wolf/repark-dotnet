@@ -89,7 +89,6 @@ internal static partial class RelationalOps
         int window = (int)Math.Min(Math.Min(options.BatchSize, 4096), allowance / 16);
         long scratch = 24L + sizeof(int) * window;
         memory.Reserve(scratch);
-        var indices = new int[window];
         allowance -= scratch;
         const int words = 1024;
         ulong[]? leading = null;
@@ -118,7 +117,17 @@ internal static partial class RelationalOps
 
         var remainder = new Relation(input.Schema, SelectOverflow);
         var limits = options with { MaxStateRows = options.MaxStateRows - capacity };
-        foreach (var batch in ordered(remainder, limits, ct)) yield return batch;
+        // The pair sorter already reads both keys and the coefficient.
+        // Route resident hits there so misses need no separate Arrow gather.
+        if (pairGroups is not null && keys is [0, 1] && metrics[0].Input == 2 &&
+            limits.MaxStateRows >= 64 && memory.AvailableBytes - allowance >= 1 << 20)
+        {
+            var runs = new DecimalGroupRuns(input, output, limits, ct);
+            foreach (var batch in runs.Read(AddResident)) yield return batch;
+            resources.RecordAggregation(pairGroups.Count, rows, overflow, 0);
+        }
+        else
+            foreach (var batch in ordered(remainder, limits, ct)) yield return batch;
 
         var resident = pairGroups is null
             ? EmitGroups(groups, keys.Length, metrics, output, options.BatchSize, ct)
@@ -126,8 +135,29 @@ internal static partial class RelationalOps
         foreach (var batch in resident)
             yield return batch;
 
+        Accumulator[]? FindPair(DecimalPairKey key)
+        {
+            if (pairGroups!.TryGetValue(key, out var state) || frozen) return state;
+            state = Admit(pairGroups.Count, key.PayloadBytes);
+            if (state is not null) pairGroups.Add(key, state);
+            return state;
+        }
+
+        bool AddResident(DecimalPairKey key, RecordBatch batch, int row)
+        {
+            if (FindPair(key) is not { } state)
+            {
+                overflow++;
+                return false;
+            }
+            AddGroupRun(state, metrics, batch, row, row + 1, ct, memory, options.FuseMultiAggregate);
+            rows++;
+            return true;
+        }
+
         IEnumerable<RecordBatch> SelectOverflow(CancellationToken token)
         {
+            var indices = new int[window];
             foreach (var batch in input.Read(token))
             {
                 using var owner = new BatchOwner(batch);
@@ -166,11 +196,7 @@ internal static partial class RelationalOps
                     if (pairGroups is not null)
                     {
                         var key = new DecimalPairKey(IntegerKey(firstInteger!, row), IntegerKey(secondInteger!, row));
-                        if (!pairGroups.TryGetValue(key, out state) && !frozen)
-                        {
-                            state = Admit(pairGroups.Count, key.PayloadBytes);
-                            if (state is not null) pairGroups.Add(key, state);
-                        }
+                        state = FindPair(key);
                     }
                     else if (!outside && !(frozen && leading is not null && Missing(firstInteger!, row, leading)) &&
                         (!cacheable || !compact!.TryGet(compactKey, out state)) &&
