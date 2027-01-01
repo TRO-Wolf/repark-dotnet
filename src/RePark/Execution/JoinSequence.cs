@@ -216,8 +216,9 @@ internal static class JoinSequence
                         // narrow its index. For a filtered footer require a
                         // larger reduction since it only gives an upper bound.
                         if (steps.Count == 0 && current.ReadProbe is not null &&
-                            options.SpillDirectory is not null && options.JoinStrategy == JoinStrategy.Auto &&
-                            options.ArrowJoinSpill && options.BatchJoinProbe && options.SparseJoinProbe &&
+                            options.JoinStrategy == JoinStrategy.Auto &&
+                            (options.SpillDirectory is null || options.ArrowJoinSpill) &&
+                            options.BatchJoinProbe && options.SparseJoinProbe &&
                             input.Keys is [var probeKey] && stats[next] is
                                 { Source: "parquet-footer" } originalBuild &&
                             (!originalBuild.ExactRows || stats[later] is { Source: "parquet-footer", ExactRows: false }))

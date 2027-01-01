@@ -169,6 +169,17 @@ public sealed class ParquetJoinFilterTests : IDisposable
         Assert.Equal(0, Assert.Single(metrics!.JoinOrders).Steps[0].CanFilterInput);
         Assert.Equal(39, metrics.JoinChainFilterRows);
         Assert.Equal(32, metrics.JoinChainFilterRejectedRows);
+
+        var resident = options with { SpillDirectory = null, MaxStateRows = 128 };
+        Assert.Equal(actual, Run(resident));
+        Assert.Equal(0, Assert.Single(metrics!.JoinOrders).Steps[0].CanFilterInput);
+        Assert.Equal(39, metrics.JoinChainFilterRows);
+        Assert.Equal(32, metrics.JoinChainFilterRejectedRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        Assert.Equal(actual, Run(resident with { SparseJoinProbe = false }));
+        Assert.Equal(8, metrics!.JoinChainFilterRows);
+        Assert.Equal(actual, Run(resident with { RuntimeJoinFilters = false }));
+        Assert.Equal(0, metrics!.JoinChainFilterRows);
         Assert.Equal(actual, Run(options with { RuntimeJoinFilters = false }));
         Assert.Equal(0, metrics!.JoinChainFilterRows);
         Assert.Equal(actual, Run(options with { MaxStateRows = 3 }));
@@ -184,6 +195,8 @@ public sealed class ParquetJoinFilterTests : IDisposable
         // eight input rows. The first join must use ordinary probing.
         var broad = Chain("lt", 6);
         var expected = Run(options with { RuntimeJoinFilters = false }, broad);
+        Assert.Equal(expected, Run(resident, broad));
+        Assert.Equal(8, metrics!.JoinChainFilterRows);
         Assert.Equal(expected, Run(options, broad));
         Assert.Equal(8, metrics!.JoinChainFilterRows);
 
@@ -191,6 +204,7 @@ public sealed class ParquetJoinFilterTests : IDisposable
         var both = new { op = "union", left = Chain("lt"), right = Chain("ge") };
         int[] combined = [1, 1, 1, 1, 2, 2, 4, 5, 6, 17, 31];
         Assert.Equal(combined, Run(options, both));
+        Assert.Equal(combined, Run(resident, both));
 
         // Replay a shared predicate mask with two different sparse indexes.
         // The final consumer still needs keys rejected by the middle one.
@@ -259,6 +273,12 @@ public sealed class ParquetJoinFilterTests : IDisposable
 
         int[] expected = [1, 1, 1, 1, 4, 95];
         if (reuse) expected = expected.Concat(expected).Order().ToArray();
+        var resident = options with { SpillDirectory = null, MaxStateRows = 128 };
+        Assert.Equal(expected, Run(resident));
+        Assert.Equal(0, metrics!.SpillRuns);
+        // The three distinct resident keys span 11, below the sparse
+        // threshold of 12. The ordinary probe must reject the collision.
+        if (!reuse) Assert.Contains(metrics.Operators, op => op.Rows == 95);
         Assert.Equal(expected, Run(options with { SparseJoinProbe = false }));
         Assert.Contains(metrics!.Operators, op => op.Rows == 95);
         Assert.Equal(expected, Run(options));
