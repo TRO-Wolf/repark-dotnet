@@ -46,6 +46,11 @@ internal static partial class RelationalOps
         if (mode == JoinMode.Right) return RightOuterJoin(left, right, leftKeys, rightKeys, options);
         if (mode == JoinMode.Full) return FullOuterJoin(left, right, leftKeys, rightKeys, options);
         var result = BoundJoin(left, right, leftKeys, rightKeys, mode, options, probeOutput);
+        if (mode == JoinMode.Left && options.SpillDirectory is null && options.FuseMultiAggregate &&
+            leftKeys.Length == 1 && right.Schema.FieldsList.Count == 2 &&
+            left.Schema[leftKeys[0]].DataType is Int32Type or Int64Type &&
+            right.Schema[1 - rightKeys[0]].DataType is Int32Type or Int64Type)
+            return result with { LeftCount = new(left, leftKeys[0], right, rightKeys[0]) };
         return existence ? result.WithSubsetEstimate(left, mode == JoinMode.Semi ? "left-semi" : "left-anti") : result;
     }
 

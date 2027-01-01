@@ -69,7 +69,7 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Probe large integer join indexes with bounded parallel workers.</summary>
     public bool ParallelJoinProbe { get; init; } = true;
 
-    /// <summary>Share eligible integer and decimal reductions over one column.</summary>
+    /// <summary>Share eligible numeric reductions and count right-side matches directly in grouped left joins.</summary>
     public bool FuseMultiAggregate { get; init; } = true;
 
     /// <summary>Retain a bounded prefix of repeated fixed-width Parquet projections.</summary>
@@ -138,7 +138,9 @@ public sealed record Relation(Schema Schema, Func<CancellationToken, IEnumerable
     internal JoinChainFilter? ChainFilter { get; init; }
     internal Func<PayloadProbe, CancellationToken, IEnumerable<RecordBatch>>? ReadPayload { get; init; }
     internal Func<ProbeSelection, CancellationToken, IEnumerable<RecordBatch>>? ReadProbe { get; init; }
+    internal RelationalOps.LeftCountSource? LeftCount { get; init; }
     internal RelationalOps.DistinctCountPlan? DistinctCount { get; init; }
+    internal bool IsLeftJoinCount { get; init; }
     internal bool IsFilteredDistinctCount { get; init; }
     internal Func<CancellationToken, JoinDecision>? PredictJoin { get; init; }
     internal IReadOnlyList<Func<CancellationToken, JoinExplanation>> JoinPlans { get; init; } = [];
@@ -250,6 +252,7 @@ public static partial class QueryEngine
             if (op == "pipelineSelect") return BindNode(LowerPipelineSelect(node));
             int id = options.ProfileOperators ? operatorId++ : 0;
             var result = BindOperator(node, op, out string name);
+            if (result.IsLeftJoinCount) name = "leftJoinCount";
             if (result.IsFilteredDistinctCount) name = "filteredDistinctCount";
             return options.ProfileOperators ? OperatorProfiler.Wrap(result, id, name) : result;
         }
