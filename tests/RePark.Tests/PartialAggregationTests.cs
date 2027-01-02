@@ -844,6 +844,61 @@ public sealed class PartialAggregationTests : IDisposable
         AssertClean(baseline);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void DecimalExtremesKeepNullableRunsAndRecoverLateDisorder(bool narrow, bool minimum)
+    {
+        string function = minimum ? "min" : "max";
+        string sql = $"SELECT k, {function}(amount) AS v FROM t GROUP BY k";
+        Int128 large = Int128.Parse("70000000000000000000000000000000000000");
+        var rows = new[] { new Row(null, null, null), new Row(null, -1, null) }
+            .Concat(Enumerable.Range(0, 3200).SelectMany(i => new Row[]
+            {
+                new(i, null, null), new(i, i == 0 ? null : large - i, null),
+                new(i, i == 0 ? null : -large + i, null)
+            })).ToArray();
+        var type = new Decimal128Type(38, 4);
+        Write(rows, type, split: 137, narrowKeys: narrow);
+        var expected = Run(false, out _);
+        Assert.Equal(expected, Run(true, out var metrics));
+        Assert.Equal(rows.Length, metrics.PartialAggregationInputRows);
+        Assert.Equal(3201, metrics.FinalPartialRows);
+        Assert.Equal(1, metrics.SpillRuns);
+        Assert.Null(expected[1].Value);
+
+        Write([.. rows, new Row(1, minimum ? -large : large, null), new Row(null, 9, null)],
+            type, split: 173, narrowKeys: narrow);
+        Assert.Equal(Run(false, out _), Run(true, out metrics));
+        Assert.Equal(1, metrics.PartialOrderFallbacks);
+        Assert.True(metrics.SpillRuns > 0);
+
+        QueryMetrics? failed = null;
+        var limited = Bind(sql, OrderedOptions with { MaxSpillBytes = 1 }, m => failed = m);
+        Assert.Throws<StateLimitException>(() => Consume(limited));
+        AssertClean(failed);
+
+        List<(long? Key, Int128? Value)> Run(bool partial, out QueryMetrics metrics)
+        {
+            QueryMetrics? report = null;
+            var plan = Bind(sql, OrderedOptions with { PartialAggregation = partial }, m => report = m);
+            var output = new List<(long?, Int128?)>();
+            foreach (var batch in plan.Read(default))
+                using (batch)
+                    for (int row = 0; row < batch.Length; row++)
+                    {
+                        long? k = batch.Column(0) is Int32Array ints ? ints.GetValue(row) :
+                            ((Int64Array)batch.Column(0)).GetValue(row);
+                        output.Add((k, DecimalMath.Read((Decimal128Array)batch.Column(1), row)));
+                    }
+            AssertClean(report);
+            metrics = report!;
+            return output;
+        }
+    }
+
     private Relation Bind(string sql, EngineOptions options, Action<QueryMetrics> completed) =>
         QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
             new Dictionary<string, string> { ["t"] = Input }, options, completed);

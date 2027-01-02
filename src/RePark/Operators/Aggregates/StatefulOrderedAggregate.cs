@@ -58,14 +58,25 @@ internal static partial class RelationalOps
             var ordering = sortKeys;
             bool checkOrder = false;
             int partialCapacity = PartialAggregateCapacity(source, groupKeys, arguments, limits, memory.AvailableBytes);
-            using var sample = partialCapacity > 0 ? new AggregateInputSample(source, ct) : null;
+            bool extremes = limits.BatchDecimalExpressions && limits.PartialAggregation &&
+                limits.MaxStateRows >= 1024 && limits.BatchSize >= 256 && memory.AvailableBytes >= 4L << 20 &&
+                groupKeys is [0] && source.Schema[0].DataType is Int32Type or Int64Type &&
+                arguments is [{ Input: 1, Kind: AggregateKind.Min or AggregateKind.Max, DecimalInput: not null }];
+            using var sample = partialCapacity > 0 || extremes ? new AggregateInputSample(source, ct) : null;
             if (sample is not null)
             {
                 source = sample.Input;
                 // Sampling can materialize upstream resident groups. Size the
                 // buffer again after those reservations become live.
                 partialCapacity = PartialAggregateCapacity(source, groupKeys, arguments, limits, memory.AvailableBytes);
-                if (partialCapacity > 0 && sample.First is { } first && HasPartialAggregateRuns(first, groupKeys[0], arguments, ct))
+                if (extremes && sample.First is { } page && memory.AvailableBytes >= 4L << 20 &&
+                    StartsInOrder(page.Column(0), ct))
+                {
+                    int capacity = Math.Min(2048, Math.Min(limits.BatchSize, limits.MaxStateRows));
+                    source = DecimalExtremeRuns(source, arguments[0].Kind == AggregateKind.Min, capacity);
+                    checkOrder = true;
+                }
+                else if (partialCapacity > 0 && sample.First is { } first && HasPartialAggregateRuns(first, groupKeys[0], arguments, ct))
                 {
                     source = PartialAggregateRuns(source, groupKeys, arguments, partialCapacity,
                         limits.BatchDecimalExpressions, out reductions);
