@@ -109,7 +109,7 @@ public sealed class DecimalBatchTests(ITestOutputHelper log)
         using var input = new RecordBatch(schema, [price.Slice(offset, length - offset), discount.Slice(offset, length - offset),
             tax.Slice(offset, length - offset), qty32.Slice(offset, length - offset), qty64.Slice(offset, length - offset)], length - offset);
         foreach (string expression in new[] { "price * (1 - discount)", "price * (1 - discount) * (1 + tax)",
-            "price * qty32", "price * qty64", "(price + 12) - 12345678901", "NULL + (price * discount)" })
+            "price * (2 + price)", "price - (7 - discount)", "price * qty32", "price * qty64", "(price + 12) - 12345678901", "NULL + (price * discount)" })
         {
             // Reuse exactly the same compiled projection across option scopes.
             var project = Projection(expression, schema);

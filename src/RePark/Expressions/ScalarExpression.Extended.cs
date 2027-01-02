@@ -134,12 +134,14 @@ internal sealed partial record ScalarExpression
 
     private Func<RecordBatch, CancellationToken, IArrowArray> CompileDecimalProjection(Decimal128Type type)
     {
-        var read = Expr.Lambda<Func<RecordBatch, int, Int128?>>(Body, Batch, Row).Compile();
         var typed = DecimalBatchProjection.TryCreate(Body, type);
+        var scalar = new Lazy<Func<RecordBatch, int, Int128?>>(() =>
+            Expr.Lambda<Func<RecordBatch, int, Int128?>>(Body, Batch, Row).Compile());
         return (batch, token) =>
         {
             if (typed is not null && QueryResources.UseBatchDecimalExpressions)
                 return typed.Evaluate(batch, token);
+            var read = scalar.Value;
             var builder = new Decimal128Array.Builder(type);
             builder.Reserve(batch.Length);
             for (int row = 0; row < batch.Length; row++)
