@@ -74,6 +74,21 @@ internal static partial class RelationalOps
 
             if (!choice.BuildLeft)
             {
+                if (!compact && options.RuntimeJoinFilters && options.BatchJoinProbe && options.ArrowJoinSpill &&
+                    options.JoinStrategy == JoinStrategy.Auto && options.MaxStateRows >= 1024 &&
+                    choice.Left is { Source: "inner-join" } &&
+                    choice.Right is { Source: "parquet-footer" } cost &&
+                    rightKeys.Length == 1 && right.Schema[rightKeys[0]].DataType is Int32Type or Int64Type &&
+                    // A build-first join can lend a sparse filter to the Parquet reader.
+                    // Preserve that opportunity instead of decoding the entire probe.
+                    left.ChainFilter?.PayloadLimit is null &&
+                    ShouldFilterDimension(right.Schema, rightColumns, cost, options) &&
+                    QueryResources.Current.AvailableMemoryBytes >= 32L << 20)
+                {
+                    foreach (var batch in FilterDimensionBuild(left, right, leftKeys, rightKeys, rightColumns,
+                        schema, options, Built, ct)) yield return batch;
+                    yield break;
+                }
                 var buffered = compact ? null : Buffered(left, right, leftKeys, rightKeys,
                     rightColumns, schema, choice.Right, Built);
                 var batches = buffered?.Read(ct) ??

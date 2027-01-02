@@ -63,11 +63,24 @@ The reader validates each non-null string separately before admitting a batch. G
 
 A right input containing only one integer key can use the same buffer when `compact_key_join` is enabled. The [compact set](#unique-integer-keys) takes precedence when uniqueness is proven. Otherwise, the resident hash table keeps every matching build row, including duplicates across pages. Each duplicate contributes another copy of the matching probe row. The planner keeps its original reason. Disabling `compact_key_join` restores ordinary staging for key-only inner builds.
 
+With batch probing enabled, a key-only build containing one integer and one decimal can use a typed two-column hash index. It keeps duplicate rows and compares exact coefficients. Null keys or failed admission return the complete prefix to ordinary staging.
+
 A build batch with any null key hands off to ordinary staging so the planner still reports only usable build rows. A complete buffered build records `bufferedInnerJoinRows` and one spill decision. The probe uses the same integer comparisons and handles duplicates in build order. It reserves output rows and frames just as the staged path does. The option `arrow_join_spill=False` returns to scalar staging and also disables Arrow spill and replay.
 
 When the typed right index cannot fit, a null-free integer key prefix with no payload or a single date or decimal payload may still stay in Arrow within the staging allowance. To avoid multiplying small IPC writes, every batch in the observed prefix must have at least 512 rows for direct staging. Once the observed prefix exceeds the row cap or its minimum scalar charge exceeds one fifth of the query memory limit, the partitioner can write it directly from Arrow. The byte test counts both copies of each key, the row array and the staging overhead. It assumes the payload is null. A single row cannot trigger this test. No estimate of future rows is used. The optional runtime filter sees the full prefix, including the first batch. If the proof fails, ordinary staging still decides whether to spill.
 
 A large date or decimal build that exceeds the scalar staging limit may still fit a fixed-width index. With batch probing enabled, the [prefix reader](../src/RePark/Operators/Joins/BufferedJoin.cs) checks this option after observing more than 32,768 rows and up to 1,048,576. The [payload index](../src/RePark/Operators/Joins/IndexedJoinReplay.cs) stores one key lookup, a link per row to preserve duplicate order, and a single Arrow payload. The reservation includes 2,048 bytes plus 128 bytes per row while every buffered Arrow owner is still charged. The index and prefix must fit the same allowance as before. A late null key, row limit or failed reservation returns the full input to partitioning before any probe output. A successful in-memory index counts toward `bufferedInnerJoinRows`. Spill and replay counters remain specific to disk-backed joins.
+
+### Filtering an oversized dimension
+
+With spill enabled, an automatic inner join can use a [complete probe](../src/RePark/Operators/Joins/FilterDimensionBuild.cs) to filter an oversized right build on a single integer key. The probe must come from an earlier inner join. If a sparse payload read is available, the build still goes first so the reader can skip unneeded columns.
+
+This requires runtime filters, batch probing, Arrow spill, at least 1,024 state rows and 32 MiB available. Two Parquet footer estimates qualify.
+
+* An exact count above the row cap and at most twice the cap, with at least three supported payloads including a string.
+* A filtered upper bound above the cap and at most six times the cap, with only the key projected and compact key joins enabled.
+
+The retained probe must fit the row limit, one eighth of initially available memory and 16 MiB. Each additional batch must fit one quarter of currently available memory. Only a complete, nonempty probe can supply a Bloom filter. The join checks every survivor for equality and expands duplicate matches. If the probe is too large, the operator replays retained batches, the refused batch and the unread suffix of the same iterator. The [tests](../tests/RePark.Tests/FilterDimensionBuildTests.cs) cover both key widths, nulls, duplicates, sparse payloads, prefix refusal, cancellation and spill quota failure.
 
 ### Choosing the spill partition count
 

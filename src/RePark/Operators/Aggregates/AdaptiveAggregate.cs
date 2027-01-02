@@ -36,12 +36,13 @@ internal static partial class RelationalOps
             workers = 1;
             checkReuse = false;
         }
-        // Repeated wide keys would otherwise copy the entire run into
-        // ordered overflow. Leave at least three quarters of the row cap
-        // and byte budget for the remaining operators.
+        // Repeated wide keys would otherwise copy entire runs into
+        // ordered overflow. Keep at least two thirds of the row cap
+        // and three quarters of the byte budget for other operators.
         bool repeated = checkComposite && first is not null &&
             memory.AvailableBytes >= 32L << 20 && HasRepeatedCompositeKeys(first, keys, ct);
-        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / (repeated ? 4 : 16));
+        int divisor = !repeated ? 16 : keys.Length >= 5 ? 3 : 4;
+        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / divisor);
         long allowance = repeated || adjacent && memory.AvailableBytes >= 64L << 20
             ? Math.Min(48L << 20, memory.AvailableBytes / 4)
             : Math.Min(8L << 20, memory.AvailableBytes / 16);
