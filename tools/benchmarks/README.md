@@ -2,6 +2,8 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [bounded join and decimal scan study](bounded-dimensions-and-decimal-scans.md) covers Q2 and Q10 at two scales, first actions for Q21 and Q8, Q19 and Q20 variability, and serial CPU. It includes [all 22 queries](bounded-dimensions-and-decimal-scans.md#full-matrix) and the [overnight plan](../../docs/overnight-query-plan.md).
+
 The [oversized count and partial page study](oversized-counts-and-partial-pages.md) measures bounded Q13 across three sizes, Q18 decimal sums, Q8 membership reads and serial Q3, Q4 and Q8. It compares [two earlier revisions](oversized-counts-and-partial-pages.md#earlier-baseline) and includes [all 22 queries](oversized-counts-and-partial-pages.md#full-matrix).
 
 The [serial scan and bounded reduction study](serial-scans-and-bounded-reductions.md) covers Q5 and Q7 decoding, Q20 CPU, Q13 spill on both sides of the state limit and Q6 startup. It includes the [22-query results and regression repeats](serial-scans-and-bounded-reductions.md#full-matrix).
