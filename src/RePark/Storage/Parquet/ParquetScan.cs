@@ -338,7 +338,7 @@ internal static partial class ParquetScan
             // fixed-width lane on the driver. Keep the usual group pruning
             // and batch boundaries without starting a queue or another reader.
             if (parallelism == 1 && handle is null && iceberg is null && streamFactory is null &&
-                columns.Length is >= 3 and <= 6 &&
+                columns.Length is >= 3 and <= 7 &&
                 !coalesce && !verifyRows && grouped == GroupRead.None && physicalBatchSize is null)
             {
                 using var serial = ParquetFixedWidthRead.TryCreate(reader, schema, columns, batchSize, 1, resources,

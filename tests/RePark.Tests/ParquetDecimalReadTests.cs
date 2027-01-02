@@ -58,6 +58,65 @@ public sealed class ParquetDecimalReadTests : IDisposable
         return QueryResources.Execute(source, options, ct, m => metrics = m);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void MixedTextAndDecimalPagesKeepOffsetsNullsAndOwners(int readers)
+    {
+        const int size = 8192;
+        const int total = size * 5 + 37;
+        var type = new Decimal128Type(18, 3);
+        var schema = new Schema([new Field("first", StringType.Default, true),
+            new Field("amount", type, true), new Field("id", Int32Type.Default, false),
+            new Field("other", StringType.Default, true), new Field("credit", type, true)], null);
+        var first = new StringArray.Builder();
+        var second = new StringArray.Builder();
+        var amount = new Decimal128Array.Builder(type);
+        var credit = new Decimal128Array.Builder(type);
+        for (int i = 0; i < total; i++)
+        {
+            if (i % 19 == 0) first.AppendNull(); else first.Append($"key-{i}");
+            if (i % 4 == 1) second.AppendNull(); else second.Append(i % 4 == 0 ? "" : "ü");
+            if (Missing(i)) amount.AppendNull(); else DecimalMath.Append(amount, Value(i));
+            DecimalMath.Append(credit, -Value(i));
+        }
+        using (var page = new RecordBatch(schema, [first.Build(), amount.Build(),
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, total)).Build(), second.Build(), credit.Build()], total))
+        using (var builder = new WriterPropertiesBuilder())
+        using (var properties = Properties(builder))
+        using (var writer = new FileWriter(FileName, schema, properties))
+            writer.WriteRecordBatch(page, size);
+
+        static WriterProperties Properties(WriterPropertiesBuilder builder)
+        {
+            builder.EnableStoreDecimalAsInteger();
+            return builder.Build();
+        }
+
+        var options = Options with { ParquetParallelism = readers };
+        var pages = Read(options, false).ToList();
+        try
+        {
+            Assert.Equal(total, metrics!.ParquetDecimalRows);
+            Assert.Equal(total, metrics.ParquetDecoderRows);
+            Assert.Equal(0, metrics.CurrentMemoryBytes);
+            // Reuse the readers and scratch before inspecting retained output.
+            foreach (var batch in Read(options, false)) batch.Dispose();
+            int i = 0;
+            foreach (var batch in pages)
+                for (int row = 0; row < batch.Length; row++, i++)
+                {
+                    Assert.Equal(i, ((Int32Array)batch.Column(2)).GetValue(row));
+                    Assert.Equal(i % 19 == 0 ? null : $"key-{i}", ((StringArray)batch.Column(0)).GetString(row));
+                    Assert.Equal(i % 4 == 1 ? null : i % 4 == 0 ? "" : "ü", ((StringArray)batch.Column(3)).GetString(row));
+                    Assert.Equal(Missing(i) ? null : (Int128?)Value(i), DecimalMath.Read((Decimal128Array)batch.Column(1), row));
+                    Assert.Equal((Int128)(-Value(i)), DecimalMath.Read((Decimal128Array)batch.Column(4), row));
+                }
+            Assert.Equal(total, i);
+        }
+        finally { foreach (var page in pages) page.Dispose(); }
+    }
+
     private static void Check(RecordBatch batch, int first)
     {
         var amounts = (Decimal128Array)batch.Column(1);

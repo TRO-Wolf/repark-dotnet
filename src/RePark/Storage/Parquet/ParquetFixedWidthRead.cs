@@ -24,16 +24,24 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
         int capacity, int parallelism, QueryResources resources, bool allowPairs)
     {
         if (!BitConverter.IsLittleEndian || capacity is < 1024 or > MaximumRows ||
-            columns.Length != schema.FieldsList.Count || columns.Length is < 2 or > 6) return null;
+            columns.Length != schema.FieldsList.Count || columns.Length is < 2 or > 7) return null;
         bool decimals = schema.FieldsList.Any(f => f.DataType is Decimal128Type);
-        if (parallelism == 1)
+        int text = schema.FieldsList.Count(f => f.DataType is StringType);
+        if (text > 0)
         {
-            // Serial joins benefit from wide integer-backed decimal projections
-            // or a pair of dates alongside the key. Leave narrow scans alone.
+            if (text > 2 || schema.FieldsList.Count(f => f.DataType is Decimal128Type) < 2 ||
+                !schema.FieldsList.Any(f => f.DataType is Int32Type or Int64Type or Date32Type)) return null;
+        }
+        else if (columns.Length > 6) return null;
+        else if (parallelism == 1)
+        {
+            // Admit decimal projections with two integer keys or multiple
+            // amounts. The date-only path still requires an integer key.
             if (!schema.FieldsList.Any(f => f.DataType is Int32Type or Int64Type)) return null;
             if (decimals)
             {
-                if (columns.Length < 4 || schema.FieldsList.Count(f => f.DataType is Decimal128Type) < 2)
+                bool pair = schema.FieldsList.Count(f => f.DataType is Int32Type or Int64Type) == 2;
+                if (!pair && (columns.Length < 4 || schema.FieldsList.Count(f => f.DataType is Decimal128Type) < 2))
                     return null;
             }
             else if (!allowPairs || columns.Length != 3 || schema.FieldsList.Count(f => f.DataType is Date32Type) != 2)
@@ -41,7 +49,7 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
         }
         else if (!decimals && (!allowPairs || columns.Length > 4 ||
             schema.FieldsList.Count(f => f.DataType is Int32Type or Int64Type) != 2)) return null;
-        if (schema.FieldsList.Any(f => f.DataType is not (Int32Type or Int64Type or Date32Type or Decimal128Type)) ||
+        if (schema.FieldsList.Any(f => f.DataType is not (Int32Type or Int64Type or Date32Type or Decimal128Type or StringType)) ||
             reader.Schema.FieldsList.Any(f => ArrowValues.IsNested(f.DataType))) return null;
         using var parquet = reader.ParquetReader;
         using var metadata = parquet.FileMetaData;
@@ -147,25 +155,53 @@ internal sealed class ParquetFixedWidthRead(Schema schema, int capacity, bool de
             using var parquet = reader.ParquetReader;
             using var group = parquet.RowGroup(selected.Index);
             using var levels = MemoryPool<short>.Shared.Rent(plan.Capacity);
-            var sources = new ColumnReader[columns.Length];
+            var sources = new ColumnReader?[columns.Length];
+            List<int>? textColumns = null;
             try
             {
-                for (int i = 0; i < columns.Length; i++) sources[i] = group.Column(columns[i]);
+                for (int i = 0; i < columns.Length; i++)
+                {
+                    if (plan.Schema[i].DataType is StringType) (textColumns ??= []).Add(columns[i]);
+                    else sources[i] = group.Column(columns[i]);
+                }
+                using var text = textColumns is null ? null :
+                    reader.GetRecordBatchReader([selected.Index], textColumns.ToArray());
                 long remaining = selected.Rows;
                 while (remaining > 0)
                 {
                     token.ThrowIfCancellationRequested();
                     long start = profile is null ? 0 : Stopwatch.GetTimestamp();
                     int count = (int)Math.Min(plan.Capacity, remaining);
-                    var result = BatchViews.Build(plan.Schema, count, i =>
-                        ReadColumn(sources[i], plan.Schema[i].DataType, count, levels.Memory, token));
+                    RecordBatch result;
+                    if (text is null)
+                        result = BatchViews.Build(plan.Schema, count, i =>
+                            ReadColumn(sources[i]!, plan.Schema[i].DataType, count, levels.Memory, token));
+                    else
+                    {
+                        // Let the native reader own variable-width buffers. Advance
+                        // the physical numeric readers by the same number of rows.
+                        using var owner = new BatchOwner(ParquetDecoderProfile.ReadNext(text, null, token) ??
+                            throw new InvalidDataException("Missing Parquet text rows."));
+                        if (owner.Batch.Length <= 0 || owner.Batch.Length > count)
+                            throw new InvalidDataException("Invalid Parquet text batch length.");
+                        count = owner.Batch.Length;
+                        int slot = 0;
+                        result = BatchViews.Build(plan.Schema, count, i => sources[i] is { } source
+                            ? ReadColumn(source, plan.Schema[i].DataType, count, levels.Memory, token)
+                            : ArrowArrayFactory.SliceShared(owner.Batch.Column(slot++), 0, count), owner);
+                    }
                     profile?.RecordFixedWidthBatch(start, count, plan.Decimals, columns.Length);
                     remaining -= count;
                     yield return result;
                 }
                 long end = profile is null ? 0 : Stopwatch.GetTimestamp();
                 foreach (var source in sources)
-                    if (source.HasNext) throw new InvalidDataException("Surplus Parquet column values.");
+                    if (source is { HasNext: true }) throw new InvalidDataException("Surplus Parquet column values.");
+                if (text is not null && ParquetDecoderProfile.ReadNext(text, null, token) is { } extra)
+                {
+                    extra.Dispose();
+                    throw new InvalidDataException("Surplus Parquet text rows.");
+                }
                 profile?.RecordFixedWidthBatch(end, 0, plan.Decimals, columns.Length);
             }
             finally { foreach (var source in sources) source?.Dispose(); }
