@@ -312,7 +312,7 @@ def run_scale_and_cache_qualification(
     thread.start()
 
     try:
-        with TemporaryDirectory(dir="/tmp", prefix="aq-scale-") as tmp:
+        with TemporaryDirectory(prefix="aq-scale-") as tmp:
             root = Path(tmp)
             scratch = root / "scratch"
             scratch.mkdir()

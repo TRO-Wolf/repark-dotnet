@@ -15,16 +15,21 @@ public static partial class QueryEngine
         return filtered with
         {
             Read = token => Eligible() ? Read(token) : filtered.Read(token),
+            // A shared prefix must contain the same rows for every consumer.
+            ReadPayload = filtered.ReadPayload is { } readPayload
+                ? (probe, token) => Eligible() ? Read(token) : readPayload(probe, token) : null,
+            ReadProbe = filtered.ReadProbe is { } readProbe
+                ? (probe, token) => Eligible() ? Read(token, probe) : readProbe(probe, token) : null,
             KeyRanges = (key, token) => Eligible() ? Ranges(key, token) : filtered.KeyRanges!(key, token)
         };
 
-        IEnumerable<RecordBatch> Read(CancellationToken token)
+        IEnumerable<RecordBatch> Read(CancellationToken token, ProbeSelection? probe = null)
         {
-            foreach (var range in Ranges(-1, token))
+            foreach (var range in Ranges(-1, token, probe))
                 foreach (var batch in range.Read(token)) yield return batch;
         }
 
-        IEnumerable<Relation> Ranges(int ordinal, CancellationToken token)
+        IEnumerable<Relation> Ranges(int ordinal, CancellationToken token, ProbeSelection? probe = null)
         {
             var resources = QueryResources.Current;
             var cache = resources.ParquetScans;
@@ -63,6 +68,8 @@ public static partial class QueryEngine
                     if (slot.Filtered) resources.RecordParquetFilterReuse(offset, raw.FieldsList.Count - schema.FieldsList.Count);
                     if (offset == entry.Rows) yield break;
                 }
+                using var scratch = replay && slot.Filtered ? resources.MemoryAccount("Parquet replay selection") : null;
+                var selection = scratch is null ? output : SelectionOutput.ForPairReplay(schema, options.BatchSize, scratch);
                 bool verifyRows = !replay && projection is not null && entry.Prefix is not null;
                 var parts = ParquetScan.PinnedRanges(slot.Path, entry.Handle, schema,
                     replay ? null : predicate, options, coalesce && !verifyRows, key, token, skipGroups, verifyRows);
@@ -75,7 +82,7 @@ public static partial class QueryEngine
                         resources.RecordParquetFilterReuse(entry.Rows, raw.FieldsList.Count - schema.FieldsList.Count);
                         yield break;
                     }
-                    var selected = slot.Filtered ? FilterRows(part, Apply, output: replay ? null : output) : part;
+                    var selected = slot.Filtered ? FilterRows(part, Apply, output: selection) : part;
                     yield return !replay && entry.Prefix is { } capture
                         ? capture.Capture(selected, projection?.CaptureColumns(schema)) : selected;
                 }
@@ -95,13 +102,18 @@ public static partial class QueryEngine
                     int matches = select!(batch, positions, ct);
                     if (valid) valid = entry.Mask.Append(batch.Length, positions.AsSpan(0, matches), ct);
                     if (valid) entry.ObserveSelection();
-                    return matches;
+                    // The mask owns the full predicate result. Only the
+                    // private positions can be narrowed, and only after
+                    // page capture is disabled or has been abandoned.
+                    if (entry.Prefix is not null || probe is not { } first) return matches;
+                    int column = output?.SourceOrdinal(first.Ordinal) ?? first.Ordinal;
+                    return first.Select(batch.Column(column), positions, matches, ct);
                 }
                 int count = entry.Mask.Select(offset, batch.Length, positions, ct);
                 resources.RecordParquetFilterReuse(batch.Length, offset == 0
                     ? raw.FieldsList.Count - schema.FieldsList.Count : 0);
                 offset += batch.Length;
-                return count;
+                return probe is { } active ? active.Select(batch.Column(active.Ordinal), positions, count, ct) : count;
             }
         }
     }

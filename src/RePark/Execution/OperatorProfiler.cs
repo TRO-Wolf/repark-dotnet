@@ -63,6 +63,10 @@ internal sealed class OperatorProfiler
         return input with
         {
             Read = token => QueryResources.Current.Profiler!.Read(input.Read, id, name, token),
+            ReadPayload = input.ReadPayload is { } readPayload
+                ? (probe, token) => QueryResources.Current.Profiler!.Read(ct => readPayload(probe, ct), id, name, token) : null,
+            ReadProbe = input.ReadProbe is { } readProbe
+                ? (probe, token) => QueryResources.Current.Profiler!.Read(ct => readProbe(probe, ct), id, name, token) : null,
             ReadGrouped = input.ReadGrouped is { } grouped
                 ? token => QueryResources.Current.Profiler!.Read(grouped, id, name, token) : null,
             KeyRanges = input.KeyRanges is { } ranges

@@ -109,6 +109,12 @@ python3 scripts/ci/watch_resources.py --report /tmp/tpch-resources.json \
 
 The benchmark generates data under the Python temporary directory (`TMPDIR` can select a different filesystem). It deletes the generator database before running queries and removes the exported Parquet files and spill workspace when finished. Allow disk space for the database, Parquet exports and any spill files concurrently during generation and execution.
 
+### Worker residency
+
+Use `python -m tools.benchmarks.tpch_worker_memory` on an installed Linux wheel with the [RAM-backed guard](ram-backed-analytical-checks.md#reproduce-safely-on-linux). Select a TPC-H query with `--query` (default 18). To reproduce the bounded four-reader Q7 settings, pass `--query 7 --scale-factor 0.1 --max-memory-bytes 67108864 --max-state-rows 32768 --warm-repeats 12 --memory-mappings --track-warm-memory --output "$scratch/q7.json"`. The default limits remain 256 MiB and one million rows.
+
+The driver checks each action against DuckDB, checks the Arrow schema across sessions and records the selected query and limits. Use the [mapping procedure](worker-mappings-and-threads.md) for paired clients. Give both clients the same query and settings and a fresh synchronization directory. The memory reads and optional pool release run in disposable workers and can affect timing. Use the ordinary matrix to measure latency.
+
 ### Memory by phase
 
 Whole-process peaks can occur during input generation. The [Q13 run](isolated-left-replay.md#q13-memory-by-phase) reached about 734 MiB in the generator and 370 MiB during the QEngine phase. For Linux observations, run one driver per supervisor and enable `--memory-phases` on both wheels. Keep the same sampling interval and CPU placement. Use separate fresh directories and avoid using these diagnostic runs as latency gates.
@@ -145,7 +151,7 @@ Use `--phase-timings` on both installations. This mode measures each action thro
 | `cold_arrow` and `warm_arrow` | Same start through exhaustion of the stream and Arrow table construction. This interval includes the first pull. |
 | `cold_python` and `warm_python` | Conversion of the complete Arrow table with `to_pylist()`. Arrow time plus conversion time equals the end-to-end sample. |
 
-To separate startup and planning from the wait for the first batch, use `--phase-timings --schema-timings` on both wheels. The [framed worker](../../src/RePark.Cli/RequestDispatch.cs) flushes the schema before enumerating the output. The [Python stream](../../python/repark_dotnet/_transport.py) opens the schema before returning the iterator. This times what the caller observes. Read-ahead and scheduling can overlap these intervals with execution.
+To separate startup and planning from the wait for the first batch, use `--phase-timings --schema-timings` on both wheels. The paired runner always enables phase timings. Pass `--schema-timings` once to record schema arrival for all four legs. It rejects reports that disagree with the requested timing mode. The [framed worker](../../src/RePark.Cli/RequestDispatch.cs) flushes the schema before enumerating the output. The [Python stream](../../python/repark_dotnet/_transport.py) opens the schema before returning the iterator. This times what the caller observes. Read-ahead and scheduling can overlap these intervals with execution.
 
 The [comparator](compare-tpch.md) subtracts each schema time from the same action's first pull, then reports `cold_schema_to_first_pull` and `warm_schema_to_first_pull` under `phase_median_seconds`. A blocking join or sort can dominate this interval. For an empty result it ends at EOF. The schema and first-pull measurements overlap, so adding them overcounts elapsed time.
 

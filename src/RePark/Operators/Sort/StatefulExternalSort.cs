@@ -17,7 +17,16 @@ internal static partial class RelationalOps
     }
 
     private static IEnumerable<RecordBatch> ExternalSort(Relation input, SortKey[] keys, EngineOptions options,
-        CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null)
+        CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null, int[]? sharedKeys = null)
+        => SortSegments(input, keys, options, ct, limit, prefix, sharedKeys, borrowRows: false)
+            .Select(segment => segment.Batch!);
+
+    // A reducer can borrow the one complete sorted buffer until it advances
+    // or disposes the iterator. Spilled input always uses owned Arrow batches.
+    private readonly record struct SortSegment(RecordBatch? Batch, List<SpillRow>? Rows);
+
+    private static IEnumerable<SortSegment> SortSegments(Relation input, SortKey[] keys, EngineOptions options,
+        CancellationToken ct, long limit, SortRun? prefix, int[]? sharedKeys, bool borrowRows)
     {
         ct.ThrowIfCancellationRequested();
         foreach (var key in keys)
@@ -25,6 +34,8 @@ internal static partial class RelationalOps
                 throw new NotSupportedException("List/map key operations are not supported.");
         if (limit == 0)
             yield break;
+        // A top-k reduction may reorder or discard the preceding row.
+        if (limit != long.MaxValue) sharedKeys = null;
         var resources = QueryResources.Current;
         using var memory = resources.MemoryAccount("External sort");
         using var files = new SpillWorkspace(options.SpillDirectory!, input.Schema, resources);
@@ -52,6 +63,7 @@ internal static partial class RelationalOps
                 long available = memory.AvailableBytes + rowBytes;
                 long runTarget = Math.Max(1, available / 3);
                 pageTarget = Math.Clamp(available / 12, 1, 1024 * 1024);
+                int runEnd = 0;
                 for (int i = 0; i < batch.Length; i++)
                 {
                     if ((i & 1023) == 0)
@@ -77,7 +89,23 @@ internal static partial class RelationalOps
                     }
                     memory.Reserve(bytes);
                     rowBytes += bytes;
-                    rows.Add(CopyRow(current, bytes, checked(nextPosition++)));
+                    long position = checked(nextPosition++);
+                    if (sharedKeys is not null && i < runEnd && rows.Count > 0)
+                    {
+                        // Only immutable, byte-equal key cells can be shared.
+                        // The prior row must still be in this unsorted buffer.
+                        // Keep each payload, ordinal and full row charge.
+                        var values = new object?[batch.ColumnCount];
+                        System.Array.Copy(rows[^1].Values, values, sharedKeys.Length);
+                        for (int col = sharedKeys.Length; col < values.Length; col++)
+                            values[col] = current.Get(col);
+                        rows.Add(new SpillRow(values, bytes, position));
+                    }
+                    else
+                    {
+                        if (sharedKeys is not null) runEnd = CompositeRunEnd(batch, sharedKeys, i);
+                        rows.Add(CopyRow(current, bytes, position));
+                    }
                 }
             }
         }
@@ -85,8 +113,13 @@ internal static partial class RelationalOps
         if (levels.Count == 0 && prefix is null)
         {
             SortBuffer();
+            if (borrowRows && rows.Count > 0)
+            {
+                yield return new(null, rows);
+                yield break;
+            }
             foreach (var page in BufferPages())
-                yield return page.Batch;
+                yield return new(page.Batch, null);
             yield break;
         }
 
@@ -102,7 +135,7 @@ internal static partial class RelationalOps
         for (int i = 0; i < carries; i++)
             final = MergeFiles(levelsInUse[i], final);
         foreach (var page in Merge(prefix ?? levelsInUse[^1], final))
-            yield return page.Batch;
+            yield return new(page.Batch, null);
 
         void SortBuffer()
         {
@@ -288,8 +321,14 @@ internal static partial class RelationalOps
         return new SpillRow(values, bytes, runPosition);
     }
 
-    private static ArrowStreamReader OpenRun(SortRun run) => new(
-        new FileStream(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan));
+    // Opt in only when the run's frame reservation covers the pool's
+    // rounded capacity. The IPC reader transfers ownership to each batch.
+    private static ArrowStreamReader OpenRun(SortRun run, bool poolFrames = false)
+    {
+        var file = new FileStream(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan);
+        try { return poolFrames ? new(file, PooledArrowAllocator.Shared) : new(file); }
+        catch { file.Dispose(); throw; }
+    }
 
     private sealed class SortCursor : IDisposable
     {
@@ -300,12 +339,12 @@ internal static partial class RelationalOps
         internal int Index { get; set; }
         internal RowRef Current => new(Batch!, Index);
 
-        internal SortCursor(SortRun run, ResourceAccount account)
+        internal SortCursor(SortRun run, ResourceAccount account, bool poolFrames = false)
         {
             this.account = account;
             reserved = run.MaxFrameBytes;
             account.Reserve(reserved);
-            try { reader = OpenRun(run); }
+            try { reader = OpenRun(run, poolFrames); }
             catch { account.Release(reserved); throw; }
         }
 

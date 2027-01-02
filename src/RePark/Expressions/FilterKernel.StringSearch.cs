@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
@@ -36,7 +37,40 @@ internal static partial class FilterKernel
                 _ => throw new InvalidOperationException()
             };
         }
+        // An unanchored first term can be searched across the Arrow byte
+        // buffer. Verify candidates within their own row, including anchors.
+        if (pieces.Length >= 3 && pieces[0].Length == 0 && pieces[1].Length >= 3)
+            return (batch, start, length) => SearchBuffer((StringArray)batch.Column(column), start, length, pieces);
         return (batch, start, length) => SearchMask((StringArray)batch.Column(column), start, length, pieces);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth SearchBuffer(StringArray array, int start, int length, byte[][] pieces)
+    {
+        ulong valid = Validity(array, start, length);
+        if (valid == 0) return default;
+        var offsets = array.ValueOffsets.Slice(start, length + 1);
+        var bytes = array.ValueBuffer.Span;
+        ReadOnlySpan<byte> needle = pieces[1];
+        ulong matches = 0;
+        int row = 0;
+        while (row < length)
+        {
+            int from = offsets[row];
+            int found = bytes[from..offsets[length]].IndexOf(needle);
+            if (found < 0) break;
+            int position = from + found;
+            // Skip empty strings as well as rows preceding the occurrence.
+            while (offsets[row + 1] <= position) row++;
+            int end = offsets[row + 1];
+            ulong bit = 1UL << row;
+            // A hit crossing a boundary cannot fit later in the same row.
+            // Otherwise use the earliest match and search only its suffix.
+            if ((valid & bit) != 0 && needle.Length <= end - position &&
+                MatchesRemainder(bytes[(position + needle.Length)..end], pieces, 2)) matches |= bit;
+            row++;
+        }
+        return new(matches, valid ^ matches);
     }
 
     private static Truth SearchMask(StringArray array, int start, int length, byte[][] pieces)
@@ -58,12 +92,17 @@ internal static partial class FilterKernel
     {
         if (pieces.Length == 1) return value.SequenceEqual(pieces[0]);
         if (!value.StartsWith(pieces[0])) return false;
-        value = value[pieces[0].Length..];
+        return MatchesRemainder(value[pieces[0].Length..], pieces, 1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool MatchesRemainder(ReadOnlySpan<byte> value, byte[][] pieces, int first)
+    {
         if (!value.EndsWith(pieces[^1])) return false;
         // Reserve the anchored suffix before searching the middle. Each
         // earliest match leaves maximal room for later, nonoverlapping runs.
         value = value[..^pieces[^1].Length];
-        for (int i = 1; i < pieces.Length - 1; i++)
+        for (int i = first; i < pieces.Length - 1; i++)
         {
             int found = value.IndexOf(pieces[i]);
             if (found < 0) return false;

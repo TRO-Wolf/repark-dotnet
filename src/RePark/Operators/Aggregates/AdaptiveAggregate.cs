@@ -25,7 +25,10 @@ internal static partial class RelationalOps
         bool checkReuse = fixedGroups && options.BatchSize >= 1024 && options.MaxStateRows >= 1024;
         bool checkRuns = (workers > 1 || checkReuse) &&
             PartialAggregateCapacity(input, keys, metrics, options, memory.AvailableBytes) > 0;
-        using var sample = checkRuns || checkReuse ? new AggregateInputSample(input, ct) : null;
+        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
+        bool checkComposite = adjacent && options.BatchSize >= 1024 && options.MaxStateRows is >= 4096 and < 1_048_576 &&
+            memory.AvailableBytes >= 32L << 20;
+        using var sample = checkRuns || checkReuse || checkComposite ? new AggregateInputSample(input, ct) : null;
         if (sample is not null) input = sample.Input;
         var first = sample?.First;
         if (first is not null && checkRuns && HasPartialAggregateRuns(first, keys[0], metrics, ct))
@@ -33,11 +36,14 @@ internal static partial class RelationalOps
             workers = 1;
             checkReuse = false;
         }
-        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
-        // Wide composite groups otherwise copy repeated payloads into ordered overflow.
-        // Leave at least 15/16 of the row cap and 3/4 of available memory for spill fallback.
-        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / 16);
-        long allowance = adjacent && memory.AvailableBytes >= 64L << 20
+        // Repeated wide keys would otherwise copy entire runs into
+        // ordered overflow. Keep at least two thirds of the row cap
+        // and three quarters of the byte budget for other operators.
+        bool repeated = checkComposite && first is not null &&
+            memory.AvailableBytes >= 32L << 20 && HasRepeatedCompositeKeys(first, keys, ct);
+        int divisor = !repeated ? 16 : keys.Length >= 5 ? 3 : 4;
+        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / divisor);
+        long allowance = repeated || adjacent && memory.AvailableBytes >= 64L << 20
             ? Math.Min(48L << 20, memory.AvailableBytes / 4)
             : Math.Min(8L << 20, memory.AvailableBytes / 16);
         // Leave headroom for every resident decimal sum to widen. The
@@ -70,7 +76,7 @@ internal static partial class RelationalOps
                 memory.TryReserve(overhead + perShard * workers * worstCase))
             {
                 foreach (var batch in ParallelAggregate(input, keys[0], metrics, output, options,
-                    perShard, block, worstCase - groupBytes, ordered, ct))
+                    perShard, block, worstCase - groupBytes, perShard * workers > standard, ordered, ct))
                     yield return batch;
                 yield break;
             }
@@ -84,24 +90,45 @@ internal static partial class RelationalOps
         int window = (int)Math.Min(Math.Min(options.BatchSize, 4096), allowance / 16);
         long scratch = 24L + sizeof(int) * window;
         memory.Reserve(scratch);
-        var indices = new int[window];
         allowance -= scratch;
+        const int words = 1024;
+        ulong[]? leading = null;
         var compact = options.CompactStringGroups
             ? CompactStringGroupCache.TryCreate(input.Schema, keys, memory, ref allowance)
             : null;
-        var groups = new Dictionary<GroupKey, Accumulator[]>();
+        var labels = options.CompactStringGroups && keys.Length == 2 &&
+            input.Schema[keys[0]].DataType is StringType && input.Schema[keys[1]].DataType is Int32Type or Int64Type
+            ? new TextIntegerGroups() : null;
+        var groups = new Dictionary<GroupKey, Accumulator[]>(labels);
+        var lookup = labels is null ? default : groups.GetAlternateLookup<TextIntegerGroups.Probe>();
         var pairGroups = options.BatchDecimalExpressions && keys.Length == 2 &&
             metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
             input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
             input.Schema[keys[1]].DataType is Int32Type or Int64Type
             ? new Dictionary<DecimalPairKey, Accumulator[]>() : null;
+        // Repeated integer and date keys can share a lookup without changing
+        // the admission budget or the window boundaries for spilled rows.
+        bool dateRuns = options.BatchDecimalExpressions && keys.Length > 1 &&
+            metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
+            SupportsDateRuns(input.Schema, keys);
+        bool compositeRuns = adjacent || dateRuns;
         bool frozen = false;
         long minimum = long.MaxValue, maximum = long.MinValue;
         long rows = 0, overflow = 0, boundRows = 0;
 
         var remainder = new Relation(input.Schema, SelectOverflow);
         var limits = options with { MaxStateRows = options.MaxStateRows - capacity };
-        foreach (var batch in ordered(remainder, limits, ct)) yield return batch;
+        // The pair sorter already reads both keys and the coefficient.
+        // Route resident hits there so misses need no separate Arrow gather.
+        if (pairGroups is not null && keys is [0, 1] && metrics[0].Input == 2 &&
+            limits.MaxStateRows >= 64 && memory.AvailableBytes - allowance >= 1 << 20)
+        {
+            var runs = new DecimalGroupRuns(input, output, limits, ct);
+            foreach (var batch in runs.Read(AddResident)) yield return batch;
+            resources.RecordAggregation(pairGroups.Count, rows, overflow, 0);
+        }
+        else
+            foreach (var batch in ordered(remainder, limits, ct)) yield return batch;
 
         var resident = pairGroups is null
             ? EmitGroups(groups, keys.Length, metrics, output, options.BatchSize, ct)
@@ -109,8 +136,29 @@ internal static partial class RelationalOps
         foreach (var batch in resident)
             yield return batch;
 
+        Accumulator[]? FindPair(DecimalPairKey key)
+        {
+            if (pairGroups!.TryGetValue(key, out var state) || frozen) return state;
+            state = Admit(pairGroups.Count, key.PayloadBytes);
+            if (state is not null) pairGroups.Add(key, state);
+            return state;
+        }
+
+        bool AddResident(DecimalPairKey key, RecordBatch batch, int row)
+        {
+            if (FindPair(key) is not { } state)
+            {
+                overflow++;
+                return false;
+            }
+            AddGroupRun(state, metrics, batch, row, row + 1, ct, memory, options.FuseMultiAggregate);
+            rows++;
+            return true;
+        }
+
         IEnumerable<RecordBatch> SelectOverflow(CancellationToken token)
         {
+            var indices = new int[window];
             foreach (var batch in input.Read(token))
             {
                 using var owner = new BatchOwner(batch);
@@ -127,9 +175,24 @@ internal static partial class RelationalOps
                         Int64Array a => OutsideRange(a.Values, minimum, maximum, token),
                         _ => false
                     };
-                var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
+                if (outside && checkRuns && metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }])
+                {
+                    // No row can revisit the frozen table. Forward contiguous
+                    // windows and let the partial reducer find the runs once.
+                    for (int start = 0; start < batch.Length;)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int size = Math.Min(window, batch.Length - start);
+                        overflow += size;
+                        yield return owner.Slice(start, size);
+                        start += size;
+                    }
+                    continue;
+                }
+                var firstString = compact is null && labels is null ? null : (StringArray)batch.Column(keys[0]);
+                var numbers = labels is null ? null : batch.Column(keys[1]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
-                var firstInteger = pairGroups is null ? null : batch.Column(keys[0]);
+                var firstInteger = pairGroups is null && !repeated ? null : batch.Column(keys[0]);
                 var secondInteger = pairGroups is null ? null : batch.Column(keys[1]);
                 int prefix = compact is not null && !frozen && groups.Count != 0 &&
                     metrics.Length >= 2 && options.FuseMultiAggregate && options.BatchDecimalExpressions
@@ -139,7 +202,8 @@ internal static partial class RelationalOps
                 for (int row = prefix; row < batch.Length;)
                 {
                     if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                    int end = adjacent ? CompositeRunEnd(batch, keys, row) : GroupRunEnd(singleKey, row, token);
+                    int end = compositeRuns ? CompositeRunEnd(batch, keys, row, dateRuns)
+                        : GroupRunEnd(singleKey, row, token);
                     var compactKey = default(CompactStringGroupCache.Key);
                     bool cacheable = compact is not null &&
                         CompactStringGroupCache.TryRead(firstString!, secondString, row, out compactKey);
@@ -147,13 +211,11 @@ internal static partial class RelationalOps
                     if (pairGroups is not null)
                     {
                         var key = new DecimalPairKey(IntegerKey(firstInteger!, row), IntegerKey(secondInteger!, row));
-                        if (!pairGroups.TryGetValue(key, out state) && !frozen)
-                        {
-                            state = Admit(pairGroups.Count, key.PayloadBytes);
-                            if (state is not null) pairGroups.Add(key, state);
-                        }
+                        state = FindPair(key);
                     }
-                    else if (!outside && (!cacheable || !compact!.TryGet(compactKey, out state)))
+                    else if (!outside && !(frozen && leading is not null && Missing(firstInteger!, row, leading)) &&
+                        (!cacheable || !compact!.TryGet(compactKey, out state)) &&
+                        (labels is null || !labels.TryResolve(lookup, firstString!, numbers!, row, frozen, out state)))
                     {
                         var key = GroupKey.Read(batch, row, keys);
                         if (!groups.TryGetValue(key, out state) && !frozen)
@@ -183,7 +245,7 @@ internal static partial class RelationalOps
                     {
                         overflow += end - row;
                         // Keep the original overflow windows for composite keys.
-                        if (end - row >= window && !adjacent)
+                        if (end - row >= window && !compositeRuns)
                         {
                             if (pending > 0) yield return Flush();
                             yield return owner.Slice(row, end - row);
@@ -213,6 +275,16 @@ internal static partial class RelationalOps
             }
             resources.RecordAggregation(pairGroups?.Count ?? groups.Count, rows, overflow, boundRows);
             if (compact is not null) resources.RecordCompactStringGroups(compact.Hits, compact.Misses);
+            if (labels is not null) resources.RecordTextIntegerGroups(labels.Hits, labels.Misses);
+        }
+
+        static int Word(long id) => (int)((id >> 6) & (words - 1));
+
+        static bool Missing(IArrowArray column, int row, ulong[] filter)
+        {
+            if (column.IsNull(row)) return false;
+            long id = column is Int32Array ints ? ints.Values[row] : ((Int64Array)column).Values[row];
+            return (filter[Word(id)] & (1UL << (int)(id & 63))) == 0;
         }
 
         Accumulator[]? Admit(int count, long payload)
@@ -220,12 +292,39 @@ internal static partial class RelationalOps
             if (count == capacity || worstCase + payload > allowance || worstCase + payload > memory.AvailableBytes)
             {
                 frozen = true;
+                // Only a frozen table can prove a miss. Build the filter once
+                // from its final keys so all-resident queries pay no bitmap
+                // cost and variable-length keys get their full allowance.
+                const long filterBytes = 24L + words * sizeof(ulong);
+                if (repeated && count > 0 && allowance >= filterBytes &&
+                    filterBytes <= memory.AvailableBytes / 16 && memory.TryReserve(filterBytes))
+                {
+                    leading = new ulong[words];
+                    int scanned = 0;
+                    foreach (var key in groups.Keys)
+                    {
+                        if ((scanned++ & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        if (key[0] is not { } id) continue;
+                        long bits = id is int i ? i : (long)id;
+                        leading[Word(bits)] |= 1UL << (int)(bits & 63);
+                    }
+                }
                 return null;
             }
             memory.Reserve(groupBytes + payload);
             allowance -= worstCase + payload;
             return new Accumulator[metrics.Length];
         }
+    }
+
+    private static bool HasRepeatedCompositeKeys(RecordBatch batch, int[] keys, CancellationToken ct)
+    {
+        int rows = Math.Min(batch.Length, 1024);
+        if (rows < 64) return false;
+        ct.ThrowIfCancellationRequested();
+        int runs = 0;
+        for (int i = 0; i < rows; i = CompositeRunEnd(batch, keys, i)) runs++;
+        return 3 * runs <= 2 * rows;
     }
 
     private static bool OutsideRange<T>(ReadOnlySpan<T> values, T minimum, T maximum, CancellationToken token)

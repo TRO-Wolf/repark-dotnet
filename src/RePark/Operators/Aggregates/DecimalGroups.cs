@@ -20,7 +20,13 @@ internal static partial class RelationalOps
     // fast-path array for bounded integer domains) before updating state.
     private sealed class DecimalStates(ResourceAccount memory, EngineOptions options) : IDisposable
     {
-        internal readonly PooledPages<DecimalGroup> Groups = new();
+        // A serial worker can exhaust the shared pool's per-core bucket on
+        // every high-cardinality query. Only rent the fixed page size here.
+        // Retain at most 8 MiB of page payload across all decimal aggregates.
+        private static readonly ArrayPool<DecimalGroup> Pages = ArrayPool<DecimalGroup>.Create(
+            PooledPages<DecimalGroup>.PageSize,
+            (8 << 20) / (PooledPages<DecimalGroup>.PageSize * Unsafe.SizeOf<DecimalGroup>()));
+        internal readonly PooledPages<DecimalGroup> Groups = new(Pages);
         private Dictionary<long, int>? index;
         private int[]? dense;
         private long denseBase;

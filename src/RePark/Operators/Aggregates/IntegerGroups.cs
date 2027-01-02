@@ -214,16 +214,23 @@ internal static partial class RelationalOps
                     }
                 }
             }
-            // Downstream operators share the budget while consuming the output.
-            states.ReleaseDense();
-            for (int start = 0; start < states.Groups.Count;)
-            {
-                ct.ThrowIfCancellationRequested();
-                int size = Math.Min(options.BatchSize, states.Groups.Count - start);
-                yield return BatchViews.Build(schema, size, column =>
-                    IntegerGroupColumn(states, schema, metrics, column, start, size, ct));
-                start += size;
-            }
+            foreach (var batch in EmitIntegerGroups(states, schema, metrics, options, ct))
+                yield return batch;
+        }
+    }
+
+    private static IEnumerable<RecordBatch> EmitIntegerGroups(IntegerReductionStates states, Schema schema,
+        Metric[] metrics, EngineOptions options, CancellationToken ct)
+    {
+        // Downstream operators share the budget while consuming the output.
+        states.ReleaseDense();
+        for (int start = 0; start < states.Groups.Count;)
+        {
+            ct.ThrowIfCancellationRequested();
+            int size = Math.Min(options.BatchSize, states.Groups.Count - start);
+            yield return BatchViews.Build(schema, size, column =>
+                IntegerGroupColumn(states, schema, metrics, column, start, size, ct));
+            start += size;
         }
     }
 

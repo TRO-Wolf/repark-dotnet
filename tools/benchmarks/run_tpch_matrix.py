@@ -38,6 +38,8 @@ def check_input_buffer(artifact: object, side: object, label: str) -> None:
     """Validate every client before allowing this one configuration difference across builds."""
     if side not in (None, "a", "b"):
         raise ValueError("Invalid buffer_parquet_input side")
+    if not label or label[0] not in ("a", "b"):
+        raise ValueError(f"Invalid matrix leg label {label!r}")
     if _object(artifact, "artifact").get("buffer_parquet_input", False) is not (side == label[0]):
         raise ValueError(f"Unexpected buffer_parquet_input for {label}")
 
@@ -59,12 +61,15 @@ class Workload:
     scale_factor: float = 0.1
     queries: tuple[int, ...] = ALL_QUERIES
     batch_size: int = 8192
+    schema_timings: bool = False
 
     def __post_init__(self) -> None:
-        if not 0.001 <= self.scale_factor <= 1:
+        if isinstance(self.scale_factor, bool) or not 0.001 <= self.scale_factor <= 1:
             raise ValueError("scale-factor must be between 0.001 and 1")
         if type(self.batch_size) is not int or not 1 <= self.batch_size <= 2**31 - 1:
             raise ValueError("batch-size must be a positive 32-bit integer")
+        if type(self.schema_timings) is not bool:
+            raise ValueError("schema-timings must be a boolean")
         selected = set(self.queries)
         if not selected or len(selected) != len(self.queries) or selected.difference(ALL_QUERIES):
             raise ValueError("select unique query numbers from 1 through 22")
@@ -77,6 +82,7 @@ class Workload:
             ",".join(map(str, self.queries)),
             "--batch-size",
             str(self.batch_size),
+            *(["--schema-timings"] if self.schema_timings else []),
         ]
 
 
@@ -86,6 +92,11 @@ class Mode:
     clients: int = 1
     spill: Literal["off", "default", "bounded"] = "off"
     readers: int | None = None
+    duckdb_threads: int | None = None
+
+    @property
+    def reference_threads(self) -> int:
+        return self.threads if self.duckdb_threads is None else self.duckdb_threads
 
     @property
     def parquet_parallelism(self) -> int:
@@ -108,7 +119,7 @@ class Mode:
             "--execution-parallelism",
             size,
             "--duckdb-threads",
-            size,
+            str(self.reference_threads),
             *limits,
         ]
 
@@ -147,6 +158,8 @@ def check_plan(
     """Reject a uniformly wrong mode even if every client agrees."""
     if not isinstance(artifact, dict):
         raise ValueError("Expected a TPC-H report")
+    if artifact.get("schema_timings", False) is not workload.schema_timings:
+        raise ValueError("Unexpected schema_timings in benchmark report")
     batch_size = artifact.get("batch_size", 8192)
     if type(batch_size) is not int or batch_size != workload.batch_size:
         raise ValueError("Unexpected batch_size in benchmark report")
@@ -164,7 +177,7 @@ def check_plan(
         "scale_factor": workload.scale_factor,
         "execution_parallelism": mode.threads,
         "parquet_parallelism": mode.parquet_parallelism,
-        "duckdb_threads": mode.threads,
+        "duckdb_threads": mode.reference_threads,
         "repark_dotnet_limits": {
             "spill_enabled": mode.spill != "off",
             "max_memory_bytes": (64 if mode.spill == "bounded" else 256) << 20,
@@ -246,6 +259,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
         mode = replace(mode, threads=args.execution_parallelism)
     if args.parquet_parallelism is not None:
         mode = replace(mode, readers=args.parquet_parallelism)
+    if args.duckdb_threads is not None:
+        mode = replace(mode, duckdb_threads=args.duckdb_threads)
     if args.clients is not None:
         mode = replace(mode, clients=args.clients)
     if args.spill is not None:
@@ -255,6 +270,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
         raise ValueError("Requested CPU outside process affinity")
     if os.environ.get("REPARK_CLI") or os.environ.get("QENGINE_CLI"):
         raise ValueError("Unset REPARK_CLI and QENGINE_CLI to use the installed workers")
+    if args.expect_added_capability is not None:
+        _text(args.expect_added_capability, "expect_added_capability")
     # Preserve virtualenv symlinks. Resolving an interpreter symlink can
     # silently switch both clients back to the system installation.
     builds = {"a": args.baseline.absolute(), "b": args.candidate.absolute()}
@@ -333,6 +350,7 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
             return Interval(start, perf_counter() - origin)
 
     reference: object | None = None
+    candidate_reference: object | None = None
     for label in ORDER:
         with tempfile.TemporaryDirectory(prefix=f"sync-{label}-", dir=root) as directory:
             synchronize = Path(directory) if args.synchronize_clients else None
@@ -356,6 +374,11 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
                 reference = artifact
             check_plan(artifact, mode, args.runs, args.warm_repeats, workload, args.profile_repeats)
             check_matrix_client(reference, artifact, label, buffered, args.expect_added_capability)
+            if label.startswith("b"):
+                if candidate_reference is None:
+                    candidate_reference = artifact
+                else:
+                    compare_artifacts(candidate_reference, artifact)
         if args.synchronize_clients:
             evidence = synchronized_evidence(artifacts)
             (root / f"{label}-memory.json").write_text(json.dumps(evidence, indent=2, allow_nan=False))
@@ -384,6 +407,9 @@ def main() -> None:
     parser.add_argument(
         "--parquet-parallelism", type=int, choices=range(1, 9), help="Readers per client, independently of CPUs"
     )
+    parser.add_argument(
+        "--duckdb-threads", type=int, choices=range(1, 9), help="DuckDB threads per client, matching lanes by default"
+    )
     parser.add_argument("--clients", type=int, choices=range(1, 9), help="Independent local clients")
     parser.add_argument(
         "--buffer-parquet-input",
@@ -406,15 +432,20 @@ def main() -> None:
     parser.add_argument("--profile-repeats", type=int, choices=range(1, 129), default=1)
     parser.add_argument("--scale-factor", type=float, default=0.1, help="TPC-H scale from 0.001 to 1 (default 0.1)")
     parser.add_argument("--batch-size", type=int, default=8192, help="RePark .NET logical rows per batch")
+    parser.add_argument(
+        "--schema-timings", action="store_true", help="Time Arrow schema arrival separately from the first batch"
+    )
     parser.add_argument("--queries", help="Ordered comma-separated query numbers (default all 22)")
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:
         parser.error("--runs and --warm-repeats must be positive")
+    if args.expect_added_capability is not None and not args.expect_added_capability:
+        parser.error("--expect-added-capability must be a nonempty string")
     if not math.isfinite(args.synchronize_timeout) or not 0 < args.synchronize_timeout <= 3600:
         parser.error("--synchronize-timeout must be finite and between 0 and 3600 seconds")
     try:
         queries = tuple(map(int, args.queries.split(","))) if args.queries is not None else ALL_QUERIES
-        workload = Workload(args.scale_factor, queries, args.batch_size)
+        workload = Workload(args.scale_factor, queries, args.batch_size, schema_timings=args.schema_timings)
     except ValueError as exc:
         parser.error(str(exc))
     run(args, workload)

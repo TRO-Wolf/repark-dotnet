@@ -54,20 +54,15 @@ internal static partial class RelationalOps
                         continue;
                     }
                     using var owner = new BatchOwner(batch);
-                    var column = batch.Column(0);
-                    for (int i = 0; i < batch.Length; i++)
-                    {
-                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                        if (IntegerKey(column, i) is not long value || keys.TryAdd(value, token)) continue;
+                    int first = keys.AddPrefix(batch.Column(0), token);
+                    if (first == batch.Length) continue;
 
-                        Spilled = true;
-                        filterAttempted = true;
-                        if (createFilter) Filter = JoinRuntimeFilter.TryCreate(options, keys.Count);
-                        foreach (var page in KeyPages(keys, token)) yield return page;
-                        keys.Dispose();
-                        yield return owner.Slice(i, batch.Length - i);
-                        break;
-                    }
+                    Spilled = true;
+                    filterAttempted = true;
+                    if (createFilter) Filter = JoinRuntimeFilter.TryCreate(options, keys.Count);
+                    foreach (var page in KeyPages(keys, token)) yield return page;
+                    keys.Dispose();
+                    yield return owner.Slice(first, batch.Length - first);
                 }
             }
         }

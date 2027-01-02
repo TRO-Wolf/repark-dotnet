@@ -1748,7 +1748,7 @@ def run_qualification(
     thread.start()
 
     try:
-        with TemporaryDirectory(dir="/tmp", prefix="aq-") as tmp:
+        with TemporaryDirectory(prefix="aq-") as tmp:
             root = Path(tmp)
             scratch = root / "scratch"
             scratch.mkdir()
@@ -2423,7 +2423,7 @@ def run_fault_and_scale_qualification() -> dict[str, Any]:
     thread.start()
 
     try:
-        with TemporaryDirectory(dir="/tmp", prefix="aq-w7-") as tmp:
+        with TemporaryDirectory(prefix="aq-w7-") as tmp:
             root = Path(tmp)
             scratch = root / "scratch"
             scratch.mkdir()
@@ -2707,7 +2707,7 @@ def run_strict_aws_wire_qualification() -> dict[str, Any]:
     thread_b.start()
 
     try:
-        with TemporaryDirectory(dir="/tmp", prefix="aq-w5-") as tmp:
+        with TemporaryDirectory(prefix="aq-w5-") as tmp:
             root = Path(tmp)
             scratch = root / "scratch"
             scratch.mkdir()

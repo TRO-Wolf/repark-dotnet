@@ -32,6 +32,12 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ParquetLateMaterializedValues { get; init; }
     /// <summary>Physical payload row values bypassed by native Skip or an unread suffix.</summary>
     public long ParquetLateSkippedValues { get; init; }
+    /// <summary>Successful native payload ReadBatch calls, excluding the predicate reader.</summary>
+    public long ParquetLateReadCalls { get; init; }
+    /// <summary>Successful native payload Skip calls, excluding unread suffixes.</summary>
+    public long ParquetLateSkipCalls { get; init; }
+    /// <summary>Payload positions returned by ReadBatch, including nulls and gaps between matches.</summary>
+    public long ParquetLateDecodedValues { get; init; }
     /// <summary>Decisions for in-memory inner joins that began execution.</summary>
     public IReadOnlyList<JoinDecision> JoinDecisions { get; init; } = [];
     public IReadOnlyList<JoinDecision> SpillJoinDecisions { get; init; } = [];
@@ -47,6 +53,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ArrowJoinPartitionRows { get; init; }
     public long CountedReplayBuildRows { get; init; }
     public long IndexedJoinBuildRows { get; init; }
+    public long StridedJoinBuildRows { get; init; }
     public long ReusedJoinIndexRows { get; init; }
     public long PackedJoinProbeRows { get; init; }
     public long JoinProbeBatchesSaved { get; init; }
@@ -64,13 +71,18 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     /// <summary>Exact distinct groups checked before key-only output materialization.</summary>
     public long FilteredDistinctCountGroups { get; init; }
     public long FilteredDistinctCountRejectedGroups { get; init; }
+    public long DistinctCountProbeRejectedGroups { get; init; }
     public long BatchPredicateRows { get; init; }
     public long ParquetDecodeRuns { get; init; }
     public long ParquetDecodeGroups { get; init; }
-    /// <summary>Completed native Arrow pulls including end of stream, when profiling.</summary>
+    /// <summary>Completed decoder pulls including end of stream, when profiling.</summary>
     public long ParquetDecoderCalls { get; init; }
     public long ParquetDecoderBatches { get; init; }
     public long ParquetDecoderRows { get; init; }
+    /// <summary>Decoder rows read into pooled Arrow buffers for integer key ranges.</summary>
+    public long ParquetPairRows { get; init; }
+    /// <summary>Decoder rows read into pooled Arrow buffers for integer-backed decimal projections.</summary>
+    public long ParquetDecimalRows { get; init; }
     public int MaxParquetDecoderBatchRows { get; init; }
     /// <summary>Parallel decoder batches split by the driver into logical slices.</summary>
     public long ParquetSlicedParents { get; init; }
@@ -151,6 +163,10 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long PairDecimalCombinedRows { get; init; }
     public long CompactStringGroupHits { get; init; }
     public long CompactStringGroupMisses { get; init; }
+    /// <summary>Resident text and integer pairs resolved without constructing a managed key.</summary>
+    public long TextIntegerGroupHits { get; init; }
+    /// <summary>Eligible text and integer probes absent from the resident table.</summary>
+    public long TextIntegerGroupMisses { get; init; }
     public long AggregateResidentGroups { get; init; }
     public long AggregateResidentRows { get; init; }
     public long AggregateBoundInputRows { get; init; }
@@ -228,13 +244,14 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     private long integerJoinPartitionRows, arrowJoinPartitionRows, arrowJoinProbeRows;
     private long packedJoinProbeRows, joinProbeBatchesSaved, countedReplayBuildRows;
-    private long indexedJoinBuildRows, reusedJoinIndexRows;
+    private long indexedJoinBuildRows, stridedJoinBuildRows, reusedJoinIndexRows;
 
     internal void RecordCountedReplay(int rows) => countedReplayBuildRows += rows;
 
-    internal void RecordIndexedJoinBuild(int rows, bool reused)
+    internal void RecordIndexedJoinBuild(int rows, bool reused, bool strided = false)
     {
         indexedJoinBuildRows += rows;
+        if (strided) stridedJoinBuildRows += rows;
         if (reused) reusedJoinIndexRows += rows;
     }
 
@@ -405,10 +422,13 @@ internal sealed partial class QueryResources(EngineOptions options)
     private long distinctCountInputRows, distinctCountUniqueRows;
     private long filteredDistinctCountGroups, filteredDistinctCountRejectedGroups;
 
-    internal void RecordFilteredDistinctCount(long groups, long rejected)
+    private long distinctCountProbeRejectedGroups;
+
+    internal void RecordFilteredDistinctCount(long groups, long rejected, long probeRejected = 0)
     {
         filteredDistinctCountGroups += groups;
         filteredDistinctCountRejectedGroups += rejected;
+        distinctCountProbeRejectedGroups += probeRejected;
     }
 
     internal void RecordAdjustedProduct(int rows, bool reused)
@@ -423,6 +443,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal void RecordPairDecimalCombined(int rows) => pairDecimalCombinedRows += rows;
     internal void RecordPairDecimalGroups(int rows) => pairDecimalGroupRows += rows;
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
+    private long textIntegerGroupHits, textIntegerGroupMisses;
 
     internal long AvailableMemoryBytes => memory.Available;
     private long presortedRunRows;
@@ -435,6 +456,12 @@ internal sealed partial class QueryResources(EngineOptions options)
     {
         distinctCountInputRows += inputRows;
         distinctCountUniqueRows += distinctRows;
+    }
+
+    internal void RecordTextIntegerGroups(long hits, long misses)
+    {
+        textIntegerGroupHits += hits;
+        textIntegerGroupMisses += misses;
     }
 
     internal void RecordCompactStringGroups(long hits, long misses)
@@ -483,13 +510,14 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     internal void RecordParquetSkip() => groupsSkipped++;
 
-    private long parquetLatePredicateRows, parquetLateMaterializedValues, parquetLateSkippedValues;
-    internal void RecordParquetLateRows(int rows, long values)
+    private long parquetLatePredicateRows, parquetLateMaterializedValues;
+    private ParquetPayloadProfile? payload;
+    internal ParquetPayloadProfile ParquetPayload => payload ??= new();
+    internal void RecordParquetLateRows(long rows, long values)
     {
         parquetLatePredicateRows += rows;
         parquetLateMaterializedValues += values;
     }
-    internal void RecordParquetLateSkip(long values) => parquetLateSkippedValues += values;
     internal void RecordParquetChunks(int columns) => chunksRead += columns;
 
     internal void RecordArrowScan() => arrowScans++;
@@ -516,7 +544,10 @@ internal sealed partial class QueryResources(EngineOptions options)
         MaxParquetInputReadBytes = ParquetDecoder?.MaxInputReadBytes ?? 0,
         ParquetLatePredicateRows = parquetLatePredicateRows,
         ParquetLateMaterializedValues = parquetLateMaterializedValues,
-        ParquetLateSkippedValues = parquetLateSkippedValues,
+        ParquetLateSkippedValues = payload?.SkippedValues ?? 0,
+        ParquetLateReadCalls = payload?.ReadCalls ?? 0,
+        ParquetLateSkipCalls = payload?.SkipCalls ?? 0,
+        ParquetLateDecodedValues = payload?.DecodedValues ?? 0,
         JoinDecisions = joinDecisions?.ToArray() ?? [],
         SpillJoinDecisions = spillJoinDecisions?.ToArray() ?? [],
         JoinOrders = joinOrders?.ToArray() ?? [],
@@ -531,6 +562,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
         CountedReplayBuildRows = countedReplayBuildRows,
         IndexedJoinBuildRows = indexedJoinBuildRows,
+        StridedJoinBuildRows = stridedJoinBuildRows,
         ReusedJoinIndexRows = reusedJoinIndexRows,
         PackedJoinProbeRows = packedJoinProbeRows,
         JoinProbeBatchesSaved = joinProbeBatchesSaved,
@@ -546,12 +578,15 @@ internal sealed partial class QueryResources(EngineOptions options)
         DistinctCountUniqueRows = distinctCountUniqueRows,
         FilteredDistinctCountGroups = filteredDistinctCountGroups,
         FilteredDistinctCountRejectedGroups = filteredDistinctCountRejectedGroups,
+        DistinctCountProbeRejectedGroups = distinctCountProbeRejectedGroups,
         BatchPredicateRows = batchPredicateRows,
         ParquetDecodeRuns = parquetDecodeRuns,
         ParquetDecodeGroups = parquetDecodeGroups,
         ParquetDecoderCalls = ParquetDecoder?.Calls ?? 0,
         ParquetDecoderBatches = ParquetDecoder?.Batches ?? 0,
         ParquetDecoderRows = ParquetDecoder?.Rows ?? 0,
+        ParquetPairRows = ParquetDecoder?.PairRows ?? 0,
+        ParquetDecimalRows = ParquetDecoder?.DecimalRows ?? 0,
         MaxParquetDecoderBatchRows = ParquetDecoder?.MaxBatchRows ?? 0,
         ParquetSlicedParents = ParquetParents?.Batches ?? 0,
         PeakParquetSlicedParents = ParquetParents?.PeakCount ?? 0,
@@ -617,6 +652,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         PairDecimalCombinedRows = pairDecimalCombinedRows,
         CompactStringGroupHits = compactStringGroupHits,
         CompactStringGroupMisses = compactStringGroupMisses,
+        TextIntegerGroupHits = textIntegerGroupHits,
+        TextIntegerGroupMisses = textIntegerGroupMisses,
         AggregateResidentGroups = residentGroups,
         AggregateResidentRows = residentRows,
         AggregateBoundInputRows = boundInputRows,

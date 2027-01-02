@@ -13,13 +13,19 @@ internal static partial class RelationalOps
             options.MaxStateRows >= 4096 && memory.AvailableBytes >= 4L << 20 &&
             schema.FieldsList.All(f => ArrowValues.IsSupported(f.DataType) && f.DataType is not NullType);
 
-        internal void StagePackedProbe(Relation input, int[] keys, JoinRuntimeFilter? filter, CancellationToken ct)
+        // Return true only when direct text staging handled every nonempty batch.
+        internal bool StagePackedProbe(Relation input, int[] keys, JoinRuntimeFilter? filter, CancellationToken ct,
+            bool dateLookup)
         {
             using var retained = QueryResources.Current.MemoryAccount("Join probe packing");
             int limit = Math.Min(4096, Math.Min(options.BatchSize, options.MaxStateRows / 8));
             var pending = new List<RecordBatch>();
             var tracker = new RetainedSize.BatchTracker();
             int rows = 0;
+            // Stage date lookup probes across input boundaries while a
+            // bounded short-string buffer is available. Avoid concatenating
+            // batches only to split them by partition again.
+            bool direct = dateLookup && schema.FieldsList.Any(f => f.DataType is StringType);
             try
             {
                 foreach (var batch in input.Read(ct))
@@ -29,6 +35,30 @@ internal static partial class RelationalOps
                     {
                         ct.ThrowIfCancellationRequested();
                         if (batch.Length == 0) continue;
+                        if (direct)
+                        {
+                            if (!fixedChecked)
+                            {
+                                fixedChecked = true;
+                                fixedBuffers = FixedPartitionBuffers.TryCreate(schema, keys, Count, options,
+                                    memory.HeldBytes + memory.AvailableBytes, allowText: true);
+                            }
+                            if (fixedBuffers is { } buffers)
+                            {
+                                if (buffers.CanStage(batch, ct))
+                                {
+                                    StageArrow(batch, 0, keys, false, filter, ct);
+                                    continue;
+                                }
+
+                                // Finish all prior rows before the oversized
+                                // batch enters the general packing path.
+                                buffers.FlushAll(writers, files, ct);
+                                buffers.Dispose();
+                                fixedBuffers = null;
+                            }
+                            direct = false;
+                        }
                         if (batch.Length > limit - rows) Drain();
                         if (batch.Length <= limit / 2 && TryRetain(batch))
                         {
@@ -47,6 +77,7 @@ internal static partial class RelationalOps
                 }
                 Drain();
                 CompleteRuns(ct);
+                return direct && fixedChecked;
             }
             finally { Release(); }
 

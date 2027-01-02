@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -9,17 +10,27 @@ internal static partial class RelationalOps
     {
         // Each immutable Arrow stream carries its own physical schema. Inspect all
         // values before narrowing either column. Runs need not agree on width.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private Schema RunSchema(Pair[] buffer, int count)
         {
             var source = input.Schema;
             if (!options.NarrowPairSpill) return source;
             bool key = source[first].DataType is Int64Type;
             bool value = source[1 - first].DataType is Int64Type;
-            for (int i = 0; i < count && (key || value); i++)
+            // Bias the signed Int32 range to [0, uint.MaxValue]. Any
+            // outlier sets a high bit, including values below int.MinValue.
+            ulong keyBits = 0, valueBits = 0;
+            for (int start = 0; start < count && (key || value);)
             {
-                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (buffer[i].Key is < int.MinValue or > int.MaxValue) key = false;
-                if (buffer[i].Value is < int.MinValue or > int.MaxValue) value = false;
+                token.ThrowIfCancellationRequested();
+                int end = start + Math.Min(1024, count - start);
+                for (; start < end; start++)
+                {
+                    keyBits |= buffer[start].KeyOffset;
+                    valueBits |= buffer[start].ValueOffset;
+                }
+                key &= keyBits <= uint.MaxValue;
+                value &= valueBits <= uint.MaxValue;
             }
             if (!key && !value) return source;
             var fields = source.FieldsList.ToArray();

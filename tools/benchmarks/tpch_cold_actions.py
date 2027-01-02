@@ -281,6 +281,7 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
     threads: list[dict[str, object]] = []
     voluntary_changes: list[int] = []
     involuntary_changes: list[int] = []
+    cpu_ticks: list[int] = []
     for tid in sorted(observed):
         counters = current[tid]
         changes: list[int | None] = []
@@ -294,6 +295,16 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
                     raise ValueError("Thread context-switch counter decreased")
                 totals.append(change)
             changes.append(change)
+        # Use the identity-checked second stat read. A missing endpoint is
+        # unknown even if the context-switch counters were readable.
+        end_ticks = counters.cpu_ticks
+        start_ticks = 0 if fresh else prior[tid].cpu_ticks
+        elapsed_ticks = None
+        if end_ticks is not None and start_ticks is not None:
+            elapsed_ticks = end_ticks - start_ticks
+            if elapsed_ticks < 0:
+                raise ValueError("Thread CPU counter decreased")
+            cpu_ticks.append(elapsed_ticks)
         wait = None
         final_wait = after.waits.get(tid)
         initial_wait = before.waits.get(tid)
@@ -317,6 +328,7 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
                 "thread_start_ticks": counters.start_ticks,
                 "voluntary_context_switches": changes[0],
                 "involuntary_context_switches": changes[1],
+                "cpu_seconds": None if elapsed_ticks is None else elapsed_ticks / ticks_per_second,
                 "runnable_wait_seconds_lower_bound": wait,
             }
         )
@@ -340,6 +352,9 @@ def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *,
             for row in threads
         ),
         "observed_threads": len(threads),
+        "cpu_threads": len(cpu_ticks),
+        "observed_cpu_seconds": sum(cpu_ticks) / ticks_per_second if cpu_ticks else None,
+        "cpu_resolution_seconds": 1 / ticks_per_second,
         "unmatched_before_thread_ids": sorted(prior.keys() - shared),
         "unmatched_after_thread_ids": [] if fresh else sorted(current.keys() - shared),
         "missing_after_thread_ids": (
@@ -600,11 +615,50 @@ def runtime_delta(
     }
 
 
+def worker_residency(counters: dict[str, object], proc: Path = Path("/proc")) -> dict[str, int]:
+    """Read process RSS after the timer and tie it to the final action counter snapshot."""
+    after = counters.get("after")
+    if not isinstance(after, dict):
+        raise ValueError("Missing worker counter boundary")
+    pid, start = after.get("pid"), after.get("process_start_ticks")
+    if type(pid) is not int or pid <= 0 or type(start) is not int or start < 0:
+        raise ValueError("Invalid worker identity")
+    root = proc / str(pid)
+    began = perf_counter_ns()
+    status = (root / "status").read_text()
+    _, verified = stat_counters((root / "stat").read_text())
+    ended = perf_counter_ns()
+    if verified != start:
+        raise ValueError("Worker identity changed during residency observation")
+    values: dict[str, int] = {}
+    for line in status.splitlines():
+        key, separator, text = line.partition(":")
+        if not separator or key not in ("VmRSS", "VmHWM"):
+            continue
+        parts = text.split()
+        if key in values or len(parts) != 2 or parts[1] != "kB" or not parts[0].isascii() or not parts[0].isdecimal():
+            raise ValueError(f"Malformed {key} in process status")
+        values[key] = int(parts[0]) * 1024
+    if len(values) != 2 or values["VmRSS"] <= 0 or values["VmHWM"] < values["VmRSS"]:
+        raise ValueError("Missing or inconsistent worker residency")
+    return {
+        "pid": pid,
+        "process_start_ticks": start,
+        "read_start_ns": began,
+        "read_end_ns": ended,
+        "resident_bytes": values["VmRSS"],
+        "process_peak_resident_bytes": values["VmHWM"],
+    }
+
+
 class QueryAction(TypedDict):
     start_ns: int
     first_pull_ns: int
     end_ns: int
     seconds: float
+    sql_seconds: NotRequired[float]
+    schema_seconds: NotRequired[float]
+    schema_to_first_pull_seconds: NotRequired[float]
     first_pull_seconds: float
     arrow_seconds: float
     python_seconds: float
@@ -612,6 +666,7 @@ class QueryAction(TypedDict):
     first_pull_counters: dict[str, object]
     action_counters: dict[str, object]
     worker_runtime_delta: NotRequired[RuntimeDelta]
+    residency: NotRequired[dict[str, int]]
 
 
 class RuntimeDiagnostic(TypedDict):
@@ -647,12 +702,15 @@ def parse_action(
 
 
 def query_action(
-    session: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool = False
+    session: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool = False, schema_timings: bool = False
 ) -> tuple[pa.Table, list[dict[str, object]], QueryAction]:
     before = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     started = perf_counter_ns()
     frame = session.sql(sql)
+    sql_at = perf_counter_ns() if schema_timings else None
     with frame.iter_batches() as stream:
+        # No observer requests or procfs reads between schema and first pull.
+        schema_at = perf_counter_ns() if schema_timings else None
         first = next(stream, None)
         first_at = perf_counter_ns()
         pulled = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
@@ -661,22 +719,23 @@ def query_action(
     rows = table.to_pylist()
     finished = perf_counter_ns()
     after = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
-    return (
-        table,
-        rows,
-        {
-            "start_ns": started,
-            "first_pull_ns": first_at,
-            "end_ns": finished,
-            "seconds": (finished - started) / 1_000_000_000,
-            "first_pull_seconds": (first_at - started) / 1_000_000_000,
-            "arrow_seconds": (arrow_at - started) / 1_000_000_000,
-            "python_seconds": (finished - arrow_at) / 1_000_000_000,
-            "included_observation_seconds": (pulled.read_end_ns - pulled.read_start_ns) / 1_000_000_000,
-            "first_pull_counters": counter_delta(before, pulled, ticks_per_second),
-            "action_counters": counter_delta(before, after, ticks_per_second),
-        },
-    )
+    action: QueryAction = {
+        "start_ns": started,
+        "first_pull_ns": first_at,
+        "end_ns": finished,
+        "seconds": (finished - started) / 1_000_000_000,
+        "first_pull_seconds": (first_at - started) / 1_000_000_000,
+        "arrow_seconds": (arrow_at - started) / 1_000_000_000,
+        "python_seconds": (finished - arrow_at) / 1_000_000_000,
+        "included_observation_seconds": (pulled.read_end_ns - pulled.read_start_ns) / 1_000_000_000,
+        "first_pull_counters": counter_delta(before, pulled, ticks_per_second),
+        "action_counters": counter_delta(before, after, ticks_per_second),
+    }
+    if sql_at is not None and schema_at is not None:
+        action["sql_seconds"] = (sql_at - started) / 1_000_000_000
+        action["schema_seconds"] = (schema_at - started) / 1_000_000_000
+        action["schema_to_first_pull_seconds"] = (first_at - schema_at) / 1_000_000_000
+    return table, rows, action
 
 
 class Controls(TypedDict, total=False):
@@ -759,7 +818,11 @@ def session_sample(
                     raise ValueError("Missing runtime baseline")
                 runtime_delta(baseline, next_baseline)
                 baseline = next_baseline
-            table, rows, action = query_action(session, workload.sql, ticks, thread_scheduler=args.thread_scheduler)
+            table, rows, action = query_action(
+                session, workload.sql, ticks, thread_scheduler=args.thread_scheduler, schema_timings=args.schema_timings
+            )
+            if args.worker_residency:
+                action["residency"] = worker_residency(action["action_counters"])
             if runtime_deltas:
                 if baseline is None:
                     raise ValueError("Missing runtime baseline")
@@ -777,6 +840,9 @@ def session_sample(
             pid = worker_pid(session)
             actions.append({"kind": "first_query" if index == 0 else "warm_query", **action})
         totals = runtime_totals(session, pid, args.timeout_seconds) if args.worker_totals else None
+        # Probe the same process only after all timing and counter observations.
+        expected_pool = getattr(args, "expect_arrow_pool", None)
+        observed_pool = tpch.worker_arrow_pool(session, expected_pool) if expected_pool else None
     if not args.no_spill and any(spill.iterdir()):
         raise ValueError("Spill directory is not empty after closing the diagnostic worker")
     if schema is None:
@@ -791,6 +857,8 @@ def session_sample(
         "remaining_spill_files": 0 if not args.no_spill else None,
         "verified": True,
     }
+    if observed_pool is not None:
+        result["observed_arrow_pool"] = observed_pool
     if diagnostic is not None:
         result["worker_runtime_diagnostic"] = diagnostic
     return result, schema
@@ -837,6 +905,11 @@ def main() -> None:
     parser.add_argument("--max-state-rows", type=int, default=tpch.STATE_ROWS)
     parser.add_argument("--max-spill-bytes", type=int, default=tpch.SPILL_BYTES)
     parser.add_argument("--no-spill", action="store_true")
+    parser.add_argument(
+        "--schema-timings",
+        action="store_true",
+        help="Time session.sql, Arrow schema arrival and the interval from schema to first batch or EOF.",
+    )
     parser.add_argument("--no-filter-distinct-count", action="store_true")
     parser.add_argument(
         "--pair-filter-distinct-count",
@@ -846,6 +919,11 @@ def main() -> None:
     )
     parser.add_argument("--no-typed-distinct-count", action="store_true")
     parser.add_argument("--no-fuse-distinct-count", action="store_true")
+    parser.add_argument(
+        "--worker-residency",
+        action="store_true",
+        help="Record current and lifetime peak worker RSS after each timed action using Linux procfs.",
+    )
     parser.add_argument(
         "--worker-totals",
         action="store_true",
@@ -860,8 +938,13 @@ def main() -> None:
     parser.add_argument(
         "--thread-scheduler",
         action="store_true",
-        help="Add per-thread context switches and separate born-between-snapshots CPU/coverage; "
+        help="Add per-thread CPU, context switches and separate born-between-snapshots coverage; "
         "runnable waits still require enabled schedstats.",
+    )
+    parser.add_argument(
+        "--expect-arrow-pool",
+        choices=("system", "mimalloc", "jemalloc"),
+        help="Verify the Arrow memory pool in each .NET worker after timing. Does not select the allocator.",
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -922,9 +1005,11 @@ def main() -> None:
         "configuration": {
             key: value
             for key, value in vars(args).items()
-            if key != "output" and (key != "pair_filter_distinct_count" or value)
+            if key != "output" and (key not in {"pair_filter_distinct_count", "expect_arrow_pool"} or value)
         },
         "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
+        "residency_scope": "Optional post-action status read outside the timer. VmRSS is current, VmHWM is the "
+        "process lifetime peak through sampling. Both are approximate and can include background activity.",
         "runtime_scope": "Optional process totals through dispatch of the final diagnostic request, including "
         "startup, any parse probes and all actions. No warmup or additional query.",
         "runtime_delta_scope": "Optional separate prestarted_runtime sessions retain the fresh and prestarted controls. "
@@ -937,6 +1022,8 @@ def main() -> None:
         "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
         "thread_scheduler_scope": "Optional lower bounds from the same enclosing snapshots. Fresh actions use "
         "surviving thread lifetimes; later actions include only matching thread identities at both boundaries. "
+        "Observed thread CPU uses verified stat ticks. Independent rounding and sequential reads can make the "
+        "sum differ from process CPU. Both describe overlapping work and must never be added together. "
         "Separate born_during_interval lifetimes require an unlisted, previously unidentified thread whose entire "
         "start-tick bin is strictly between before.boot_end_ns and after.boot_start_ns (CLOCK_BOOTTIME, SC_CLK_TCK). "
         "This assumes native Linux procfs and an unchanged observer time namespace: stat start ticks and the boot "
@@ -948,6 +1035,8 @@ def main() -> None:
         "Context-switch counts do not measure runnable wait or explain elapsed latency. Reads are sequential, "
         "not atomic. Extra first-pull reads are included in included_observation_seconds and total/Arrow time.",
         "timing_scope": "Instrumented same-interpreter sessions; imports and input generation excluded; OS caches shared. "
+        "Optional SQL and schema times are cumulative from the action start. "
+        "Schema to first pull measures only the interval after opening the Arrow stream. "
         "First pull includes startup in fresh mode and observes EOF for empty results. "
         "The first-pull snapshot is included in total/Arrow seconds. Startup parse includes initialization and parsing, "
         "not a separate worker-ready measurement. No later profiles are attributed to these actions.",

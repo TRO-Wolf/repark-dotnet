@@ -40,6 +40,10 @@ public sealed class SqlStringPredicateTests
     [InlineData("like", "%")]
     [InlineData("like", "%%")]
     [InlineData("like", "%special%requests%")]
+    [InlineData("like", "%special%requests")]
+    [InlineData("like", "%special%%requests%")]
+    [InlineData("like", "%aaa%aa")]
+    [InlineData("contains", "special")]
     [InlineData("like", "forest%")]
     [InlineData("like", "%a%aa")]
     [InlineData("like", "aa%aa")]
@@ -60,7 +64,9 @@ public sealed class SqlStringPredicateTests
     {
         string?[] corpus = ["", null, "a", "aa", "aaa", "aaaa", "aaaaa", "a%_", "a%", "\0", "a\nb",
             "🍎😀é", "🍎é", "🍎", "é", "é", "special requests", "requests special", "specialrequests",
-            "forest", "forest🍎", "a forest", "�", "SPEcial requests"];
+            "forest", "forest🍎", "a forest", "�", "SPEcial requests",
+            // The raw buffer contains a hit spanning three row boundaries.
+            "spe", "", null, "cial requests", "spe", "cialspecial requests", "special requests!"];
         var values = Enumerable.Range(0, 204).Select(i => corpus[i % corpus.Length]).ToArray();
         using var source = Input(values, values);
         using var slice = source.Slice(7, 193);

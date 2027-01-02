@@ -14,6 +14,7 @@ internal enum RequestMode { OneShot, Duplex, Worker }
 internal static partial class RequestDispatch
 {
     private const string PartitionAnalysisMetadata = "repark.partition.required_ordinals";
+    private static readonly JsonSerializerOptions PlanJsonOptions = new() { MaxDepth = 256 };
 
     public static async Task Execute(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
         Guid queryId, CancellationToken cancellation, CancellationTokenSource deadline, WorkerPlanCache? plans = null,
@@ -241,7 +242,8 @@ internal static partial class RequestDispatch
         using (mergeProfile?.Measure("plan-prepare"))
             compiled = plans is not null && action != "explain"
                 ? plans.Prepare(request, parquetSources, out reused)
-                : JsonSerializer.SerializeToElement(plan = PlanPreparation.Prepare(request, parquetSources));
+                : JsonSerializer.SerializeToElement(
+                    plan = PlanPreparation.Prepare(request, parquetSources), PlanJsonOptions);
         if (action == "streamingStateStep")
         {
             var streamingObj = request["streaming"] as JsonObject
@@ -332,6 +334,7 @@ internal static partial class RequestDispatch
                 metrics.S3ObjectBytes, metrics.S3FetchedBytes, metrics.S3GetRequests,
                 metrics.ParquetRowGroupsRead, metrics.ParquetRowGroupsSkipped, metrics.ParquetColumnChunksRead,
                 metrics.ParquetLatePredicateRows, metrics.ParquetLateMaterializedValues, metrics.ParquetLateSkippedValues,
+                metrics.ParquetLateReadCalls, metrics.ParquetLateSkipCalls, metrics.ParquetLateDecodedValues,
                 metrics.AggregateResidentGroups, metrics.AggregateResidentRows, metrics.AggregateOverflowRows,
                 metrics.AggregateBoundInputRows,
                 metrics.JoinOrders, metrics.JoinFilterProbeRows, metrics.JoinFilterRejectedRows, metrics.JoinFilterBytes,
@@ -339,15 +342,17 @@ internal static partial class RequestDispatch
                 metrics.BufferedInnerJoinRows,
                 metrics.ArrowJoinPartitionRows, metrics.IntegerJoinPartitionRows, metrics.ArrowJoinProbeRows,
                 metrics.PackedJoinProbeRows, metrics.JoinProbeBatchesSaved, metrics.IndexedJoinBuildRows,
-                metrics.ReusedJoinIndexRows, metrics.CountedReplayBuildRows,
+                metrics.ReusedJoinIndexRows, metrics.StridedJoinBuildRows, metrics.CountedReplayBuildRows,
                 metrics.PartialAggregationInputRows, metrics.PartialAggregationOutputRows,
                 metrics.OrderedPartialRows, metrics.FinalPartialRows, metrics.PartialOrderFallbacks,
                 metrics.JoinChainFilterRows, metrics.JoinChainFilterRejectedRows,
                 metrics.PresortedRunRows, metrics.IntegerPairSortRows,
                 metrics.DistinctCountInputRows, metrics.DistinctCountUniqueRows,
                 metrics.FilteredDistinctCountGroups, metrics.FilteredDistinctCountRejectedGroups,
+                metrics.DistinctCountProbeRejectedGroups,
                 metrics.ParquetDecodeRuns, metrics.ParquetDecodeGroups,
                 metrics.ParquetDecoderCalls, metrics.ParquetDecoderBatches, metrics.ParquetDecoderRows,
+                metrics.ParquetPairRows, metrics.ParquetDecimalRows,
                 metrics.MaxParquetInputBufferBytes,
                 metrics.ParquetInputProfiledReaders, metrics.ParquetInputReadCalls, metrics.ParquetInputReadBytes,
                 metrics.MaxParquetInputReadRequestBytes, metrics.MaxParquetInputReadBytes,
@@ -380,6 +385,7 @@ internal static partial class RequestDispatch
                 metrics.BatchDecimalRows, metrics.AdjustedProductRows, metrics.ReusedDecimalRows, metrics.PairDecimalGroupRows,
                 metrics.OrderedPairDecimalRows, metrics.PairDecimalCombinedRows,
                 metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
+                metrics.TextIntegerGroupHits, metrics.TextIntegerGroupMisses,
                 metrics.JoinDecisions, metrics.SpillJoinDecisions, metrics.MaxParquetReadersPerScan, metrics.ArrowScans, metrics.ArrowRowsRead, metrics.ArrowBatchesRead
             }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
             if (cacheBefore is not null && cacheAfter is not null)

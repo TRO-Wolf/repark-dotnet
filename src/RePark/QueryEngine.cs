@@ -69,7 +69,7 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Probe large integer join indexes with bounded parallel workers.</summary>
     public bool ParallelJoinProbe { get; init; } = true;
 
-    /// <summary>Share eligible integer and decimal reductions over one column.</summary>
+    /// <summary>Share eligible numeric reductions and count right-side matches directly in grouped left joins.</summary>
     public bool FuseMultiAggregate { get; init; } = true;
 
     /// <summary>Retain a bounded prefix of repeated fixed-width Parquet projections.</summary>
@@ -136,7 +136,11 @@ public sealed record Relation(Schema Schema, Func<CancellationToken, IEnumerable
     // iterator owns the pinned file, and ranges are strictly ordered by key.
     internal Func<int, CancellationToken, IEnumerable<Relation>>? KeyRanges { get; init; }
     internal JoinChainFilter? ChainFilter { get; init; }
+    internal Func<PayloadProbe, CancellationToken, IEnumerable<RecordBatch>>? ReadPayload { get; init; }
+    internal Func<ProbeSelection, CancellationToken, IEnumerable<RecordBatch>>? ReadProbe { get; init; }
+    internal RelationalOps.LeftCountSource? LeftCount { get; init; }
     internal RelationalOps.DistinctCountPlan? DistinctCount { get; init; }
+    internal bool IsLeftJoinCount { get; init; }
     internal bool IsFilteredDistinctCount { get; init; }
     internal Func<CancellationToken, JoinDecision>? PredictJoin { get; init; }
     internal IReadOnlyList<Func<CancellationToken, JoinExplanation>> JoinPlans { get; init; } = [];
@@ -248,6 +252,7 @@ public static partial class QueryEngine
             if (op == "pipelineSelect") return BindNode(LowerPipelineSelect(node));
             int id = options.ProfileOperators ? operatorId++ : 0;
             var result = BindOperator(node, op, out string name);
+            if (result.IsLeftJoinCount) name = "leftJoinCount";
             if (result.IsFilteredDistinctCount) name = "filteredDistinctCount";
             return options.ProfileOperators ? OperatorProfiler.Wrap(result, id, name) : result;
         }
@@ -691,20 +696,32 @@ public static partial class QueryEngine
         return new(schema, ct => Read(input, ct))
         {
             UniqueKey = unique >= 0 ? unique : null,
+            ReadProbe = total && !beforeJoin ? (probe, ct) => Read(input, ct, probe) : null,
             KeyRanges = total && input.KeyRanges is { } ranges
-                ? (index, ct) => TransformRanges(ranges(output?.SourceOrdinal(index) ?? index, ct), schema, Read, ct)
+                ? (index, ct) => TransformRanges(ranges(output?.SourceOrdinal(index) ?? index, ct), schema,
+                    (part, token) => Read(part, token), ct)
                 : null,
             Estimate = input.Estimate is { } estimate
                 ? ct => estimate(ct) is { } source ? source with { ExactRows = false } : null
                 : null
         };
 
-        IEnumerable<RecordBatch> Read(Relation source, CancellationToken token)
+        IEnumerable<RecordBatch> Read(Relation source, CancellationToken token, ProbeSelection? probe = null)
         {
+            SelectIndices predicate = select;
+            if (probe is { } active)
+            {
+                int ordinal = output?.SourceOrdinal(active.Ordinal) ?? active.Ordinal;
+                predicate = (batch, rows, ct) =>
+                {
+                    int count = select(batch, rows, ct);
+                    return active.Select(batch.Column(ordinal), rows, count, ct);
+                };
+            }
             foreach (var batch in source.Read(token))
             {
                 using var owner = new BatchOwner(batch);
-                var selected = SelectRows(owner, select, token, output);
+                var selected = SelectRows(owner, predicate, token, output);
                 if (beforeJoin)
                     QueryResources.Current.RecordPreJoinFilter(batch.Length, batch.Length - (selected?.Length ?? 0));
                 if (selected is null) continue;
@@ -717,14 +734,14 @@ public static partial class QueryEngine
     }
 
     internal static RecordBatch? SelectRows(BatchOwner owner, SelectIndices select, CancellationToken token,
-        SelectionOutput? output = null)
+        SelectionOutput? output = null, bool allowSlice = true)
     {
         var batch = owner.Batch;
         var rows = ArrayPool<int>.Shared.Rent(batch.Length);
         try
         {
             int count = select(batch, rows, token);
-            return count == 0 ? null : MaterializeSelection(owner, rows, count, token, output);
+            return count == 0 ? null : MaterializeSelection(owner, rows, count, token, output, allowSlice);
         }
         finally
         {
@@ -733,10 +750,10 @@ public static partial class QueryEngine
     }
 
     internal static RecordBatch MaterializeSelection(BatchOwner owner, int[] rows, int count,
-        CancellationToken token, SelectionOutput? output)
+        CancellationToken token, SelectionOutput? output, bool allowSlice = true)
     {
         var batch = owner.Batch;
-        if (rows[count - 1] - rows[0] + 1 == count)
+        if (allowSlice && rows[count - 1] - rows[0] + 1 == count)
             return output is null ? owner.Slice(rows[0], count) : output.Slice(owner, rows[0], count);
         if (output is not null) return output.Gather(batch, rows, count, token);
         return BatchViews.Build(batch.Schema, count, column => ArrowValues.Gather(batch.Column(column), rows.AsSpan(0, count), token));

@@ -565,7 +565,17 @@ internal static partial class RelationalOps
         private void AddDecimals(Decimal128Array input, int start, int end, CancellationToken ct, ResourceAccount memory)
         {
             var current = DecimalTotal();
-            SetDecimalTotal(DecimalReduction.Sum(input, start, end, current.Low, current.High, ct), memory);
+            // A selective input can produce only a handful of rows per
+            // batch. Keep these on the precompiled scalar path. Commit the
+            // widened total once, just like the block reducer.
+            if (end - start <= 8)
+            {
+                ct.ThrowIfCancellationRequested();
+                for (int row = start; row < end; row++)
+                    if (DecimalMath.Read(input, row) is { } value) current.Add(value);
+            }
+            else current = DecimalReduction.Sum(input, start, end, current.Low, current.High, ct);
+            SetDecimalTotal(current, memory);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -714,6 +724,18 @@ internal static partial class RelationalOps
         }
         var metrics = definitions.Select((m, i) => BindMetric(m, input.Schema, indexes[i], orders[i], keys.Length != 0,
             allowDistinct: true)).ToArray();
+        // Fuse only a direct left join followed by COUNT(right payload).
+        // Expressions, projections, COUNT(*) and counts of left fields
+        // still need their ordinary row semantics.
+        if (input.LeftCount is { } join && arguments.Count == 0 && keys is [var key] && key == join.LeftKey &&
+            metrics is [{ Kind: AggregateKind.Count, Order: < 0 } count] && count.Input == join.Left.Schema.FieldsList.Count &&
+            node.TryGetProperty("input", out var source) && source.GetProperty("op").GetString() == "join")
+        {
+            var output = OutputSchema([input.Schema[key], count.Output]);
+            return options.SpillDirectory is null
+                ? CountLeftMatches(join, metrics, output, options)
+                : BoundedLeftJoinCount(input, join, metrics, output, options);
+        }
         return Aggregate(input, keys, metrics, options);
 
         int BindArgument(JsonElement metric, string columnName, string expressionName, bool allowStruct)
@@ -886,10 +908,22 @@ internal static partial class RelationalOps
         metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
         keys.Any(i => schema[i].DataType is StringType);
 
+    private static bool SupportsDateRuns(Schema schema, int[] keys)
+    {
+        bool hasDate = false;
+        foreach (int key in keys)
+        {
+            var type = schema[key].DataType;
+            if (type is Date32Type) hasDate = true;
+            else if (type is not (Int32Type or Int64Type)) return false;
+        }
+        return hasDate;
+    }
+
     // Repeated dimension rows can share a single hash lookup. An integer ID
     // alone never proves equality. Check every field against the first row.
     // Unsupported types or unequal raw bytes fall back to ordinary grouping.
-    private static int CompositeRunEnd(RecordBatch batch, int[] keys, int start)
+    private static int CompositeRunEnd(RecordBatch batch, int[] keys, int start, bool dateRuns = false)
     {
         int limit = start + Math.Min(batch.Length - start, 1024 - (start & 1023));
         for (int row = start + 1; row < limit; row++)
@@ -902,6 +936,7 @@ internal static partial class RelationalOps
                 {
                     Int32Array a => a.Values[start] == a.Values[row],
                     Int64Array a => a.Values[start] == a.Values[row],
+                    Date32Array a when dateRuns => a.Values[start] == a.Values[row],
                     StringArray a => a.GetBytes(start).SequenceEqual(a.GetBytes(row)),
                     Decimal128Array a => a.GetBytes(start).SequenceEqual(a.GetBytes(row)),
                     _ => false

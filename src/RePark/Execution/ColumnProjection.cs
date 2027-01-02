@@ -123,6 +123,10 @@ public static partial class QueryEngine
         {
             UniqueKey = key >= 0 ? key : null,
             DistinctCount = distinctCount,
+            ReadPayload = source.ReadPayload is { } readPayload ? (probe, ct) =>
+                projection.Project(readPayload(probe with { Ordinal = ordinals[probe.Ordinal] }, ct), ct) : null,
+            ReadProbe = source.ReadProbe is { } readProbe ? (probe, ct) =>
+                projection.Project(readProbe(probe with { Ordinal = ordinals[probe.Ordinal] }, ct), ct) : null,
             // Views retain whole input buffers even after dropping fields.
             Estimate = input.Estimate,
             KeyRanges = source.KeyRanges is { } ranges
@@ -138,9 +142,12 @@ public static partial class QueryEngine
 
         internal IEnumerable<RecordBatch> Read(CancellationToken token) => Read(Input, token);
 
-        internal IEnumerable<RecordBatch> Read(Relation source, CancellationToken token)
+        internal IEnumerable<RecordBatch> Read(Relation source, CancellationToken token) =>
+            Project(source.Read(token), token);
+
+        internal IEnumerable<RecordBatch> Project(IEnumerable<RecordBatch> batches, CancellationToken token)
         {
-            foreach (var batch in source.Read(token))
+            foreach (var batch in batches)
             {
                 using var owner = new BatchOwner(batch);
                 token.ThrowIfCancellationRequested();

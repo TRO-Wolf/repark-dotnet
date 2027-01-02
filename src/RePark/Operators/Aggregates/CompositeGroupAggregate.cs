@@ -466,7 +466,6 @@ internal static partial class RelationalOps
             distinctGroupCounts![groupId]++;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal void AddBatch(RecordBatch batch, CancellationToken ct)
         {
             int len = batch.Length;
@@ -661,7 +660,6 @@ internal static partial class RelationalOps
             }
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private int FindOrInsert(uint hash, ushort mask, StringArray?[] colStr,
             ReadOnlySpan<int> rowInt32, ReadOnlySpan<long> rowInt64, ReadOnlySpan<Int128> rowDec,
             ReadOnlySpan<int> rowStrStart, ReadOnlySpan<int> rowStrLen, long addStringBytes)

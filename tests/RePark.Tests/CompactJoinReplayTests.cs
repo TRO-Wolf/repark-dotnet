@@ -122,7 +122,7 @@ public sealed class CompactJoinReplayTests(ITestOutputHelper output) : IDisposab
         var options = Options with { MaxStateRows = maxRows, MaxMemoryBytes = memory };
         QueryMetrics? metrics = null;
         var build = typeof(RelationalOps).GetMethod("TryBuildCompactReplay", BindingFlags.Static | BindingFlags.NonPublic)!
-            .CreateDelegate<Func<SortRun?, int, long, EngineOptions, CancellationToken, CompactJoinKeySet?>>();
+            .CreateDelegate<Func<SortRun?, int, long, long, EngineOptions, CancellationToken, CompactJoinKeySet?>>();
         var plan = new Relation(schema, Input);
         Assert.Empty(QueryResources.Execute(plan, options, default, m => metrics = m));
         Assert.Equal(0, metrics!.CompactReplayBuildRows);
@@ -131,7 +131,7 @@ public sealed class CompactJoinReplayTests(ITestOutputHelper output) : IDisposab
 
         IEnumerable<RecordBatch> Input(CancellationToken ct)
         {
-            using var set = build(run, 0, 512, options, ct);
+            using var set = build(run, 0, 512, 200, options, ct);
             Assert.Null(set);
             yield break;
         }

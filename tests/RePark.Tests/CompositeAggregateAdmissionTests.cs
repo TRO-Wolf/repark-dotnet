@@ -56,6 +56,72 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         if (rowLimit == 1_000_000) Assert.Equal(0, actual.Metrics.SpillBytesWritten);
     }
 
+    [Theory]
+    [InlineData(1024, true, 1024)]
+    [InlineData(64, true, 1024)]
+    [InlineData(63, true, 256)]
+    [InlineData(1024, false, 256)]
+    public void RepeatedFullKeysAdmitMoreGroupsAndKeepLateRevisits(int split, bool repeated, int capacity)
+    {
+        var rows = Enumerable.Range(0, 1200).SelectMany(i => new Row[]
+        {
+            new(i, "x", "z", 1), new(i, "x", repeated ? "z" : "y", 2)
+        }).Concat([new Row(0, "x", "z", null), new Row(1199, "x", "z", 11)]).ToArray();
+        Write(rows, split: split);
+        var options = Options with { MaxStateRows = 4096, MaxMemoryBytes = 64 << 20 };
+        var actual = Run(options);
+        var ordinary = Run(options with { CompactStringGroups = false });
+        Assert.Equal(Run(options with { AdaptiveAggregation = false }).Rows, actual.Rows);
+        Assert.Equal(ordinary.Rows, actual.Rows);
+        Assert.Equal(256, ordinary.Metrics.AggregateResidentGroups);
+        Assert.Equal(capacity, actual.Metrics.AggregateResidentGroups);
+        int resident = (repeated ? 2 : 1) * capacity + 1;
+        Assert.Equal(resident, actual.Metrics.AggregateResidentRows);
+        Assert.Equal(rows.Length - resident, actual.Metrics.AggregateOverflowRows);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FrozenCompositeFilterPreservesNullsCollisionsAndNegativeIds(bool narrow)
+    {
+        long min = narrow ? int.MinValue : long.MinValue;
+        long max = narrow ? int.MaxValue : long.MaxValue;
+        var rows = Enumerable.Range(0, 1024).SelectMany(i =>
+        {
+            long? key = i switch { 0 => null, 1 => min, 2 => max, _ => i - 512 };
+            return Enumerable.Repeat(new Row(key, i == 2 ? null : "a", "b", 1), 2);
+        }).Concat([new Row(9000, "a", "b", 3), new Row(null, "a", "b", 5),
+            new Row(min, "a", "b", 7), new Row(max, null, "b", 11),
+            new Row(min + 65536, "a", "b", 13), new Row(-3, "different", "b", 17),
+            new Row(-3, "a", "b", 19), new Row(9000, "a", "b", null)]).ToArray();
+        Write(rows, narrow);
+        var options = Options with { MaxStateRows = 4096, MaxMemoryBytes = 64 << 20 };
+        var actual = Run(options);
+        Assert.Equal(Run(options with { AdaptiveAggregation = false }).Rows, actual.Rows);
+        Assert.Equal(Run(options with { CompactStringGroups = false }).Rows, actual.Rows);
+        Assert.Equal(1024, actual.Metrics.AggregateResidentGroups);
+        Assert.Equal(2052, actual.Metrics.AggregateResidentRows);
+        Assert.Equal(4, actual.Metrics.AggregateOverflowRows);
+    }
+
+    [Fact]
+    public void RepeatedPrefixReleasesStateWhenDistinctSuffixExceedsSpillQuota()
+    {
+        var rows = Enumerable.Range(0, 1024).Select(i => new Row(i / 2, "x", "y", 1))
+            .Concat(Enumerable.Range(512, 6000).Select(i => new Row(i, "x", "y", i))).ToArray();
+        Write(rows);
+        var options = Options with { MaxStateRows = 4096, MaxMemoryBytes = 64 << 20, MaxSpillBytes = 1 };
+        QueryMetrics? metrics = null;
+        var error = Assert.Throws<StateLimitException>(() => Read(Bind(options, m => metrics = m)));
+        Assert.Contains("maxSpillBytes", error.Message);
+        AssertClean(metrics, options);
+        var retry = Run(options with { MaxSpillBytes = Options.MaxSpillBytes });
+        Assert.Equal(6512, retry.Rows.Length);
+        Assert.Equal(1024, retry.Metrics.AggregateResidentGroups);
+        Assert.True(retry.Metrics.SpillRuns > 0);
+    }
+
     [Fact]
     public void ExpandedCapKeepsLateResidentAndOverflowRevisitsOnTheirOriginalPaths()
     {
@@ -75,6 +141,31 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         Assert.Contains(new Row(16383, "x", "y", 12), actual.Rows);
         Assert.Contains(new Row(16384, "x", "y", 14), actual.Rows);
         Assert.Contains(new Row(null, null, null, 5), actual.Rows);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OrderedSpillPreservesRepeatedKeyPayloadsAcrossRunAndBatchBoundaries(bool adaptive)
+    {
+        // A run of equal keys crosses both the input split and the sort cap.
+        // Change one field at a time while keeping the same leading ID.
+        string label = new string('界', 70);
+        Row[] rows = Enumerable.Range(0, 4).Select(i => new Row(i, "seed", "", i)).Concat(
+            Enumerable.Range(0, 557).Select(i =>
+                new Row(42, i < 145 ? label : label + "ß", i < 280 ? "A" : i < 400 ? "B" : null,
+                    i % 9 == 0 ? null : i - 50, i < 180 ? -1 : 0))).ToArray();
+        Write(rows, split: 113);
+        var options = Options with { BatchSize = 97, MaxStateRows = 64, AdaptiveAggregation = adaptive };
+        var actual = Run(options);
+        Assert.True(actual.Metrics.SpillRuns > 0);
+        Assert.Equal(Run(options with { CompactStringGroups = false }).Rows, actual.Rows);
+        Assert.Equal(9, actual.Rows.Length);
+        foreach (var group in actual.Rows)
+        {
+            var selected = rows.Where(r => r with { Amount = null } == group with { Amount = null });
+            Assert.Equal(selected.Aggregate((Int128)0, (sum, r) => sum + (r.Amount ?? 0)), group.Amount);
+        }
     }
 
     [Fact]

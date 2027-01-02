@@ -8,6 +8,45 @@ namespace RePark.Tests;
 
 public sealed class ArrowValidityTests
 {
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    [InlineData(16)]
+    public void FixedGatherOwnsRepeatedValuesFromOffsetInputs(int width)
+    {
+        const int length = 1031;
+        IArrowType type = width switch
+        {
+            4 => Int32Type.Default,
+            8 => Int64Type.Default,
+            _ => new Decimal128Type(38, 0)
+        };
+        byte[] data = new byte[(length + 2) * width];
+        for (int row = 0; row < length + 2; row++)
+            for (int b = 0; b < width - 1; b++)
+                data[row * width + b] = (byte)(row * 7 + b);
+        int[] rows = Enumerable.Range(0, length * 2).Select(i => (i * 61) % length).ToArray();
+        IArrowArray output;
+        using (var source = ArrowArrayFactory.BuildArray(new ArrayData(type, length + 2, 0, 0,
+            [ArrowBuffer.Empty, new ArrowBuffer(data)])))
+        using (var window = ArrowArrayFactory.SliceShared(source, 1, length))
+        {
+            Assert.Throws<OperationCanceledException>(() => ArrowValues.Gather(window, rows, new CancellationToken(true)));
+            using var missing = ArrowValues.Gather(window, [1, -1, 0], default);
+            Assert.True(missing.IsNull(1));
+            Assert.Equal(1, missing.NullCount);
+            output = ArrowValues.Gather(window, rows, default);
+        }
+        using (output)
+        {
+            Assert.Equal(rows.Length, output.Length);
+            Assert.Equal(0, output.NullCount);
+            var bytes = output.Data.Buffers[1].Span;
+            for (int i = 0; i < rows.Length; i++)
+                Assert.True(bytes.Slice(i * width, width).SequenceEqual(data.AsSpan((rows[i] + 1) * width, width)));
+        }
+    }
+
     [Fact]
     public void IntersectionCountsOnlyRequestedRowsAcrossIndependentOffsetsAndWordTails()
     {

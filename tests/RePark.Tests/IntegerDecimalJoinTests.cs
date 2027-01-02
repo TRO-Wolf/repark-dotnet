@@ -149,5 +149,40 @@ public sealed class IntegerDecimalJoinTests(ITestOutputHelper output) : IDisposa
         Assert.Equal(0, metrics.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void BufferedKeyOnlyPairsKeepDuplicateMatchesAndReplayOnNulls(bool wide, bool reverse)
+    {
+        Int128 large = Int128.Parse("91000000000000000000000000000000000000");
+        Write("left", wide, [7, 7, 5, -1, null, 7], [large, -large, null, 1, large, large]);
+        string keys = reverse ? "d,i" : "i,d";
+        var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse(
+            $"SELECT i,d,left_id FROM l JOIN (SELECT i,d FROM r) AS b USING ({keys})"));
+        var paths = new Dictionary<string, string>
+        {
+            ["l"] = Path.Combine(root.FullName, "left.arrows"),
+            ["r"] = Path.Combine(root.FullName, "right.arrows")
+        };
+        var options = new EngineOptions(BatchSize: 128, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: Path.Combine(root.FullName, "spill"))
+        { JoinStrategy = JoinStrategy.BuildRight, ReorderJoins = false };
+        foreach (bool nullable in new[] { false, true })
+        {
+            Write("right", wide, [7, -1, 7, 7, 5, .. Enumerable.Repeat<long?>(99, 123)],
+                [large, 1, -large, large, nullable ? null : 2, .. Enumerable.Repeat<Int128?>(3, 123)]);
+            QueryMetrics? report = null;
+            var expected = Snapshot(QueryEngine.Bind(plan, paths, options with { BatchJoinProbe = false }));
+            var actual = Snapshot(QueryEngine.Bind(plan, paths, options, m => report = m));
+            Assert.Equal(6, actual.Count);
+            Assert.Equal(expected, actual);
+            Assert.Equal(nullable ? 0 : 128, report!.BufferedInnerJoinRows);
+            Assert.Equal(0, report.CurrentMemoryBytes);
+            Assert.Equal(0, report.CurrentSpillBytes);
+        }
+    }
+
     public void Dispose() => root.Delete(recursive: true);
 }

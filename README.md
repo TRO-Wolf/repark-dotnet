@@ -68,7 +68,7 @@ rp.sql("SELECT team, SUM(amount) AS revenue FROM sales GROUP BY team").show()
 
 A session starts a private .NET worker on its first local action and reuses it for later actions. Keep the session open across queries to amortize startup. The worker reopens source files and resets query state on each action. Closing the session releases the process. Use `Session(reuse_worker=False)` for a fresh process per action.
 
-Parquet scans use one reader by default. For files with multiple row groups, try `Session(parquet_parallelism=4)` and inspect `frame.profile()["maxParquetReadersPerScan"]`. The [0.12 performance plan](docs/history/performance-0.12.md) covers reader limits, memory, benchmark methodology and rollback.
+Parquet scans use one reader by default. For files with multiple row groups, try `Session(parquet_parallelism=4)` and inspect `frame.profile()["maxParquetReadersPerScan"]`. This is a ceiling. A [short filtered scan](docs/architecture.md#short-filtered-parquet-scans) can use one reader to avoid queueing wide batches. The [0.12 performance plan](docs/history/performance-0.12.md) covers reader limits, memory, benchmark methodology and rollback.
 
 With spill enabled, grouped COUNT, SUM and AVG can keep frequently repeated keys in memory. Eligible ordered reductions can also combine repeated keys before sorting. Distributed jobs can opt into [map-side aggregation](docs/grouped-shuffle.md) for COUNT, MIN and MAX. See [adaptive aggregation](docs/adaptive-aggregation.md) for the resource limits, profile counters and opt-out.
 

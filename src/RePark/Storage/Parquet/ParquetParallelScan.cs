@@ -190,6 +190,10 @@ internal sealed class ParquetParallelScan : IDisposable
     // its group, using at most 1/32 of scan headroom across all extra slots.
     // As in GroupDecodeSize, this bounds scan payload, not operator state.
     private const int ExtraSlots = 3;
+    internal readonly record struct ReadAhead(int Slots, int Bytes)
+    {
+        internal static ReadAhead Filtered(int bytes) => bytes > 0 ? new(ExtraSlots, bytes) : default;
+    }
 
     internal static int FilterSlotBytes(Schema schema, int batchSize, int parallelism, long available)
     {
@@ -217,7 +221,8 @@ internal sealed class ParquetParallelScan : IDisposable
     // The driver consumes each job completely before yielding from the next.
     // Workers never access thread-local resources.
     internal IEnumerable<RecordBatch> Read(IEnumerator<ParquetGroup> groups, int[] columns,
-        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, int slotBytes = 0)
+        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, ReadAhead ahead = default,
+        ParquetPayloadRead? sparse = null, ParquetFixedWidthRead? fixedWidth = null)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = new Queue<Job>(parallelism);
@@ -254,7 +259,8 @@ internal sealed class ParquetParallelScan : IDisposable
                     catch { opened.Dispose(); throw; }
                     resources.RecordParquetReaders(readers.Count, InputBufferBytes);
                 }
-                Start(readers[i]);
+                Start(readers[i], sparse is null ? null : new ParquetPayloadRead.Lane(sparse),
+                    fixedWidth is null ? null : new ParquetFixedWidthRead.Lane(fixedWidth));
             }
             while (pending.TryPeek(out var job))
             {
@@ -278,7 +284,7 @@ internal sealed class ParquetParallelScan : IDisposable
                 }
                 job.Finish(resources, columns.Length);
                 pending.Dequeue();
-                if (Next()) Start(job.Reader);
+                if (Next()) Start(job.Reader, job.Lane, job.FixedWidth);
             }
         }
         finally
@@ -299,10 +305,10 @@ internal sealed class ParquetParallelScan : IDisposable
             return !exhausted;
         }
 
-        void Start(FileReader reader)
+        void Start(FileReader reader, ParquetPayloadRead.Lane? lane, ParquetFixedWidthRead.Lane? fixedLane)
         {
-            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null,
-                resources.ParquetQueue, cancel.Token);
+            var job = new Job(reader, runs.Current, columns, ahead, resources.ParquetDecoder is not null,
+                resources.ParquetQueue, cancel.Token, lane, fixedLane);
             pending.Enqueue(job);
         }
     }
@@ -310,28 +316,32 @@ internal sealed class ParquetParallelScan : IDisposable
     private sealed class Job
     {
         internal FileReader Reader { get; }
+        internal ParquetPayloadRead.Lane? Lane { get; }
+        internal ParquetFixedWidthRead.Lane? FixedWidth { get; }
         internal Channel<(RecordBatch Batch, TaskCompletionSource? Consumed)> Batches { get; }
         private readonly Task completion;
         private readonly ParquetGroupRun run;
         private readonly ParquetDecoderProfile? profile;
         private readonly ParquetQueueProfile? queueProfile;
 
-        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, bool profiling,
-            ParquetQueueProfile? queueProfile, CancellationToken token)
+        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, ReadAhead ahead, bool profiling,
+            ParquetQueueProfile? queueProfile, CancellationToken token, ParquetPayloadRead.Lane? sparse, ParquetFixedWidthRead.Lane? fixedWidth)
         {
             profile = profiling ? new() : null;
             this.queueProfile = queueProfile;
-            int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
+            int capacity = 1 + ahead.Slots;
             Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
                 new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
             Reader = reader;
+            Lane = sparse;
+            FixedWidth = fixedWidth;
             this.run = run;
             completion = Task.Run(async () =>
             {
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    using (var source = run.Read(Reader, columns, profile, token).GetEnumerator())
+                    using (var source = run.Read(Reader, columns, profile, token, sparse, fixedWidth).GetEnumerator())
                     {
                         // Wait for a slot before decoding to bound queued memory.
                         while (await Batches.Writer.WaitToWriteAsync(token).ConfigureAwait(false))
@@ -345,7 +355,7 @@ internal sealed class ParquetParallelScan : IDisposable
                             TaskCompletionSource? consumed = null;
                             try
                             {
-                                if (slotBytes > 0 && !FitsSlot(batch, slotBytes))
+                                if (ahead.Slots > 0 && !FitsSlot(batch, ahead.Bytes))
                                     consumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
                                 bool written = queueProfile is null
                                     ? Batches.Writer.TryWrite((batch, consumed))

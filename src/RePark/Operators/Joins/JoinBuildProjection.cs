@@ -58,7 +58,8 @@ internal static partial class RelationalOps
             rows.Count, nulls);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    // Let the published ReadyToRun worker use its compiled int and long
+    // gathers. Forcing optimized JIT here compiles both on the first join.
     private static IArrowArray GatherJoinFixedIds<T>(List<RecordBatch> batches, PooledPages<BuildRowEntry> entries,
         ReadOnlySpan<int> matchIds, int column, CancellationToken ct,
         Func<ArrowBuffer, ArrowBuffer, int, int, IArrowArray> build) where T : unmanaged

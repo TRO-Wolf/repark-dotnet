@@ -13,6 +13,8 @@ Set `CPUS` to dedicated allowed cores and `PYTHON` to the installed-wheel interp
 
 Each pair alternates two independent sessions. `fresh` leaves the worker untouched until the first query. `prestarted` first sends two bounded `parseSql` requests to the **same worker**, using `SELECT id FROM probe` with no sources. Those requests initialize the runtime and parser without binding tables, reading Parquet or executing the query. Their individual times and counters appear in `startup_first_parse_and_repeat`. This measures startup plus first parsing. The protocol has no separate worker-ready handshake. Imports, setup, generation and the oracle run are outside action timing. Operating-system caches are shared. First query, first pull, Arrow completion and Python conversion are recorded separately. Empty results measure EOF at the first pull. No profile execution supplies counters for an earlier action.
 
+Add `--schema-timings` to split the first pull without sending another worker request. Both `sql_seconds` (when `session.sql` returns) and `schema_seconds` (when the Arrow stream opens) start at the beginning of the action. The interval `schema_to_first_pull_seconds` starts when the stream opens and ends with the first batch or EOF. Add this interval to `schema_seconds` to recover `first_pull_seconds`. These are client observations and can include scheduling, transport, startup and JIT. No additional process counters are read between those boundaries.
+
 `first_pull_counters` and `action_counters` use enclosing `/proc/<pid>/stat` snapshots for whole-process CPU, including exited threads. CPU resolution is one scheduler clock tick. A fresh action uses zero as the new process's baseline. Process identity includes its start tick. Each counter interval preserves its before/after monotonic snapshot-read boundaries. Compare them with the action's `start_ns`, `first_pull_ns` and `end_ns`. Reads are sequential and not atomic. The first-pull snapshot adds the reported `included_observation_seconds` to total and Arrow time. These are instrumented diagnostics. Compare ordinary driver timing separately.
 
 Runnable wait is a **lower bound**, available only when `sched_schedstats` is enabled and readable. Fresh intervals sum the lifetime wait of threads still observable at the boundary. Other intervals include only threads with the same ID and start tick at both boundaries. New, exited, reused or unread threads are excluded and counted. Threads that start and exit entirely between snapshots remain invisible. A zero lower bound does not establish no contention, and waits from different threads overlap. Disabled, unreadable or empty observations report `null`. The diagnostic does not enable kernel accounting or infer wait from elapsed time minus CPU.
@@ -26,6 +28,12 @@ The isolated tests use fake workers and procfs fixtures and require no generated
 ```bash
 scripts/iceberg/offline.sh "$PYTHON" -m pytest -q tests/benchmarks/test_tpch_cold_actions.py
 ```
+
+## Worker memory after each action
+
+Add `--worker-residency` to collect Linux `VmRSS` and `VmHWM` immediately after each query action. The `residency` object records bytes, observation start and end times, PID and process start ticks. The diagnostic rechecks identity against the final CPU observation. Missing, malformed or inconsistent counters fail the requested measurement. Without the flag there is no extra read.
+
+The RSS reading estimates the worker's current resident pages. Peak RSS covers the worker's lifetime through that reading. It can include earlier queries, parsing and concurrent activity. Do not sum high-water marks across actions. The status read is outside the action timer and precedes any runtime observer request. Compare the same settings and action counts across builds. Use the [mapping diagnostic](tpch.md#worker-residency) to investigate where resident pages are mapped.
 
 ## Worker runtime totals
 
@@ -41,9 +49,10 @@ Each `actions[].worker_runtime_delta` includes raw cumulative readings, differen
 
 ## Thread scheduling evidence
 
-On Linux, add `--thread-scheduler` to the diagnostic to collect context switches from each visible thread's `status` file. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.
+On Linux, add `--thread-scheduler` to the diagnostic to collect thread CPU from `stat` and context switches from `status`. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.
 
 - For a fresh process, counts start at zero for each thread still present at the observation. For an existing worker, compare only threads with the same ID and start tick at both endpoints. Short-lived threads can escape both observations.
+- `threads[].cpu_seconds` uses user and system ticks from the read that verifies the thread identity. `cpu_threads` counts valid deltas and `observed_cpu_seconds` sums them. Missing counters yield `null` and a measured zero stays zero. At 100 ticks per second each thread has 10 ms resolution. Compare averages across actions. Independent rounding, thread churn and sequential reads can move the sum above or below process CPU. Never add the two.
 - `voluntary_context_switches_lower_bound` and `involuntary_context_switches_lower_bound` are event counts. Neither measures time spent runnable. A zero means at least one measured thread and no events observed. Missing coverage yields `null` when there are no usable samples.
 - Runnable-wait seconds require kernel scheduler accounting and readable `schedstat` files. The diagnostic leaves host settings alone. If accounting is disabled, wait time stays `null`.
 - Snapshots read thread files sequentially. Check `included_observation_seconds` for the first-pull observation included in Arrow and total time. Keep the option the same across comparisons. Use `--worker-totals --warm-repeats 0` to relate a single query to cumulative compilation and GC work.

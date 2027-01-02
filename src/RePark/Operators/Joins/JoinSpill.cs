@@ -14,19 +14,36 @@ internal static partial class RelationalOps
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
             rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
-        if ((compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
-            rightColumns.Length == 0 && options.MaxStateRows >= LeftExistenceMinStateRows &&
-            ShouldTryLeftExistenceBuild(left, right, Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows),
-                options, existence, ct))
+        // A filtered count contributes only unique integer keys. Keep at
+        // most one left row and one lookup entry per pair of state slots.
+        // The byte allowance and absolute prefix ceiling stay unchanged.
+        bool countKeys = compact && right.IsFilteredDistinctCount;
+        int divisor = countKeys ? 2 : 4;
+        int prefixLimit = Math.Min(options.MaxStateRows / divisor, LeftExistenceMaxRows);
+        // A preceding join can lose its estimate after a grouped input.
+        // Measure its actual output under the same row and byte limits.
+        bool unestimatedJoin = countKeys &&
+            left is { PredictJoin: not null, Estimate: null } && right.Estimate is null;
+        using var prefix = (compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
+            rightColumns.Length == 0 && options.BatchSize >= 512 &&
+            options.MaxStateRows >= LeftExistenceMinStateRows &&
+            (unestimatedJoin || ShouldTryLeftExistenceBuild(left, right, prefixLimit, options, existence, ct)) &&
+            QueryResources.Current.AvailableMemoryBytes >= LeftExistenceMinAvailableBytes
+            ? new LeftExistenceState() : null;
+        if (prefix is not null)
         {
-            using var leftMemory = QueryResources.Current.MemoryAccount("Left existence join");
-            if (TryBufferLeftExistence(left, leftKeys[0], options, leftMemory, ct, out var leftState, out left))
+            if (prefix.Buffer(left, leftKeys[0], prefixLimit, ct))
             {
-                onBuild?.Invoke(leftState!.TotalRows, 0);
-                foreach (var batch in ExecuteLeftExistence(leftState!, right, leftKeys[0], 0, mode, options, ct))
+                onBuild?.Invoke(prefix.TotalRows, 0);
+                // These joins used to read the entire build. Keep trailing
+                // failures visible even if all keys have already matched.
+                bool drain = unestimatedJoin || prefix.TotalRows > options.MaxStateRows / 4;
+                foreach (var batch in ExecuteLeftExistence(prefix, right, leftKeys[0], 0, mode, options, drain, ct))
                     yield return batch;
                 yield break;
             }
+            // Keep ownership even if the right build fails or rejects all probes.
+            left = new Relation(left.Schema, prefix.Replay);
         }
         using var build = new JoinPartitions(right.Schema, options, layout, forceSpill: false,
             createFilter: options.RuntimeJoinFilters && mode is JoinMode.Inner or JoinMode.Semi);
@@ -48,7 +65,10 @@ internal static partial class RelationalOps
         }
         else build.Stage(right, rightKeys, keepNulls: false, ct, spillPrefixRows: spillPrefixRows);
         onBuild?.Invoke(build.RowCounts.Sum(), build.Spilled ? layout.Count : 0);
-        if (!keepUnmatched && build.RowCounts.All(n => n == 0)) yield break;
+        // A reordered build must still evaluate its input, including all
+        // aggregate sums. An empty index rejects rows after evaluation.
+        if (!keepUnmatched && left.ChainFilter is not { FiltersBuild: true } &&
+            build.RowCounts.All(n => n == 0)) yield break;
         using var output = new JoinOutput(schema, rightColumns, options, ct);
 
         if (!build.Spilled)
@@ -59,18 +79,33 @@ internal static partial class RelationalOps
         else
         {
             using var probe = new JoinPartitions(left.Schema, options, layout, forceSpill: true);
-            if (mode == JoinMode.Inner && probe.CanPackProbe())
-                probe.StagePackedProbe(left, leftKeys, build.Filter, ct);
-            else
-                probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
+            bool stagedText = false;
+            // Share only a completed, selective spill build. A reused scan can
+            // bypass selection for cached pages, so staging still checks every
+            // survivor and replay still verifies the full key.
+            using (mode == JoinMode.Inner && build.Filter is { } filter &&
+                left.ChainFilter is { SelectionKeyLimit: long limit } chain && build.RowCounts.Sum() <= limit
+                ? chain.ActivateSelection(filter.SelectRows) : null)
+            {
+                if (mode == JoinMode.Inner && probe.CanPackProbe())
+                {
+                    bool dateLookup = rightKeys.Length == 1 && rightColumns.Length == 1 &&
+                        right.Schema[rightKeys[0]].DataType is Int32Type or Int64Type &&
+                        right.Schema[rightColumns[0]].DataType is Date32Type;
+                    stagedText = probe.StagePackedProbe(left, leftKeys, build.Filter, ct, dateLookup);
+                }
+                else
+                    probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
+            }
             build.ReleaseFilter();
-            // Replay is sequential even with multiple scan workers. Smaller
-            // parallel builds regressed with reuse, so only extend it when
-            // every partition exceeds the standard payload index limit.
+            // Replay is sequential even with multiple scan workers. Reuse
+            // the index on smaller date layouts only for probes that stayed
+            // on direct text staging. Keep the usual limits after fallback.
             bool reusePayload = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
-                build.RowCounts.Min() > StandardPayloadIndexLimit;
+                layout.IsLargeDateLookup || stagedText || build.RowCounts.Min() > StandardPayloadIndexLimit;
             using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
             PayloadReplayBuffers? buffers = null;
+            Dictionary<long, int>? counts = null;
             for (int part = 0; part < layout.Count; part++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -87,9 +122,18 @@ internal static partial class RelationalOps
                     int width = 0;
                     bool indexed = fits && mode == JoinMode.Inner && rightRun is not null &&
                         CanIndexPayload(right.Schema, rightKeys, rightColumns, options, rows, headroom, out width);
-                    if (buffers is not null && (!indexed || !buffers.Fits((int)rows)))
+                    bool counted = fits && !compact && mode == JoinMode.Inner && rightRun is not null &&
+                        rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
+                        options.ArrowJoinSpill && options.CompactJoinReplay &&
+                        right.Schema[0].DataType is Int32Type or Int64Type &&
+                        rows is >= 512 and <= 131_072 && IndexedPayloadBytes(rows) <= headroom;
+                    // A count table is private to this sequential join. Retain
+                    // at most two slots per row within the 128-byte row charge.
+                    if ((buffers is not null && (!indexed || !buffers.Fits((int)rows))) ||
+                        (counts is not null && (!counted || counts.Capacity < rows || counts.Capacity > 2 * rows)))
                     {
                         buffers = null;
+                        counts = null;
                         replay.Release(replay.HeldBytes);
                     }
                     if (fits)
@@ -98,22 +142,20 @@ internal static partial class RelationalOps
                         // compact attempt never emits until its build is complete,
                         // so a refused allocation can replay the original runs.
                         using var keys = compact && options.CompactJoinReplay
-                            ? TryBuildCompactReplay(rightRun, rightKeys[0], leftRun.MaxFrameBytes, options, ct)
+                            ? TryBuildCompactReplay(rightRun, rightKeys[0], leftRun.MaxFrameBytes, rows, options, ct)
                             : null;
                         if (keys is not null)
                         {
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
                         }
-                        else if (!compact && mode == JoinMode.Inner && rightRun is not null &&
-                            rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
-                            options.ArrowJoinSpill && options.CompactJoinReplay &&
-                            right.Schema[0].DataType is Int32Type or Int64Type &&
-                            build.RowCounts[part] is >= 512 and <= 131_072 &&
-                            shared.TryReserve(IndexedPayloadBytes(build.RowCounts[part])))
+                        else if (counted)
                         {
-                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun, leftKeys[0], schema,
-                                (int)build.RowCounts[part], options, ct)) yield return batch;
+                            replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                            if (counts is null) counts = new Dictionary<long, int>((int)rows);
+                            else counts.Clear();
+                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun!, leftKeys[0], schema,
+                                (int)rows, counts, options, ct)) yield return batch;
                         }
                         else if (indexed)
                         {

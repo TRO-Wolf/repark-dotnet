@@ -32,10 +32,48 @@ internal sealed partial record ScalarExpression
             bool hasNull = false;
             var nullable = Translate(body, true);
             if (nullable is null || operations == 0) return null;
+            // A single operation over two direct decimal reads already has
+            // typed kernels. Translation assigns slots left-to-right and
+            // deduplicates the second operand if both read the same column.
+            if (nullable is MethodCallExpression
+                {
+                    Object: ConstantExpression { Value: DecimalBatchArithmetic arithmetic },
+                    Arguments: [MethodCallExpression left, MethodCallExpression right]
+                } && IsDecimalRead(left) && IsDecimalRead(right))
+            {
+                int second = columns.Count - 1;
+                return new(type, columns.ToArray(),
+                    (values, row) => arithmetic.CalculateNullable(values[0].Decimal(row), values[second].Decimal(row)),
+                    (values, row) => arithmetic.Calculate(values[0].DecimalValue(row), values[second].DecimalValue(row)));
+            }
+            // A column combined with a literal adjustment of another
+            // column needs no generated delegates either. Evaluate the
+            // inner operation even if the outer left operand is null.
+            if (nullable is MethodCallExpression
+                {
+                    Object: ConstantExpression { Value: DecimalBatchArithmetic outer },
+                    Arguments: [MethodCallExpression amount, MethodCallExpression
+                    {
+                        Object: ConstantExpression { Value: DecimalBatchArithmetic inner },
+                        Arguments: [UnaryExpression { NodeType: ExpressionType.Convert,
+                            Operand: ConstantExpression { Value: Int128 literal } }, MethodCallExpression rate]
+                    }]
+                } && IsDecimalRead(amount) && IsDecimalRead(rate))
+            {
+                int second = columns.Count - 1;
+                return new(type, columns.ToArray(),
+                    (values, row) => outer.CalculateNullable(values[0].Decimal(row),
+                        inner.CalculateNullable(literal, values[second].Decimal(row))),
+                    (values, row) => outer.Calculate(values[0].DecimalValue(row),
+                        inner.Calculate(literal, values[second].DecimalValue(row))));
+            }
             var present = hasNull ? null : Translate(body, false);
             return new(type, columns.ToArray(),
                 Expr.Lambda<Func<DecimalBatchInput[], int, Int128?>>(nullable, inputs, Row).Compile(),
                 present is null ? null : Expr.Lambda<Func<DecimalBatchInput[], int, Int128>>(present, inputs, Row).Compile());
+
+            static bool IsDecimalRead(MethodCallExpression call) =>
+                call.Method.DeclaringType == typeof(DecimalBatchInput) && call.Method.Name == nameof(DecimalBatchInput.Decimal);
 
             Expr? Translate(Expr expression, bool allowNull)
             {

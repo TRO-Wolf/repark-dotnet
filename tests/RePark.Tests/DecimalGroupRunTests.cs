@@ -77,6 +77,45 @@ public sealed class DecimalGroupRunTests
         }
     }
 
+    [Fact]
+    public async Task DecimalPagesCanBeReusedAfterEarlyDisposalAndConcurrentQueries()
+    {
+        var type = new Decimal128Type(18, 0);
+        var schema = new Schema([new Field("k", Int32Type.Default, false), new Field("v", type, false)], null);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: 50_000, MaxMemoryBytes: 32 << 20);
+        Run(107, stopEarly: true);
+        await Task.WhenAll(Enumerable.Range(1, 4).Select(id => Task.Run(() => Run(-id, stopEarly: false))));
+        Run(0, stopEarly: false);
+
+        void Run(int value, bool stopEarly)
+        {
+            const int length = 41_005;
+            var source = new Relation(schema, _ =>
+            {
+                var k = new Int32Array.Builder().AppendRange(Enumerable.Range(0, length));
+                var v = new Decimal128Array.Builder(type);
+                for (int i = 0; i < length; i++) DecimalMath.Append(v, value);
+                return [new RecordBatch(schema, [k.Build(), v.Build()], length)];
+            });
+            QueryMetrics? metrics = null;
+            int seen = 0;
+            foreach (var batch in QueryResources.Execute(Bind(source, options), options, default, m => metrics = m))
+            {
+                using (batch)
+                {
+                    var sums = (Decimal128Array)batch.Column(1);
+                    Assert.Equal((Int128)value, DecimalMath.Read(sums, 0));
+                    Assert.Equal((Int128)value, DecimalMath.Read(sums, batch.Length - 1));
+                    seen += batch.Length;
+                }
+                if (stopEarly) break;
+            }
+            Assert.Equal(stopEarly ? options.BatchSize : length, seen);
+            Assert.Equal(0, metrics!.CurrentMemoryBytes);
+            Assert.Equal(0, metrics.CurrentSpillBytes);
+        }
+    }
+
     private static Relation Bind(Relation source, EngineOptions options)
     {
         var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse("SELECT k, SUM(v) AS s FROM t GROUP BY k"));

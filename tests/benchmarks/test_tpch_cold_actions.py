@@ -36,6 +36,31 @@ def write_task(root: Path, tid: int, wait: int) -> None:
     (task / "status").write_text(status())
 
 
+def test_residency_rechecks_identity_and_reports_bytes(tmp_path: Path) -> None:
+    process = tmp_path / "123"
+    process.mkdir()
+    (process / "stat").write_text(stat())
+    (process / "status").write_text(status() + "VmHWM:\t2048 kB\nVmRSS: 127 kB\n")
+    counters = cold.counter_delta(cold.Snapshot(0, 1, None), cold.Snapshot(1, 2, 123, 100, 7), 100)
+    sample = cold.worker_residency(counters, tmp_path)
+    assert sample["read_end_ns"] >= sample["read_start_ns"]
+    assert sample["resident_bytes"] == 127 * 1024
+    assert sample["process_peak_resident_bytes"] == 2 << 20
+    (process / "stat").write_text(stat(started=101))
+    with pytest.raises(ValueError, match="identity changed"):
+        cold.worker_residency(counters, tmp_path)
+
+
+@pytest.mark.parametrize("extra", ["", "VmRSS: 99 kB", "VmRSS: -1 kB", "VmRSS: 1 B", "VmRSS: 2 kB\nVmRSS: 2 kB"])
+def test_residency_rejects_missing_or_invalid_counters(tmp_path: Path, extra: str) -> None:
+    process = tmp_path / "123"
+    process.mkdir()
+    (process / "stat").write_text(stat())
+    (process / "status").write_text("VmHWM: 10 kB\n" + extra)
+    with pytest.raises(ValueError, match="residency|VmRSS"):
+        cold.worker_residency({"after": {"pid": 123, "process_start_ticks": 100}}, tmp_path)
+
+
 def test_proc_cpu_uses_all_process_ticks_and_schedstats_require_enablement(tmp_path: Path) -> None:
     setting = tmp_path / "sys/kernel/sched_schedstats"
     setting.parent.mkdir(parents=True)
@@ -83,6 +108,7 @@ def test_opt_in_context_switches_work_without_schedstats(tmp_path: Path, setting
     (tmp_path / "123/stat").write_text(stat())
     before = cold.snapshot(123, tmp_path, thread_scheduler=True)
     (tmp_path / "123/task/123/status").write_text(status(8, 9))
+    (tmp_path / "123/task/123/stat").write_text(stat(user=11, system=3, started=123))
     after = cold.snapshot(123, tmp_path, thread_scheduler=True)
     delta = cold.counter_delta(before, after, 100)
     assert delta["runnable_wait_seconds_lower_bound"] is None
@@ -90,9 +116,13 @@ def test_opt_in_context_switches_work_without_schedstats(tmp_path: Path, setting
     assert scheduler["voluntary_context_switches_lower_bound"] == 5
     assert scheduler["involuntary_context_switches_lower_bound"] == 7
     assert scheduler["context_switch_threads"] == scheduler["observed_threads"] == 1
+    assert scheduler["cpu_threads"] == 1
+    assert scheduler["observed_cpu_seconds"] == 0.07
+    assert scheduler["cpu_resolution_seconds"] == 0.01
     assert scheduler["threads"] == [
         {
             "tid": 123,
+            "cpu_seconds": 0.07,
             "thread_start_ticks": 123,
             "voluntary_context_switches": 5,
             "involuntary_context_switches": 7,
@@ -184,9 +214,12 @@ def test_scheduler_deltas_exclude_new_exited_reused_threads_and_keep_fresh_lifet
     assert scheduler["unmatched_after_thread_ids"] == [3, 4, 5]
     assert scheduler["missing_after_thread_ids"] == [2]
     assert scheduler["reused_thread_ids"] == [3]
+    assert scheduler["cpu_threads"] == 0
+    assert scheduler["observed_cpu_seconds"] is None
     assert scheduler["threads"] == [
         {
             "tid": 1,
+            "cpu_seconds": None,
             "thread_start_ticks": 10,
             "voluntary_context_switches": 2,
             "involuntary_context_switches": 3,
@@ -200,6 +233,35 @@ def test_scheduler_deltas_exclude_new_exited_reused_threads_and_keep_fresh_lifet
     assert scheduler["observed_threads"] == 4 and scheduler["context_switch_threads"] == 3
     assert scheduler["unmatched_after_thread_ids"] == []
     assert scheduler["missing_after_thread_ids"] is None
+
+
+def test_thread_cpu_keeps_zero_and_excludes_missing_new_and_reused_identities() -> None:
+    before = cold.Snapshot(
+        0, 1, 123, 100, 10, scheduler_threads={1: cold.ThreadSwitches(10, cpu_ticks=3), 2: cold.ThreadSwitches(20)}
+    )
+    after = cold.Snapshot(
+        2,
+        3,
+        123,
+        100,
+        20,
+        scheduler_threads={
+            1: cold.ThreadSwitches(10, cpu_ticks=3),
+            2: cold.ThreadSwitches(20, cpu_ticks=2),
+            3: cold.ThreadSwitches(30, cpu_ticks=4),
+        },
+    )
+    scheduler = cold.scheduler_delta(before, after, 100, fresh=False)
+    assert scheduler["cpu_threads"] == 1
+    assert scheduler["observed_cpu_seconds"] == 0
+    fresh = cold.scheduler_delta(cold.Snapshot(0, 1, None, scheduler_threads={}), after, 100, fresh=True)
+    assert fresh["cpu_threads"] == 3
+    assert fresh["observed_cpu_seconds"] == 0.09
+    before.scheduler_threads = {1: cold.ThreadSwitches(11, cpu_ticks=4)}
+    assert cold.scheduler_delta(before, after, 100, fresh=False)["observed_cpu_seconds"] is None
+    before.scheduler_threads = {1: cold.ThreadSwitches(10, cpu_ticks=4)}
+    with pytest.raises(ValueError, match="Thread CPU counter decreased"):
+        cold.scheduler_delta(before, after, 100, fresh=False)
 
 
 @pytest.mark.parametrize("count", [0, 4])
@@ -434,6 +496,7 @@ def test_unreadable_boot_clock_preserves_strict_signals_and_discloses_unavailabl
     monkeypatch.setattr(cold.time, "clock_gettime_ns", missing_clock)
     before = cold.snapshot(123, tmp_path, thread_scheduler=True)
     (tmp_path / "123/task/123/status").write_text(status(8, 9))
+    (tmp_path / "123/task/123/stat").write_text(stat(user=11, system=3, started=123))
     after = cold.snapshot(123, tmp_path, thread_scheduler=True)
     assert before.boot_start_ns is before.boot_end_ns is None
     assert any("boot clock unavailable" in error for error in before.errors)
@@ -745,8 +808,9 @@ def test_runtime_observers_must_be_outside_the_actual_action_timer(bounds: tuple
 
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("thread_scheduler", [False, True])
+@pytest.mark.parametrize("schema_timings", [False, True])
 def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
-    empty: bool, thread_scheduler: bool, monkeypatch: pytest.MonkeyPatch
+    empty: bool, thread_scheduler: bool, schema_timings: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     batch = pa.record_batch({"n": pa.array([1], type=pa.int32())})
     slot = SimpleNamespace(_process=None)
@@ -776,15 +840,25 @@ def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
             return Frame()
 
     monkeypatch.setattr(cold, "snapshot", capture)
-    clocks = iter([10, 20, 50, 60])
+    clocks = iter([10, 12, 17, 20, 50, 60] if schema_timings else [10, 20, 50, 60])
     monkeypatch.setattr(cold, "perf_counter_ns", lambda: next(clocks))
     table, rows, result = cold.query_action(
-        cast(Session, QuerySession()), "SELECT n FROM t", 100, thread_scheduler=thread_scheduler
+        cast(Session, QuerySession()),
+        "SELECT n FROM t",
+        100,
+        thread_scheduler=thread_scheduler,
+        schema_timings=schema_timings,
     )
     assert rows == ([] if empty else [{"n": 1}])
     assert table.schema == batch.schema
     assert captures == [None, 123, 123]
     assert scheduler_captures == [thread_scheduler] * 3
+    if schema_timings:
+        assert result["sql_seconds"] == 2e-9
+        assert result["schema_seconds"] == 7e-9
+        assert result["schema_to_first_pull_seconds"] == 3e-9
+    else:
+        assert not {"sql_seconds", "schema_seconds", "schema_to_first_pull_seconds"}.intersection(result)
     assert result["first_pull_seconds"] == 10e-9
     assert result["seconds"] == 50e-9 and result["included_observation_seconds"] == 5e-9
     first = result["first_pull_counters"]
@@ -810,7 +884,9 @@ def test_default_controls_are_omitted_for_baseline_wheel_compatibility() -> None
 @pytest.mark.parametrize("no_spill", [False, True])
 @pytest.mark.parametrize("thread_scheduler", [False, True])
 @pytest.mark.parametrize("worker_totals", [False, True])
+@pytest.mark.parametrize("expected_pool", [None, "system"])
 def test_session_control_keeps_parse_probes_before_queries_and_checks_every_result(
+    expected_pool: str | None,
     prestarted: bool,
     no_spill: bool,
     thread_scheduler: bool,
@@ -854,8 +930,9 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         return {"seconds": 0}
 
     def query(
-        current: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool
+        current: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool, schema_timings: bool
     ) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+        assert schema_timings
         assert current is session and sql == "SELECT n FROM t" and ticks_per_second > 0
         assert (slot._process is not None) == (prestarted or "query" in events)
         events.append("query")
@@ -873,6 +950,12 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         events.append("totals")
         return runtime_report()
 
+    def pool(current: Session, expected: str) -> str:
+        assert current is session and expected == expected_pool
+        events.append("pool")
+        return expected
+
+    monkeypatch.setattr(cold.tpch, "worker_arrow_pool", pool)
     monkeypatch.setattr(cold, "runtime_totals", totals)
 
     def unexpected_observer(*args: object) -> cold.RuntimeObservation:
@@ -890,7 +973,10 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         timeout_seconds=2,
         warm_repeats=1,
         worker_totals=worker_totals,
+        expect_arrow_pool=expected_pool,
+        worker_residency=False,
         thread_scheduler=thread_scheduler,
+        schema_timings=True,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,
@@ -913,8 +999,13 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         "query",
         "query",
         *(["totals"] if worker_totals else []),
+        *(["pool"] if expected_pool else []),
         "close",
     ]
+    if expected_pool:
+        assert result["observed_arrow_pool"] == expected_pool
+    else:
+        assert "observed_arrow_pool" not in result
     assert scheduler_options == [thread_scheduler] * (4 if prestarted else 2)
     assert result["worker_pid"] == 123 and result["verified"] is True
     assert result["worker_runtime_totals"] == (runtime_report() if worker_totals else None)
@@ -988,7 +1079,9 @@ def test_separate_runtime_arm_primes_the_observer_and_bounds_each_actual_query(
         timeout_seconds=2,
         warm_repeats=1,
         worker_totals=worker_totals,
+        worker_residency=False,
         thread_scheduler=False,
+        schema_timings=False,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,
@@ -1071,3 +1164,94 @@ def test_filter_pairs_reject_conflicting_controls(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(SystemExit) as error:
         cold.main()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "status_text",
+    [
+        "VmHWM:\t0 kB\nVmRSS:\t0 kB\n",
+        "VmHWM:\t١٢٣ kB\nVmRSS:\t١٢٣ kB\n",
+    ],
+)
+def test_worker_residency_rejects_zero_and_non_ascii_digits(tmp_path: Path, status_text: str) -> None:
+    proc = tmp_path / "proc"
+    pid_dir = proc / "42"
+    pid_dir.mkdir(parents=True)
+    (pid_dir / "status").write_text(status_text)
+    (pid_dir / "stat").write_text("42 (RePark.Cli) S " + "0 " * 18 + "777 0\n")
+    counters: dict[str, object] = {"after": {"pid": 42, "process_start_ticks": 777}}
+    with pytest.raises(ValueError):
+        cold.worker_residency(counters, proc=proc)
+
+
+def test_session_sample_collects_worker_residency_before_runtime_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    slot = SimpleNamespace(_process=None)
+    session = cast(
+        Session,
+        SimpleNamespace(
+            _worker=slot,
+            read=SimpleNamespace(parquet=lambda path: SimpleNamespace(createOrReplaceTempView=lambda name: None)),
+        ),
+    )
+
+    @contextmanager
+    def create_session(**options: object) -> Iterator[Session]:
+        yield session
+
+    def query(*args: object, **kwargs: object) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+        events.append("query")
+        slot._process = SimpleNamespace(pid=42)
+        return (
+            pa.table({"n": pa.array([1], type=pa.int32())}),
+            [{"n": 1}],
+            {"start_ns": 1, "end_ns": 2, "action_counters": {"after": {"pid": 42, "process_start_ticks": 777}}},
+        )
+
+    def residency(counters: dict[str, object]) -> dict[str, int]:
+        events.append("residency")
+        return {
+            "pid": 42,
+            "process_start_ticks": 777,
+            "read_start_ns": 3,
+            "read_end_ns": 4,
+            "resident_bytes": 1024,
+            "process_peak_resident_bytes": 2048,
+        }
+
+    monkeypatch.setattr(cold, "Session", create_session)
+    monkeypatch.setattr(cold, "query_action", query)
+    monkeypatch.setattr(cold, "worker_residency", residency)
+    args = argparse.Namespace(
+        batch_size=8192,
+        execution_parallelism=1,
+        parquet_parallelism=1,
+        max_memory_bytes=1 << 20,
+        max_state_rows=1000,
+        max_spill_bytes=1 << 20,
+        no_spill=True,
+        timeout_seconds=2,
+        warm_repeats=0,
+        worker_totals=False,
+        worker_residency=True,
+        thread_scheduler=False,
+        schema_timings=False,
+        no_filter_distinct_count=False,
+        no_typed_distinct_count=False,
+        no_fuse_distinct_count=False,
+    )
+    result, _ = cold.session_sample(
+        tmp_path, cold.tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args, False, None
+    )
+    assert events == ["query", "residency"]
+    actions = cast(list[dict[str, object]], result["actions"])
+    assert actions[0]["residency"] == {
+        "pid": 42,
+        "process_start_ticks": 777,
+        "read_start_ns": 3,
+        "read_end_ns": 4,
+        "resident_bytes": 1024,
+        "process_peak_resident_bytes": 2048,
+    }

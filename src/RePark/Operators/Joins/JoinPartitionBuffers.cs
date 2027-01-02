@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -9,6 +10,7 @@ internal static partial class RelationalOps
 {
     private sealed class FixedPartitionBuffers : IDisposable
     {
+        private const int ShortTextBytes = 32;
         private readonly ResourceAccount memory;
         private readonly Schema schema;
         private readonly int count;
@@ -17,6 +19,7 @@ internal static partial class RelationalOps
         private readonly long pageTarget;
         private readonly long header;
         private readonly long fullRowRetained;
+        private readonly int textColumn;
         private readonly int[] widths;
         private readonly int[] weights;
         private readonly byte[][][] data;
@@ -26,7 +29,7 @@ internal static partial class RelationalOps
         private readonly long[] frames;
 
         private FixedPartitionBuffers(ResourceAccount memory, Schema schema, int count, int capacity,
-            long pageTarget, long header, long fullRowRetained, int[] widths, int[] weights)
+            long pageTarget, long header, long fullRowRetained, int[] widths, int[] weights, int textColumn)
         {
             this.memory = memory;
             this.schema = schema;
@@ -38,6 +41,7 @@ internal static partial class RelationalOps
             this.fullRowRetained = fullRowRetained;
             this.widths = widths;
             this.weights = weights;
+            this.textColumn = textColumn;
             data = new byte[count][][];
             valid = new byte[count][][];
             nulls = new int[count][];
@@ -49,7 +53,7 @@ internal static partial class RelationalOps
                 valid[p] = new byte[colCount][];
                 nulls[p] = new int[colCount];
                 for (int c = 0; c < colCount; c++)
-                    data[p][c] = new byte[capacity * widths[c]];
+                    data[p][c] = new byte[capacity * widths[c] + (c == textColumn ? sizeof(int) : 0)];
             }
         }
 
@@ -65,17 +69,26 @@ internal static partial class RelationalOps
             type is Decimal128Type ? 32 : RetainedSize.BoxedPrimitiveBytes;
 
         internal static FixedPartitionBuffers? TryCreate(Schema schema, int[] keys, int count,
-            EngineOptions options, long totalAvailableMemory)
+            EngineOptions options, long totalAvailableMemory, bool allowText = false)
         {
             int colCount = schema.FieldsList.Count;
             if (colCount == 0 || options.BatchSize < 64) return null;
             var widths = new int[colCount];
             var weights = new int[colCount];
-            int rowWidth = 0;
+            int rowWidth = 0, textColumn = -1;
             long fullRowRetained = RetainedSize.ReferenceArray(colCount);
             for (int c = 0; c < colCount; c++)
             {
                 int w = ColumnWidth(schema[c].DataType);
+                if (allowText && textColumn < 0 && schema[c].DataType is StringType && !keys.Contains(c))
+                {
+                    // One contiguous offsets region and a byte arena, both
+                    // covered by the same staging budget as the fixed columns.
+                    textColumn = c;
+                    widths[c] = sizeof(int) + ShortTextBytes;
+                    rowWidth += widths[c];
+                    continue;
+                }
                 if (w == 0) return null;
                 widths[c] = w;
                 int weight = ColumnWeight(schema[c].DataType);
@@ -87,7 +100,8 @@ internal static partial class RelationalOps
             foreach (int k in keys) maxKeyPayload += weights[k];
             long header = 256L + 192L * colCount;
             long pageTarget = Math.Clamp(totalAvailableMemory / 16, 1, 1024 * 1024);
-            long maxDelta = FrameRowBytes(JoinRowBytes(fullRowRetained, maxKeyPayload));
+            long maxRow = fullRowRetained + (textColumn < 0 ? 0 : RetainedSize.StringSize(ShortTextBytes));
+            long maxDelta = FrameRowBytes(JoinRowBytes(maxRow, maxKeyPayload));
             int maxRowsByPage = (int)Math.Clamp((pageTarget - header) / Math.Max(1, maxDelta), 0, options.BatchSize);
             if (maxRowsByPage < 128) return null;
 
@@ -95,17 +109,21 @@ internal static partial class RelationalOps
             bool reserved = false;
             try
             {
-                long bufferBudget = Math.Min(4L << 20, staging.AvailableBytes / 16);
-                long perPartAvail = bufferBudget / count - 128L * colCount;
+                // Scale text staging with fan-out, up to 2 MiB in total.
+                long bufferLimit = textColumn < 0 ? 4L << 20 : Math.Min(2L << 20, count * (64L << 10));
+                long bufferBudget = Math.Min(bufferLimit, staging.AvailableBytes / 16);
+                long overhead = 128L * colCount + (textColumn < 0 ? 0 : sizeof(int));
+                long perPartAvail = bufferBudget / count - overhead;
                 if (perPartAvail <= colCount) return null;
                 long bytesPerRow8 = 8L * rowWidth + colCount;
                 int maxRowsByBudget = (int)Math.Min(int.MaxValue, (perPartAvail - colCount) * 8 / bytesPerRow8);
                 int cap = Math.Min(maxRowsByPage, maxRowsByBudget);
+                if (textColumn >= 0) cap = Math.Min(cap, options.MaxStateRows / count);
                 if (cap < 128) return null;
-                long charge = count * (128L * colCount + cap * (long)rowWidth + colCount * ((cap + 7L) / 8));
+                long charge = count * (overhead + cap * (long)rowWidth + colCount * ((cap + 7L) / 8));
                 if (!staging.TryReserve(charge)) return null;
                 reserved = true;
-                return new FixedPartitionBuffers(staging, schema, count, cap, pageTarget, header, fullRowRetained, widths, weights);
+                return new FixedPartitionBuffers(staging, schema, count, cap, pageTarget, header, fullRowRetained, widths, weights, textColumn);
             }
             finally
             {
@@ -113,8 +131,122 @@ internal static partial class RelationalOps
             }
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal bool CanStage(RecordBatch batch, CancellationToken ct)
+        {
+            if (textColumn < 0) return true;
+            var offsets = ((StringArray)batch.Column(textColumn)).ValueOffsets;
+            for (int i = 0; i < batch.Length; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if (offsets[i + 1] - offsets[i] > ShortTextBytes) return false;
+            }
+            return true;
+        }
+
+        private int TextStart => (capacity + 1) * sizeof(int);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AppendText(byte[] buffer, int index, ReadOnlySpan<byte> value)
+        {
+            var offsets = MemoryMarshal.Cast<byte, int>(buffer.AsSpan(0, TextStart));
+            int start = offsets[index];
+            value.CopyTo(buffer.AsSpan(TextStart + start));
+            offsets[index + 1] = start + value.Length;
+        }
+
+        private StringArray TextPage(byte[] buffer, int rows, ArrowBuffer validity, int nullCount)
+        {
+            int end = MemoryMarshal.Cast<byte, int>(buffer.AsSpan(0, TextStart))[rows];
+            var offsets = new ArrowBuffer(buffer.AsMemory(0, (rows + 1) * sizeof(int)));
+            var values = new ArrowBuffer(buffer.AsMemory(TextStart, end));
+            return new StringArray(new ArrayData(StringType.Default, rows, nullCount, 0, [validity, offsets, values]));
+        }
+
         internal void StageBatch(RecordBatch batch, int first, int[] keys, bool keepNulls,
+            JoinRuntimeFilter? probeFilter, JoinRuntimeFilter? buildFilter, JoinPartitionLayout layout,
+            SpillWorkspace.RunWriter?[] writers, SpillWorkspace files, long[] rowCounts, long[] estimatedBytes,
+            CancellationToken ct, bool firstAccepted)
+        {
+            // A single integer key and at most one fixed-width payload have
+            // constant row charges on null-free input. Bind their buffers once.
+            if (probeFilter is null && keys is [0] && textColumn < 0 && colCount <= 2 &&
+                batch.Column(0).NullCount == 0 && (colCount == 1 || batch.Column(1).NullCount == 0))
+            {
+                if (batch.Column(0) is Int64Array wide)
+                {
+                    StageInteger(wide.Values, batch, first, buildFilter, layout, writers, files, rowCounts, estimatedBytes, ct);
+                    return;
+                }
+                if (batch.Column(0) is Int32Array narrow)
+                {
+                    StageInteger(narrow.Values, batch, first, buildFilter, layout, writers, files, rowCounts, estimatedBytes, ct);
+                    return;
+                }
+            }
+            StageGeneral(batch, first, keys, keepNulls, probeFilter, buildFilter, layout,
+                writers, files, rowCounts, estimatedBytes, ct, firstAccepted);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private void StageInteger<T>(ReadOnlySpan<T> keys, RecordBatch batch, int first, JoinRuntimeFilter? filter,
+            JoinPartitionLayout layout, SpillWorkspace.RunWriter?[] writers, SpillWorkspace files, long[] rowCounts,
+            long[] estimatedBytes, CancellationToken ct) where T : unmanaged
+        {
+            int width = colCount == 1 ? 0 : widths[1];
+            var payload = width == 0 ? default : batch.Column(1).Data.Buffers[1].Span
+                .Slice(batch.Column(1).Offset * width, batch.Length * width);
+            long bytes = JoinRowBytes(fullRowRetained, RetainedSize.BoxedPrimitiveBytes);
+            long delta = FrameRowBytes(bytes);
+            int row = first;
+            try
+            {
+                for (; row < batch.Length; row++)
+                {
+                    if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    T key = keys[row];
+                    int hash = key.GetHashCode();
+                    int p = layout.Partition(hash);
+                    int dst = NextSlot(p, delta, writers, files, ct);
+                    MemoryMarshal.Write(data[p][0].AsSpan(dst * Unsafe.SizeOf<T>()), in key);
+                    // A previous batch may have started a validity bitmap.
+                    if (nulls[p][0] != 0) valid[p][0]![dst >> 3] |= (byte)(1 << (dst & 7));
+                    if (width != 0)
+                    {
+                        payload.Slice(row * width, width).CopyTo(data[p][1].AsSpan(dst * width));
+                        if (nulls[p][1] != 0) valid[p][1]![dst >> 3] |= (byte)(1 << (dst & 7));
+                    }
+                    CommitSlot(p, dst, bytes, delta, hash, filter, rowCounts, estimatedBytes);
+                }
+            }
+            finally
+            {
+                QueryResources.Current.RecordArrowJoinSpill(row - first, 0, row - first);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int NextSlot(int p, long delta, SpillWorkspace.RunWriter?[] writers, SpillWorkspace files,
+            CancellationToken ct)
+        {
+            int dst = counts[p];
+            if (dst < capacity && (dst == 0 || delta <= pageTarget - frames[p])) return dst;
+            FlushPartition(p, writers, files, ct);
+            return 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void CommitSlot(int p, int dst, long bytes, long delta, int hash, JoinRuntimeFilter? filter,
+            long[] rowCounts, long[] estimatedBytes)
+        {
+            counts[p] = dst + 1;
+            frames[p] = checked((frames[p] == 0 ? header : frames[p]) + delta);
+            filter?.AddHash(hash);
+            rowCounts[p]++;
+            estimatedBytes[p] = checked(estimatedBytes[p] + bytes + ReplayEntryBytes);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private void StageGeneral(RecordBatch batch, int first, int[] keys, bool keepNulls,
             JoinRuntimeFilter? probeFilter, JoinRuntimeFilter? buildFilter, JoinPartitionLayout layout,
             SpillWorkspace.RunWriter?[] writers, SpillWorkspace files, long[] rowCounts, long[] estimatedBytes,
             CancellationToken ct, bool firstAccepted)
@@ -122,14 +254,21 @@ internal static partial class RelationalOps
             var keyReader = new JoinPartitions.PartitionKeyReader(batch, keys);
             var cols = new IArrowArray[colCount];
             var srcNullCounts = new int[colCount];
-            var srcOffsets = new int[colCount];
+            var sources = new ReadOnlyMemory<byte>[colCount];
+            StringArray? text = textColumn < 0 ? null : (StringArray)batch.Column(textColumn);
+            // Arrow slices advance the offsets view. Offsets still index
+            // the original value buffer, including any prefix before the slice.
+            ReadOnlySpan<int> offsets = text is null ? default : text.ValueOffsets;
+            ReadOnlySpan<byte> labels = text is null ? default : text.ValueBuffer.Span;
             bool anyNullable = false;
             for (int c = 0; c < colCount; c++)
             {
                 var col = batch.Column(c);
                 cols[c] = col;
                 srcNullCounts[c] = col.NullCount;
-                srcOffsets[c] = col.Offset;
+                // Bind once per batch. All-null fixed columns need no value buffer.
+                if (c != textColumn && col.NullCount != batch.Length)
+                    sources[c] = col.Data.Buffers[1].Memory.Slice(col.Offset * widths[c], batch.Length * widths[c]);
                 if (col.NullCount != 0) anyNullable = true;
             }
 
@@ -196,15 +335,17 @@ internal static partial class RelationalOps
                             if (srcNullCounts[c] != 0 && cols[c].IsNull(row))
                                 rowRetained -= weights[c];
                     }
+                    ReadOnlySpan<byte> label = default;
+                    if (text is not null && (srcNullCounts[textColumn] == 0 || text.IsValid(row)))
+                    {
+                        int start = offsets[row];
+                        label = labels.Slice(start, offsets[row + 1] - start);
+                        rowRetained += RetainedSize.StringSize(Encoding.UTF8.GetCharCount(label));
+                    }
                     long bytes = JoinRowBytes(rowRetained, keyPayload);
                     long delta = FrameRowBytes(bytes);
                     int p = layout.Partition(hash);
-                    int dst = counts[p];
-                    if (dst == capacity || (dst > 0 && delta > pageTarget - frames[p]))
-                    {
-                        FlushPartition(p, writers, files, ct);
-                        dst = 0;
-                    }
+                    int dst = NextSlot(p, delta, writers, files, ct);
 
                     var pData = data[p];
                     var pValid = valid[p];
@@ -221,14 +362,19 @@ internal static partial class RelationalOps
                                 v[dst >> 3] = (byte)((1 << (dst & 7)) - 1);
                                 v.AsSpan((dst >> 3) + 1).Clear();
                             }
-                            pData[c].AsSpan(dst * w, w).Clear();
+                            if (c == textColumn) AppendText(pData[c], dst, default);
+                            else pData[c].AsSpan(dst * w, w).Clear();
                             pNulls[c]++;
+                        }
+                        else if (c == textColumn)
+                        {
+                            AppendText(pData[c], dst, label);
+                            if (pNulls[c] != 0) pValid[c]![dst >> 3] |= (byte)(1 << (dst & 7));
                         }
                         else
                         {
                             ref byte srcRef = ref Unsafe.Add(
-                                ref MemoryMarshal.GetReference(cols[c].Data.Buffers[1].Span),
-                                (srcOffsets[c] + row) * w);
+                                ref MemoryMarshal.GetReference(sources[c].Span), row * w);
                             ref byte dstRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(pData[c]), dst * w);
                             if (w == 4) Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<int>(ref srcRef));
                             else if (w == 8) Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<long>(ref srcRef));
@@ -237,11 +383,7 @@ internal static partial class RelationalOps
                         }
                     }
 
-                    counts[p] = dst + 1;
-                    frames[p] = checked((frames[p] == 0 ? header : frames[p]) + delta);
-                    if (!hasNull) buildFilter?.AddHash(hash);
-                    rowCounts[p]++;
-                    estimatedBytes[p] = checked(estimatedBytes[p] + bytes + ReplayEntryBytes);
+                    CommitSlot(p, dst, bytes, delta, hash, hasNull ? null : buildFilter, rowCounts, estimatedBytes);
                     staged++;
                 }
             }
@@ -269,12 +411,14 @@ internal static partial class RelationalOps
             int validLen = (rows + 7) / 8;
             for (int c = 0; c < colCount; c++)
             {
-                var dataBuf = new ArrowBuffer(pData[c].AsMemory(0, rows * widths[c]));
+                var dataBuf = c == textColumn ? ArrowBuffer.Empty
+                    : new ArrowBuffer(pData[c].AsMemory(0, rows * widths[c]));
                 int cn = pNulls[c];
                 var validBuf = cn == 0 ? ArrowBuffer.Empty : new ArrowBuffer(pValid[c]!.AsMemory(0, validLen));
                 var type = schema[c].DataType;
                 arrays[c] = type switch
                 {
+                    StringType => TextPage(pData[c], rows, validBuf, cn),
                     Int32Type => new Int32Array(dataBuf, validBuf, rows, cn, 0),
                     Int64Type => new Int64Array(dataBuf, validBuf, rows, cn, 0),
                     FloatType => new FloatArray(dataBuf, validBuf, rows, cn, 0),

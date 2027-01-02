@@ -27,6 +27,10 @@ public sealed class NumericFilterKernelTests
     private static JsonElement Expression(string expression) => JsonSerializer.SerializeToElement(
         SqlPlanner.Parse($"SELECT {expression} AS selected FROM t")).GetProperty("columns")[0].GetProperty("expr");
 
+    private static object? NumericMask(JsonElement node, Schema schema) =>
+        Kernel.GetMethod("NumericMask", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [node, schema, null]);
+
     private static Func<RecordBatch, int, bool?> Predicate(JsonElement expression, Schema schema)
     {
         object bound = Scalar.GetMethod("Bind", BindingFlags.Static | BindingFlags.NonPublic)!
@@ -134,6 +138,38 @@ public sealed class NumericFilterKernelTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(64)]
+    public void DecimalConjunctionPreservesUnknownAndFalseAcrossSparseAndDenseWords(int kept)
+    {
+        const int length = 197;
+        var type = new Decimal128Type(38, 2);
+        var schema = new Schema([new Field("day", Date32Type.Default, true),
+            new Field("d", type, true)], null);
+        // The first word straddles the sparse threshold. The next two
+        // include unknown on either side and independent bitmap offsets.
+        using var days = Dates(length + 3, i => ((i - 3) & 63) < kept ? 1 : -1,
+            i => i < 67 || i % 11 != 0);
+        using var amounts = Decimals(type, length + 9, i => Coefficients[i % Coefficients.Length],
+            i => i < 73 || i % 5 != 0);
+        using var input = new RecordBatch(schema, [days.Slice(3, length), amounts.Slice(9, length)], length);
+        const string gate = "day >= DATE '1970-01-01'";
+        foreach (string predicate in new[] { "d < -0.015BD", "d <= 0", "0.05BD >= d", "d > 1",
+            "d = 0.015BD", "d != 0.015BD", "d >= -0.05BD AND d <= 0.07BD",
+            "d <= 0.07BD AND d >= -0.05BD", "d >= 0.05BD AND d <= 0.05BD",
+            "d >= 0.07BD AND d <= 0.05BD", "d >= 0.015BD AND d <= 0.07BD",
+            "d >= -999999999999999999999999999999999999.99BD AND d <= 999999999999999999999999999999999999.99BD",
+            "d < 99999999999999999999999999999999999999BD" })
+        {
+            MatchesScalar(input, Expression($"{gate} AND {predicate}"));
+            MatchesScalar(input, Expression($"NOT ({gate} AND {predicate})"));
+        }
+    }
+
+    [Theory]
     [InlineData(0, 0, false)]
     [InlineData(2, 1, true)]
     [InlineData(20, 7, true)]
@@ -154,7 +190,7 @@ public sealed class NumericFilterKernelTests
         foreach (string expression in new[] { $"d {op} {literal}", $"{literal} {op} d" })
         {
             var node = Expression(expression);
-            Assert.NotNull(Kernel.GetMethod("NumericMask", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [node, schema]));
+            Assert.NotNull(NumericMask(node, schema));
             MatchesScalar(input, node);
         }
         foreach (string expression in new[] {
@@ -206,7 +242,7 @@ public sealed class NumericFilterKernelTests
         foreach (string predicate in new[] { $"a {op} b", $"b {op} a", $"a {op} a" })
         {
             var node = Expression(predicate);
-            Assert.NotNull(Kernel.GetMethod("NumericMask", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [node, schema]));
+            Assert.NotNull(NumericMask(node, schema));
             MatchesScalar(input, node);
             MatchesScalar(input, Expression($"NOT ({predicate})"));
         }
@@ -294,7 +330,7 @@ public sealed class NumericFilterKernelTests
         foreach (string expression in new[] { "d + 1 > 0.05BD", "day = CAST(day AS DATE)", "d > CAST(1 AS DECIMAL(3,2))" })
         {
             var node = Expression(expression);
-            Assert.Null(Kernel.GetMethod("NumericMask", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [node, schema]));
+            Assert.Null(NumericMask(node, schema));
             MatchesScalar(input, node, supported: false);
         }
     }
@@ -357,10 +393,13 @@ public sealed class NumericFilterKernelTests
         const string overflowing = "d * 99999999999999999999999999999999999999BD > 0BD";
         MatchesScalar(input, Expression($"d < 0BD AND ({overflowing})"), supported: false);
         MatchesScalar(input, Expression($"d >= 0BD OR ({overflowing})"), supported: false);
+        MatchesScalar(input, Expression($"d < 0BD AND ({overflowing}) AND d >= 1BD AND d <= 3BD"), supported: false);
         foreach (bool enabled in new[] { false, true })
         {
             var expression = Expression($"d >= 0BD AND ({overflowing})");
             Assert.Throws<OverflowException>(() => Select(input, expression, enabled, out _));
+            var emptyRange = Expression($"({overflowing}) AND d >= 3BD AND d <= 1BD");
+            Assert.Throws<OverflowException>(() => Select(input, emptyRange, enabled, out _));
         }
     }
 }

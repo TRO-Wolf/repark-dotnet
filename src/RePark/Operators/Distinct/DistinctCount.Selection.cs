@@ -73,8 +73,15 @@ internal static partial class RelationalOps
             {
                 var ordering = groupKeys.Distinct().Concat(new[] { 0, 1 }.Except(groupKeys))
                     .Select(column => new SortKey(column, false)).ToArray();
-                result = new Relation(schema, token => ReadIntegerDistinctCount(input, groupKeys, schema,
-                    ordering, options, token, condition, outputKeys));
+                result = new Relation(schema, token => Read(token, null))
+                {
+                    ReadProbe = groupKeys.Length == 1 && outputKeys.Length == 1
+                        ? (probe, token) => Read(token, probe.Ordinal == 0 ? probe.ContainsInteger : null) : null
+                };
+
+                IEnumerable<RecordBatch> Read(CancellationToken token, Func<long, bool>? contains) =>
+                    ReadIntegerDistinctCount(input, groupKeys, schema, ordering, options, token, condition,
+                        outputKeys, contains);
             }
             int key = groupKeys.Length == 1 ? System.Array.IndexOf(columns, 0) : -1;
             return result with { UniqueKey = key >= 0 ? key : null, IsFilteredDistinctCount = true };

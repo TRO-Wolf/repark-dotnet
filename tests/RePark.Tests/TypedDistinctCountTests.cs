@@ -68,6 +68,33 @@ public sealed class TypedDistinctCountTests : IDisposable
         AssertClean(metrics, options);
     }
 
+    [Theory]
+    [InlineData(0, false, true)]
+    [InlineData(1, true, false)]
+    [InlineData(0, true, true)]
+    [InlineData(1, false, false)]
+    public void SortedRunsResumeAcrossNullablePagesAndOutputRetries(int key, bool wideFirst, bool wideSecond)
+    {
+        // Repeated pairs and repeated final values meet both page boundaries
+        // and full output buffers. The nulls force a change of kernel.
+        var schema = PairSchema(wideFirst, wideSecond);
+        var rows = Enumerable.Range(0, 37).SelectMany(i =>
+            Enumerable.Range(0, i == 17 ? 3073 : 23).Select(j =>
+            {
+                long? k = i == 0 ? null : i - 18;
+                long? v = i % 4 == 1 && j == 0 ? null : j / 5;
+                return key == 0 ? new Row(k, v) : new Row(v, k);
+            })).Reverse().ToArray();
+        var options = Options with { BatchSize = 5, MaxStateRows = 257, DirectPairReduction = false };
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(rows, schema, [key], options, m => metrics = m));
+        Assert.Equal(Expected(rows, [key]), result);
+        Assert.Equal(rows.Length, metrics!.TypedDistinctCountRows);
+        Assert.Equal(rows.Distinct().LongCount(), metrics.DistinctCountUniqueRows);
+        Assert.True(metrics.SpillRuns > 0);
+        AssertClean(metrics, options);
+    }
+
     [Fact]
     public void DuplicateTuplesAndGroupsCrossSpillRunsAndEveryOutputPage()
     {

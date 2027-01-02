@@ -12,6 +12,112 @@ public sealed class FilteredParquetQueueTests
     private static readonly Schema Schema = new([
         new Field("id", Int32Type.Default, false), new Field("label", StringType.Default, true)], null);
 
+    private static readonly Schema Wide = new([
+        new Field("id", Int32Type.Default, false),
+        new Field("a", Int64Type.Default, true),
+        new Field("b", Int64Type.Default, false),
+        new Field("c", Int64Type.Default, false)], null);
+
+    [Fact]
+    public void SingleReaderEstimateBoundsBothBatchAndTotalWidth()
+    {
+        const int batch = 8192, rows = (64 << 20) / 32;
+        Assert.True(ParquetScan.PreferSingleReader(Wide, batch, rows));
+        Assert.False(ParquetScan.PreferSingleReader(Wide, batch, rows + 1));
+        Assert.False(ParquetScan.PreferSingleReader(Wide, batch, long.MaxValue));
+        Assert.False(ParquetScan.PreferSingleReader(Wide, batch - 1, rows));
+        Assert.False(ParquetScan.PreferSingleReader(Wide, batch, 0));
+        Assert.False(ParquetScan.PreferSingleReader(Schema, batch, 32));
+        Assert.False(ParquetScan.PreferSingleReader(new Schema([], null), batch, 32));
+    }
+
+    [Theory]
+    [InlineData(true, false, 3)]
+    [InlineData(true, true, 3)]
+    [InlineData(false, false, 3)]
+    [InlineData(true, false, 8)]
+    [InlineData(true, true, 8)]
+    [InlineData(false, false, 8)]
+    [InlineData(true, false, 8, 26, 3)]
+    [InlineData(true, true, 8, 17, 2)]
+    [InlineData(true, false, 8, 15, 1)]
+    public void WideScansPreservePruningOrderAndOwnership(bool filtered, bool cancel, int groups,
+        int memoryMiB = 64, int readers = 4)
+    {
+        const int size = 8192, rows = size + 3;
+        string path = Path.GetTempFileName();
+        try
+        {
+            using (var writer = new FileWriter(path, Wide))
+            {
+                for (int group = 0; group < groups; group++)
+                {
+                    var ids = Enumerable.Range(group * rows, rows);
+                    Int64Array Values() => new Int64Array.Builder().AppendRange(ids.Select(i => (long)i)).Build();
+                    using var batch = new RecordBatch(Wide, [
+                        new Int32Array.Builder().AppendRange(ids).Build(),
+                        new Int64Array.Builder().AppendNull().AppendRange(ids.Skip(1).Select(i => (long)i)).Build(),
+                        Values(), Values()], rows);
+                    writer.WriteRecordBatch(batch, rows);
+                }
+            }
+            var filter = JsonSerializer.SerializeToElement(new { op = "ge", left = new { col = "id" }, right = new { lit = rows } });
+            var source = ParquetScan.Bind(path, null, filtered ? filter : null, size, parallelism: 4);
+            var options = new EngineOptions(size, MaxMemoryBytes: memoryMiB << 20)
+                { ParquetParallelism = 4, ProfileOperators = true };
+            QueryMetrics? metrics = null;
+            using var stop = new CancellationTokenSource();
+            using var reader = QueryResources.Execute(source, options, stop.Token, m => metrics = m).GetEnumerator();
+            Assert.True(reader.MoveNext());
+            using var first = reader.Current;
+            int start = filtered ? rows : 0;
+            if (cancel)
+            {
+                stop.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+            }
+            else
+            {
+                int next = start + first.Length;
+                while (reader.MoveNext())
+                {
+                    using var batch = reader.Current;
+                    Assert.InRange(batch.Length, 1, size);
+                    Assert.Equal(Enumerable.Range(next, batch.Length), ((Int32Array)batch.Column(0)).Values.ToArray());
+                    next += batch.Length;
+                }
+                Assert.Equal(groups * rows, next);
+            }
+            reader.Dispose();
+            Assert.Equal(Enumerable.Range(start, first.Length), ((Int32Array)first.Column(0)).Values.ToArray());
+            Assert.True(first.Column(1).IsNull(0));
+            int expected = groups == 8 ? readers : filtered ? 1 : 3;
+            Assert.Equal(expected, metrics!.MaxParquetReadersPerScan);
+            Assert.Equal(filtered ? 1 : 0, metrics.ParquetRowGroupsSkipped);
+            if (expected == 1) Assert.Equal(0, metrics.ParquetQueuedBatches);
+            else Assert.InRange(metrics.PeakParquetQueuedBatches, 1, 2 * expected);
+            Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
+            Assert.Equal(0, metrics.CurrentMemoryBytes);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void WideReadAheadRequiresTwoGroupsPerReaderAndOneBatchOfHeadroom()
+    {
+        const int batch = 8192;
+        const long budget = batch * 32L * 4 * 32;
+        Assert.Equal((4, batch * 32), ParquetScan.WideReaders(Wide, batch, 4, 8, budget));
+        Assert.Equal((3, (int)((budget - 1) / 32 / 3)), ParquetScan.WideReaders(Wide, batch, 4, 8, budget - 1));
+        Assert.Equal((2, batch * 32), ParquetScan.WideReaders(Wide, batch, 4, 8, budget / 2));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch, 4, 8, budget / 2 - 1));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch, 4, 7, budget));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch, 1, 8, budget));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Wide, batch - 1, 4, 8, budget));
+        Assert.Equal((1, 0), ParquetScan.WideReaders(Schema, batch, 4, 8, budget));
+        Assert.Equal((4, 1 << 20), ParquetScan.WideReaders(Wide, batch, 4, 8, long.MaxValue));
+    }
+
     [Fact]
     public void ExtraSlotsAreBoundedAcrossReaders()
     {

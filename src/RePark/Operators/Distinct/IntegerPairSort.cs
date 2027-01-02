@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
@@ -60,8 +61,52 @@ internal static partial class RelationalOps
 
             internal long? Key => hasKey ? keyData : null;
             internal long? Value => hasValue ? valueData : null;
+            // Nulls store zero, which can always be narrowed.
+            internal ulong KeyOffset => unchecked((ulong)(keyData - int.MinValue));
+            internal ulong ValueOffset => unchecked((ulong)(valueData - int.MinValue));
+            internal bool ValueAfter(in Pair other) => hasValue && (!other.hasValue || valueData > other.valueData);
             internal bool SameKey(in Pair other) => keyData == other.keyData && hasKey == other.hasKey;
             internal bool SameValue(in Pair other) => valueData == other.valueData && hasValue == other.hasValue;
+
+            // Both slots are always written, including the zero from
+            // GetValueOrDefault for nulls. No previous pool contents escape.
+            [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+            internal static RecordBatch Int32Page(Schema schema, ReadOnlySpan<Pair> pairs, int first, byte[] payload)
+            {
+                int length = pairs.Length;
+                int width = length * sizeof(int);
+                var keys = MemoryMarshal.Cast<byte, int>(payload.AsSpan(first * width, width));
+                var values = MemoryMarshal.Cast<byte, int>(payload.AsSpan((1 - first) * width, width));
+                byte[]? keyMask = null, valueMask = null;
+                int keyNulls = 0, valueNulls = 0;
+                for (int i = 0; i < length; i++)
+                {
+                    ref readonly var pair = ref pairs[i];
+                    keys[i] = checked((int)pair.keyData);
+                    values[i] = checked((int)pair.valueData);
+                    if (!pair.hasKey) MarkNull(ref keyMask, ref keyNulls, i, length);
+                    if (!pair.hasValue) MarkNull(ref valueMask, ref valueNulls, i, length);
+                }
+                return BatchViews.Build(schema, length, column =>
+                {
+                    var mask = column == first ? keyMask : valueMask;
+                    var valid = mask is null ? ArrowBuffer.Empty : new ArrowBuffer(mask);
+                    return new Int32Array(new ArrowBuffer(payload.AsMemory(column * width, width)),
+                        valid, length, column == first ? keyNulls : valueNulls, 0);
+                });
+
+                static void MarkNull(ref byte[]? mask, ref int nulls, int index, int length)
+                {
+                    if (mask is null)
+                    {
+                        mask = new byte[(length + 7) / 8];
+                        mask.AsSpan().Fill(byte.MaxValue);
+                        if ((length & 7) != 0) mask[^1] = (byte)((1 << (length & 7)) - 1);
+                    }
+                    mask[index >> 3] &= (byte)(byte.MaxValue ^ (1 << (index & 7)));
+                    nulls++;
+                }
+            }
         }
 
         // The same comparison drives run sorting, the merge frontier, binary
@@ -126,10 +171,7 @@ internal static partial class RelationalOps
                     // Upstream may have acquired state while producing its first
                     // batch. Do not let idle capacity force a spill under pressure.
                     if (reused && count == 0 && !BufferFits(memory, buffer.Length, options))
-                    {
-                        memory.Release(32L + buffer.Length * RowBytes);
-                        buffer = [];
-                    }
+                        ReleaseBuffer();
                     if (batch.Length > 0) reused = false;
                     for (int i = 0; i < batch.Length;)
                     {
@@ -169,7 +211,7 @@ internal static partial class RelationalOps
                     memory.HeldBytes <= memory.AvailableBytes / 16 && reducer!().CanReduceClustered(first))
                 {
                     var prefix = ordered.Complete();
-                    foreach (var batch in ReplayClusteredPairs(prefix, memory, reducer())) yield return batch;
+                    foreach (var batch in ordered.Replay(prefix, memory, reducer(), token)) yield return batch;
                     files!.Delete(prefix);
                     // Fall through to the usual resident reduction of the tail.
                 }
@@ -177,7 +219,7 @@ internal static partial class RelationalOps
                 {
                     var run = ordered.Complete();
                     ReleaseBuffer();
-                    foreach (var batch in ReplayClusteredPairs(run, memory, reducer!())) yield return batch;
+                    foreach (var batch in ordered.Replay(run, memory, reducer!(), token)) yield return batch;
                     yield break;
                 }
                 else AddRun(ordered.Complete());
@@ -204,8 +246,12 @@ internal static partial class RelationalOps
                     else
                         foreach (var page in Pages(buffer, count, pageRows, memory)) yield return page.Batch;
                 }
-                resident?.Keep(buffer, memory, options);
-                buffer = [];
+                if (resident is null) Recycle(ref buffer);
+                else
+                {
+                    resident.Keep(buffer, memory, options);
+                    buffer = [];
+                }
                 yield break;
             }
 
@@ -242,8 +288,14 @@ internal static partial class RelationalOps
                 int size = (int)Math.Min(target, Math.Max(1024L, buffer.Length * 2L));
                 if (size <= buffer.Length || !memory.TryReserve(32L + size * RowBytes)) return false;
                 int old = buffer.Length;
-                System.Array.Resize(ref buffer, size);
-                if (old > 0) memory.Release(32L + old * RowBytes);
+                var larger = AcquireBuffer(size);
+                if (old > 0)
+                {
+                    buffer.AsSpan(0, count).CopyTo(larger);
+                    Recycle(ref buffer);
+                    memory.Release(32L + old * RowBytes);
+                }
+                buffer = larger;
                 return true;
             }
 
@@ -287,8 +339,9 @@ internal static partial class RelationalOps
 
             void ReleaseBuffer()
             {
-                memory.Release(32L + buffer.Length * RowBytes);
-                buffer = [];
+                int capacity = buffer.Length;
+                Recycle(ref buffer);
+                memory.Release(32L + capacity * RowBytes);
                 count = 0;
                 clustered = checkClustered;
                 multipleKeys = false;
@@ -445,7 +498,7 @@ internal static partial class RelationalOps
         }
 
         private IEnumerable<SortPage> Pages(Pair[] buffer, int count, int pageRows, ResourceAccount memory,
-            Schema? schema = null)
+            Schema? schema = null, bool reuseInt32Payload = false)
         {
             schema ??= input.Schema;
             for (int start = 0; start < count; start += pageRows)
@@ -454,13 +507,29 @@ internal static partial class RelationalOps
                 int length = Math.Min(pageRows, count - start);
                 long bytes = PageBytes(length);
                 memory.Reserve(bytes);
+                byte[]? payload = null;
                 try
                 {
-                    var batch = BatchViews.Build(schema, length, column =>
-                        Column(buffer, start, length, column == first, schema[column].DataType is Int64Type));
+                    // Two Int32 columns, including pool rounding and validity
+                    // maps, fit the existing 32-byte per-row frame reservation.
+                    RecordBatch batch;
+                    if (reuseInt32Payload && length >= 512)
+                    {
+                        payload = ArrayPool<byte>.Shared.Rent(2 * length * sizeof(int));
+                        batch = Pair.Int32Page(schema, buffer.AsSpan(start, length), first, payload);
+                    }
+                    else
+                    {
+                        batch = BatchViews.Build(schema, length, column =>
+                            Column(buffer, start, length, column == first, schema[column].DataType is Int64Type));
+                    }
                     yield return new SortPage(batch, bytes);
                 }
-                finally { memory.Release(bytes); }
+                finally
+                {
+                    if (payload is not null) ArrayPool<byte>.Shared.Return(payload);
+                    memory.Release(bytes);
+                }
             }
         }
 

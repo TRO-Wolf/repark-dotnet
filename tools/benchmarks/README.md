@@ -2,6 +2,118 @@
 
 Use the [RAM-backed analytical checks](ram-backed-analytical-checks.md) for a low-write local workflow, paired comparisons of all 22 queries with and without spill, and the isolated integer grouping results against Polars and DuckDB.
 
+The [bounded join and decimal scan study](bounded-dimensions-and-decimal-scans.md) covers Q2 and Q10 at two scales, first actions for Q21 and Q8, Q19 and Q20 variability, and serial CPU. It includes [all 22 queries](bounded-dimensions-and-decimal-scans.md#full-matrix) and the [overnight plan](../../docs/overnight-query-plan.md).
+
+The [oversized count and partial page study](oversized-counts-and-partial-pages.md) measures bounded Q13 across three sizes, Q18 decimal sums, Q8 membership reads and serial Q3, Q4 and Q8. It compares [two earlier revisions](oversized-counts-and-partial-pages.md#earlier-baseline) and includes [all 22 queries](oversized-counts-and-partial-pages.md#full-matrix).
+
+The [serial scan and bounded reduction study](serial-scans-and-bounded-reductions.md) covers Q5 and Q7 decoding, Q20 CPU, Q13 spill on both sides of the state limit and Q6 startup. It includes the [22-query results and regression repeats](serial-scans-and-bounded-reductions.md#full-matrix).
+
+The [grouped join and worker memory study](left-count-and-resident-joins.md) measures Q13 serial counts, Q20 parallel joins, Q21 worker RSS and Q6 first actions. Its [reproduction steps](left-count-and-resident-joins.md#reproduce) include allocator verification for each worker.
+
+The [spill replay and Parquet reader study](spill-replay-and-reader-width.md) measures Q21 mid-session p95, Q6 at different reader counts, Q17 run generation and serial Q13 against two earlier wheels. It includes the full 22-query comparison and same-build controls.
+
+The [bounded count and replay study](bounded-counts-and-replay.md) follows Q16 through sorting, Q21 through 60 calls on one worker, Q17 through a dense spill merge and Q6 through decimal expansion. It includes both orderings and same-build controls.
+
+The [decimal reader and first-action study](decimal-readers-and-first-actions.md) compares Q6 first batches, Q9 garbage collection, Q18 and Q21 startup and Q17 spill pages. It includes all 22 queries and same-wheel controls.
+
+The [ordered join and decimal page study](ordered-join-and-decimal-pages.md) traces Q9 allocation spikes and Q18 page churn. It measures Q21 distinct counts, worker startup and all 22 queries in three execution modes.
+
+The [resident Parquet join comparison](resident-parquet-selection.md) measures Q3, Q7 and Q10 before and after applying the existing join lookup to a filtered scan. It includes both 22-query runs with spill disabled.
+
+The [count filter and Arrow partition study](count-key-and-replay-buffers.md) measures Q21 and Q9 worker allocation, separates fresh and prestarted execution, and checks the warm regressions from the 22-query comparison.
+
+The [integer replay study](strided-replay-and-first-pull.md) checks Q9 across 96 warm calls, splits Q3 and Q21 startup at schema delivery and repeats the [five-engine grouped query](strided-replay-and-first-pull.md#five-engine-check) with and without page reuse.
+
+The [overnight comparison](overnight-shift.md) checks the opening and final engines on all 22 queries. The [worker study](overnight-workers.md) follows Q3, Q8, Q9 and Q21 from launch through repeated actions. Use the [checkpoint index](../../docs/overnight-performance-plan.md#evidence-by-checkpoint) for individual changes.
+
+The [Q3 and Q21 comparison](date-groups-and-count-joins.md) checks all 22 queries on one engine. The [date grouping study](date-group-runs.md) follows Q3 allocation and first-action time. The [second grouped join](unestimated-counts.md) shows how reading a shared Parquet scan earlier affected Q21 spill and allocation.
+
+The [filtered distinct count join study](filtered-count-join.md) follows Q21 from process launch through 52 warm calls. It checks spill avoided at SF 0.1 and the extra memory required before falling back at SF 0.25.
+
+The [membership join checks](membership-prefix-ownership.md) reproduce a missing memory reservation and cursor leak during fallback. They include Q21 at two scales and 96 generated semi and anti join cases.
+
+The [optional payload trial](optional-payload-levels.md) compares required, optional and nullable columns with a regular selection, then checks the same reader on Q8 through 24 warm actions.
+
+The [changing density study](changing-selection-density.md) checks Q8 join payload reads with sparse starts, dense tails and the opposite pattern. It compares both join orders and counts the extra key reads on fallback.
+
+The [Q9 output trial](decimal-join-output.md) separates decimal gathers from order replay. It compares both costs at two scales and checks 96 warm actions at SF 0.1.
+
+The [Q9 worker follow-up](worker-cpu-at-scale.md) checks the early CPU increase at SF 0.5 through 96 warm calls. It separates elapsed time, process CPU and compilation for fresh and prestarted sessions.
+
+The [Q9 grouping study](adaptive-text-integer-groups.md) checks string and integer keys at two scales, in isolation, with other queries and through call 96. It includes spill and high-cardinality cases.
+
+The [Q9 session and join trace](late-session-join-cpu.md) checks Q3, Q9, Q16 and Q22 again, separates driver stages from worker CPU through 96 calls and records the SF 0.5 reference issue.
+
+The [Q21 pair reader study](parallel-parquet-pairs.md) separates process launch, first execution, GC and join costs over 52 warm actions. It includes both 22-query sweeps, longer repeats and the cost of pooled Arrow buffers.
+
+The [Q8 join and payload study](selective-join-payloads.md) compares selective Parquet decoding with the ordinary scan in both join orders. It includes native call counts, dense fallback costs, bounded scratch, skew and both 22-query runs.
+
+The [filtered build study](narrowing-filtered-builds.md) checks the resident Q3 regression and measures Q3 and Q8 order selection, including sparse matches, full batches, retained memory and both 22-query modes.
+
+The [spill filter study](early-spill-selection.md) measures selection before gathering Q3 probes, checks Q21 first actions and Q9 worker CPU, and reports both 22-query sweeps and longer repeats.
+
+The [reader and worker baselines](overnight-reader-widths.md) separate resident and spilling Q3, compare one to four Parquet readers and measure Q21 startup and Q9 over 96 calls. The [native Q8 experiment](selective_payload_native/README.md) checks selective payload decoding against full projection.
+
+The [compact page and width checks](compact-page-and-width-checks.md) measure Q17 spill packing, Q21 width checks and Q9 probe text handling. They include Q7 and Q8 selection ranges, same-build controls and both 22-query modes.
+
+The [compact merge and filtered scan study](compact-merge-and-filtered-scans.md) covers Q17 range merging, Q7 and Q8 reader policy, Q21 startup and Q9 mid-session latency. It includes isolated CPU traces, unchanged-wheel controls and both full query sweeps.
+
+The [integer staging and resident filter study](integer-staging-and-resident-filter.md) covers Q21 startup, Q9 through 96 warm calls, Q17 spill CPU and the serial Q7, Q8 and Q13 regression checks. It includes both 22-query sweeps and comparisons against the earlier baseline.
+
+The [decimal range and join replay study](decimal-ranges-and-join-replay.md) separates Q6 filter time, Q9 block output, Q21 bitmap admission and Q17 spill controls. It includes paired 22-query sweeps and unchanged-wheel controls.
+
+The [compact replay and short filter study](compact-frames-and-short-filters.md) measures Q21 replay CPU, Q9 allocation over different session lengths, Q17 first actions and serial Q19. It includes 22-query comparisons in both orders and an unchanged-wheel control.
+
+The [replay and overflow routing study](replay-and-overflow-routing.md) measures Q21 counted replay, Q17 calls 49–96 and spill, and Q9 probe staging at 24 and 32 partitions. It includes the short sweep regressions and their longer checks.
+
+The [dense decimal grouping and streamed frame study](dense-sums-and-streamed-frames.md) isolates Q17 admission and Arrow output, checks Q21 across 96 profiles and explains why the Q9 reader experiment was reverted.
+
+The [Arrow partition and worker CPU study](arrow-partitions-and-worker-cpu.md) measures Q21 across 96 warm calls, separates Q9 frame reads from disposal and checks the Q17 regression with and without tiered compilation.
+
+The [replay and gather study](replay-tables-and-fixed-width-gathers.md) separates Q21 worker CPU from replay work, checks Q9 with 8, 24 and 32 partitions and measures Q7 startup across independent workers.
+
+The [typed join and decimal reduction study](typed-join-inputs-and-decimal-reduction.md) follows Q21 and Q1 through 96 calls, checks Q7 resident output and Q4 allocation, and compares all 22 queries in both orders.
+
+The [first join, sparse filter and Q21 study](first-joins-and-sparse-filters.md) separates Q7 compilation from warm cost, measures Q5 and Q6 against unchanged wheels and checks 96 Q21 calls against two baselines.
+
+The [resident join and worker latency study](resident-joins-and-worker-latency.md) isolates Q7 selection costs, checks Q21 through 96 calls and reports startup and full-suite regressions alongside the warm gains.
+
+The [worker, join replay and serial regression study](worker-pair-buffers-and-replay.md) compares 48-call Q21 sessions, separates Q9 frame reading from selection and output, and retests Q13–Q15 against two earlier builds.
+
+The [clustered sorting and lookup batch measurements](clustered-sort-and-lookup-batches.md) cover Q21 worker lifetime and sort CPU, Q10 key copying, Q9 probe batches and the memory and latency trade-offs in both execution orders.
+
+The [clustered page and composite key study](pair-pages-and-composite-misses.md) checks Q21 warm calls, Q10 allocation after admission freezes and a rejected Q9 staging change. It includes one-worker spill controls and per-query results across both full suites.
+
+The [composite grouping and spill replay measurements](composite-groups-and-spill-pages.md) compare Q10 overflow, Q21 private page allocation and Q9 date lookups at three scales. They include two-client results, unchanged-wheel controls and follow-up checks for Q1 and other regressions.
+
+The [short Parquet scan and order lookup study](short-scans-and-order-lookups.md) covers Q6 reader scheduling, Q21 startup and mask replay, Q10 filtered joins and Q9 at 750,000 orders. It includes two concurrent clients, both 22-query modes and unchanged-wheel controls.
+
+The [sparse and shared join filter study](sparse-and-shared-join-filters.md) measures Q7 selection before copying Arrow columns, Q9 price lookup spill and Q17 completed groups. It includes worker sessions, three scales and follow-up checks for individual regressions.
+
+The [grouped join filter study](grouped-join-filters.md) measures Q20 at three scales, 40-call worker sessions, Q17 spill controls and the individual regression checks.
+
+The [compact rows and partial counts study](compact-decimal-rows-and-counts.md) covers Q17 spill at two scales, Q20 startup, concurrent memory limits and the 22-query controls.
+
+The [decimal row buffer study](decimal-row-buffers.md) measures Q17 and Q20 allocation, early and late merge costs, and Q10 variability with two installs of the same wheel.
+
+The [Q1 and decimal spill study](decimal-spill-pages-and-warm-latency.md) compares exact price adjustments and private Arrow buffer reuse. It separates Q17 and Q20 worker allocation from startup, merge and session latency.
+
+The [decimal ordering study](decimal-group-ordering.md) compares Q20 pair sorting and Q17 buffer compaction, with worker CPU, spill limits and exact result checks.
+
+The [decimal input study](decimal-group-input.md) compares batch access to integer keys and Decimal128 coefficients across Q17, Q20 and a workload with 864 recurring keys.
+
+The [decimal merge cursor and EOF study](decimal-merge-cursors-and-eof.md) reproduces Q20 with unchanged-wheel controls, traces all five Q17 intermediate consolidations, and measures batch-cached merge cursors, direct column builders and direct multi-level EOF merges across SF 0.25 and SF 0.1 controls.
+
+The [decimal run width study](decimal-run-widths.md) measures Q17 and Q20 spill files, separates Q20 accumulation from merging, and explains why we kept the existing sort.
+
+The [dense refill and worker counter study](dense-refill-and-worker-counters.md) compares Q17 with a recurring-key workload, checks Q7 and Q8 with simultaneous clients and measures CPU and resident memory on the same Q9, Q21 and Q20 actions.
+
+The [decimal refill and pair index study](decimal-refill-and-pair-index.md) measures Q17 write volume, Q20 first-batch time and allocation, and Q7 residency across 24 fresh workers.
+
+The [decimal spill and semi-join study](decimal-widths-and-semi-joins.md) breaks down Q17 writes, separates Q18 and Q20 schema arrival from first-batch time and compares Q7 and Q8 with and without extra Parquet read-ahead.
+
+The [decimal merge and join replay study](merge-and-join-replay.md) profiles Q17 run generation and merging, measures first SQL actions and explains why we dropped the Q9 and Q21 buffer reuse changes.
+
 The [Q17, Q16 and startup study](decimal-spill-sort-startup.md) measures typed decimal spill runs, in-memory sorting and first SQL actions. It includes both 22-query checks and repeats the individual bounded slowdowns.
 
 The [integer grouping study](integer-group-pages.md) compares paged state and direct lookup with the typed Arrow baseline. It includes skewed and sparse controls, first actions, GC and a bounded Q17 spill profile.
@@ -45,6 +157,8 @@ The [decimal argument study](decimal-arguments.md) measures Q1 with and without 
 The [0.92 operator study](operator-profiles.md) measures joins, grouping, distinct counts, sorting, ranking windows and forced spill on uniform and skewed inputs. It includes separate timings for Arrow collection and conversion to Polars and pandas.
 
 The [0.93 UTF-8 study](utf8-search.md) compares two installed wheels across all 22 queries with one core, four cores, bounded state and two concurrent clients. The [matrix runner](run_tpch_matrix.py) verifies report identity and resource limits across clients and both execution orders. See the [reproduction instructions](utf8-search.md#reproduce-the-comparisons) for CPU selection and local resource supervision.
+
+The reference defaults to the execution lane count. To run DuckDB with a single thread, add `--duckdb-threads 1` to the matrix command. This keeps RePark execution lanes, Parquet readers and CPU placement unchanged. The runner checks the requested count in every client report. Keep the same reference setting for the control and both orders of each comparison. Report unequal engine thread counts and avoid using those times for a head-to-head speed claim.
 
 The matrix modes `spill` and `parallel-spill` enable spill with the default 256 MiB and 1,000,000-row limits on one and four workers. The `serial` and `parallel` modes use the same limits with spill disabled. Use `bounded` for one worker with spill enabled, 64 MiB and 32,768 state rows. A spill-enabled run can finish entirely in memory. Check `spillRuns` in the profiles before drawing conclusions about disk costs.
 

@@ -7,6 +7,7 @@ public sealed partial class ParallelIntegerPairSortTests
     [Theory]
     [InlineData(1)]
     [InlineData(7)]
+    [InlineData(8)]
     [InlineData(19)]
     public void ClusteredSingleSerialGroupOrdersOnlyTheNullableSecondField(int count)
     {

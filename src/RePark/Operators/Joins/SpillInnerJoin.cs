@@ -33,8 +33,13 @@ internal static partial class RelationalOps
             if (options.BatchSize < 512 && estimate is { ExactRows: true } cost &&
                 cost.Rows > options.MaxStateRows) return null;
 
-            // A key-only build without a uniqueness proof must retain every
-            // match. Only the proven case above may use a membership set.
+            // Key-only builds without a uniqueness proof must preserve
+            // duplicates. A typed hash table avoids boxing each decimal
+            // while still replaying the prefix on an admission failure.
+            if (options.BatchJoinProbe && buildKeys.Length == 2 && payload.Length == 0 &&
+                IsIntegerDecimalPair(build.Schema, buildKeys))
+                return BufferedJoin<IntegerDecimalJoinPair>(probe, build, probeKeys, buildKeys,
+                    payload, output, JoinMode.Inner, options, built);
             bool keyOnly = options.CompactKeyJoin && payload.Length == 0 && buildKeys is [0];
             bool directSpill = keyOnly || (payload.Length == 1 &&
                 build.Schema[payload[0]].DataType is Date32Type or Decimal128Type);
@@ -69,6 +74,21 @@ internal static partial class RelationalOps
 
             if (!choice.BuildLeft)
             {
+                if (!compact && options.RuntimeJoinFilters && options.BatchJoinProbe && options.ArrowJoinSpill &&
+                    options.JoinStrategy == JoinStrategy.Auto && options.MaxStateRows >= 1024 &&
+                    choice.Left is { Source: "inner-join" } &&
+                    choice.Right is { Source: "parquet-footer" } cost &&
+                    rightKeys.Length == 1 && right.Schema[rightKeys[0]].DataType is Int32Type or Int64Type &&
+                    // A build-first join can lend a sparse filter to the Parquet reader.
+                    // Preserve that opportunity instead of decoding the entire probe.
+                    left.ChainFilter?.PayloadLimit is null &&
+                    ShouldFilterDimension(right.Schema, rightColumns, cost, options) &&
+                    QueryResources.Current.AvailableMemoryBytes >= 32L << 20)
+                {
+                    foreach (var batch in FilterDimensionBuild(left, right, leftKeys, rightKeys, rightColumns,
+                        schema, options, Built, ct)) yield return batch;
+                    yield break;
+                }
                 var buffered = compact ? null : Buffered(left, right, leftKeys, rightKeys,
                     rightColumns, schema, choice.Right, Built);
                 var batches = buffered?.Read(ct) ??

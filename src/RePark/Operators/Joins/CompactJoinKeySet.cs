@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
@@ -18,7 +19,7 @@ internal sealed class CompactJoinKeySet : IDisposable
     private readonly bool allowDuplicates;
     private readonly bool allowBitmap;
     private long[] keys = [];
-    private bool hasZero, disposed;
+    private bool hasZero, disposed, rented;
     private long minimum;
     internal bool IsBitmap { get; private set; }
 
@@ -33,13 +34,129 @@ internal sealed class CompactJoinKeySet : IDisposable
     internal int Count { get; private set; }
     internal long HeldBytes => memory.HeldBytes;
 
+    // A unique partition has at least rows - 1 nonzero keys. Keep the
+    // usual 3/4 load factor. A declined hint or a zero-free partition at
+    // the exact growth boundary can still take the incremental path.
+    internal bool TryAddReplay(IArrowArray column, long rows, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        token.ThrowIfCancellationRequested();
+        if (keys.Length == 0 && !allowDuplicates && !allowBitmap && rows > 1 && rows <= maxRows)
+        {
+            long required = ((rows - 1) * 4 + 2) / 3;
+            if (required is > InitialCapacity and <= MaximumCapacity)
+                Grow(0, token, (int)BitOperations.RoundUpToPowerOf2((uint)required));
+        }
+        // Prove the entire frame fits before skipping incremental row checks.
+        // A hint alone does not guarantee capacity (including zero).
+        if (!allowDuplicates && !allowBitmap && column.NullCount == 0 && column.Length <= maxRows - Count)
+        {
+            if (column is Int64Array longs) return AddReplayValues(longs, token);
+            return AddReplayValues((Int32Array)column, token);
+        }
+        return AddPrefix(column, token) == column.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool AddReplayValues<T>(PrimitiveArray<T> column, CancellationToken token)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        // Only speculate with a large rented table. Check each frame before
+        // writing any bits. A later outlier takes the accounted transition
+        // back to hashing through TryAdd, with the prefix still intact.
+        if (rented && keys.Length >= 16_384 && column.Length <= keys.Length &&
+            (IsBitmap || Count == 0 && column.Length >= 64))
+        {
+            if (column.Values.IndexOfAnyExceptInRange(T.Zero, T.CreateChecked(keys.Length * 64 - 1)) < 0)
+            {
+                IsBitmap = true;
+                AddReplayBits(column.Values, token);
+                return true;
+            }
+        }
+        if (IsBitmap || column.Length > keys.Length * 3L / 4 - Count + (hasZero ? 1 : 0))
+            return AddValues(column, token) == column.Length;
+
+        var table = keys;
+        var values = column.Values;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            long key = long.CreateChecked(values[row]);
+            if (key == 0)
+            {
+                if (hasZero) throw new InvalidOperationException("Compact join build keys must be unique.");
+                hasZero = true;
+            }
+            else
+            {
+                int slot = FindSlot(table, key, token);
+                if (table[slot] != 0) throw new InvalidOperationException("Compact join build keys must be unique.");
+                table[slot] = key;
+            }
+            Count++;
+        }
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void AddReplayBits<T>(ReadOnlySpan<T> values, CancellationToken token)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        var table = keys;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            int bit = int.CreateChecked(values[row]);
+            if (bit == 0)
+            {
+                if (hasZero) throw new InvalidOperationException("Compact join build keys must be unique.");
+                hasZero = true;
+            }
+            else
+            {
+                ref long word = ref table[bit >> 6];
+                long mask = 1L << (bit & 63);
+                if ((word & mask) != 0) throw new InvalidOperationException("Compact join build keys must be unique.");
+                word |= mask;
+            }
+            Count++;
+        }
+    }
+
+    // Include skipped nulls in the consumed prefix. The first refused
+    // row belongs to the overflow stream and must be replayed exactly once.
+    internal int AddPrefix(IArrowArray column, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        token.ThrowIfCancellationRequested();
+        return column is Int64Array longs ? AddValues(longs, token) : AddValues((Int32Array)column, token);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int AddValues<T>(PrimitiveArray<T> column, CancellationToken token)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        var values = column.Values;
+        bool nullable = column.NullCount != 0;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            if (nullable && !column.IsValid(row)) continue;
+            if (!TryAdd(long.CreateChecked(values[row]), token)) return row;
+        }
+        return values.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryAdd(long key, CancellationToken token = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         token.ThrowIfCancellationRequested();
         // An existence test needs only one copy. A duplicate in an inner
         // join still breaks the uniqueness proof, even when the set is full.
-        if (Contains(key))
+        int slot = key != 0 && !IsBitmap && keys.Length != 0 ? FindSlot(keys, key, token) : -1;
+        if (slot >= 0 ? keys[slot] != 0 : Contains(key))
         {
             if (allowDuplicates) return true;
             throw new InvalidOperationException("Compact join build keys must be unique.");
@@ -48,11 +165,15 @@ internal sealed class CompactJoinKeySet : IDisposable
 
         int occupied = Count - (hasZero ? 1 : 0);
         bool full = IsBitmap ? Offset(key) >= (ulong)keys.Length * 64 : occupied >= keys.Length * 3L / 4;
-        if ((keys.Length == 0 || key != 0 && full) && !Grow(key, token)) return false;
+        if (keys.Length == 0 || key != 0 && full)
+        {
+            if (!Grow(key, token)) return false;
+            slot = -1;
+        }
 
         if (key == 0) hasZero = true;
         else if (IsBitmap) Mark(keys, Offset(key));
-        else Insert(keys, key, token);
+        else keys[slot >= 0 ? slot : FindSlot(keys, key, token)] = key;
         Count++;
         return true;
     }
@@ -177,10 +298,10 @@ internal sealed class CompactJoinKeySet : IDisposable
 
     private static void Mark(long[] words, ulong bit) => words[bit >> 6] |= 1L << (int)(bit & 63);
 
-    private bool Grow(long key, CancellationToken token)
+    private bool Grow(long key, CancellationToken token, int initialCapacity = InitialCapacity)
     {
         if (keys.Length == MaximumCapacity) return false;
-        int capacity = keys.Length == 0 ? InitialCapacity : keys.Length * 2;
+        int capacity = keys.Length == 0 ? initialCapacity : keys.Length * 2;
         long start = key;
         bool bitmap = false;
         if (IsBitmap)
@@ -217,9 +338,22 @@ internal sealed class CompactJoinKeySet : IDisposable
         if (nextHeldBytes > (memory.HeldBytes + memory.AvailableBytes) / 3) return false;
         long reservation = nextArrayBytes + (keys.Length == 0 ? OverheadBytes : 0);
         if (!memory.TryReserve(reservation)) return false;
+        long[]? borrowed = null;
         try
         {
-            var next = new long[capacity];
+            // Only a replay hint supplies a larger initial capacity. Keep the
+            // hash mask and reservation exact even if the pool returns more.
+            if (initialCapacity is >= 4096 and <= 32768)
+            {
+                var candidate = ArrayPool<long>.Shared.Rent(capacity);
+                if (candidate.Length == capacity)
+                {
+                    borrowed = candidate;
+                    System.Array.Clear(borrowed);
+                }
+                else ArrayPool<long>.Shared.Return(candidate);
+            }
+            var next = borrowed ?? new long[capacity];
             if (!IsBitmap)
             {
                 for (int slot = 0; slot < keys.Length; slot++)
@@ -247,7 +381,10 @@ internal sealed class CompactJoinKeySet : IDisposable
             }
             token.ThrowIfCancellationRequested();
             long previousBytes = keys.Length == 0 ? 0 : ArrayHeaderBytes + keys.Length * (long)sizeof(long);
+            if (rented) ArrayPool<long>.Shared.Return(keys, clearArray: true);
             keys = next;
+            rented = borrowed is not null;
+            borrowed = null;
             minimum = start;
             IsBitmap = bitmap;
             if (previousBytes != 0) memory.Release(previousBytes);
@@ -257,21 +394,26 @@ internal sealed class CompactJoinKeySet : IDisposable
         finally
         {
             // Allocation or cancellation leaves the original table usable.
+            if (borrowed is not null) ArrayPool<long>.Shared.Return(borrowed, clearArray: true);
             if (reservation != 0) memory.Release(reservation);
         }
     }
 
-    private static void Insert(long[] table, long key, CancellationToken token)
+    private static void Insert(long[] table, long key, CancellationToken token) =>
+        table[FindSlot(table, key, token)] = key;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FindSlot(long[] table, long key, CancellationToken token)
     {
         int mask = table.Length - 1;
         int slot = (int)(Hash(key) & (uint)mask);
         int probes = 0;
-        while (table[slot] != 0)
+        while (table[slot] != 0 && table[slot] != key)
         {
             if ((++probes & 1023) == 0) token.ThrowIfCancellationRequested();
             slot = (slot + 1) & mask;
         }
-        table[slot] = key;
+        return slot;
     }
 
     private static ulong Hash(long key)
@@ -286,6 +428,7 @@ internal sealed class CompactJoinKeySet : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        if (rented) ArrayPool<long>.Shared.Return(keys, clearArray: true);
         keys = [];
         IsBitmap = false;
         hasZero = false;

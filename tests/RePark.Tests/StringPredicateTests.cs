@@ -44,6 +44,9 @@ public sealed class StringPredicateTests : IDisposable
             "s = other", "s <> other", "NOT (s = other)", "missing = ''", "NOT (missing = '')",
             "s = '😀' OR s = 'SHIP'", "NOT (s = '😀' OR s = 'SHIP')",
             "s = 'A' OR s = '\0'", "s = '12345678' OR s = 'abcdefgh'", "s = 'é' OR s = 'A\0'",
+            // Different widths can have the same zero-padded prefix.
+            "s = '' OR s = 'A'", "s = 'A' OR s = 'é'", "NOT (s = 'A\0' OR s = 'B')",
+            "s = '12345678' OR s = '1234567'", "s = '12345678' OR s = '123456789'",
             "s = 'AIR' OR s = 'AIR REG'", "NOT (s = 'AIR' OR s = 'AIR REG')",
             "s = 'SM CASE' OR s = 'SM BOX' OR s = 'SM PACK' OR s = 'SM PKG'",
             "s = '' OR s = 'A' OR s = 'é' OR s = '😀' OR s = '�' OR s = '12345678'",

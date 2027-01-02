@@ -24,7 +24,17 @@ Set `max_memory_bytes` to bound simultaneously retained operator state, `max_spi
 
 For example, eight 256 MiB query reservations and eight 1 GiB disk allowances can claim up to 2 GiB of tracked state and 8 GiB of live spill. Measure the additional working set and filesystem headroom on the intended host. A large result consumed with `collect()` also needs memory in Python. Use `with frame.iter_batches() as batches` to stream results and release a partially consumed query.
 
+Clustered distinct-count runs with two physical Int32 columns and decimal group runs can [reuse Arrow IPC read buffers](../tools/benchmarks/spill-replay-and-reader-width.md#q21-in-one-worker). The reservation covers pool rounding. A reader keeps its page until the reducer advances or closes. Returning the page releases the query charge, while the shared pool may keep idle storage. Track worker RSS alongside pause time and the query profile.
+
+For memory-sensitive Linux jobs, compare the [Arrow allocators](../tools/benchmarks/left-count-and-resident-joins.md#q21-worker-memory) in separate disposable processes. Set `ARROW_DEFAULT_MEMORY_POOL=system` in the test environment before starting Python and use `--expect-arrow-pool system` with `tools.benchmarks.tpch_cold_actions`. The flag verifies the worker after the final timed action. It leaves the pool unchanged. Check tail latency alongside RSS before adopting a job-specific override.
+
 ### Find expensive aggregate stages
+
+`leftJoinCount` reports a [left join and grouped count](../tools/benchmarks/left-count-and-resident-joins.md#serial-q13) together. With spill enabled, the [bounded count](../tools/benchmarks/serial-scans-and-bounded-reductions.md#bounded-q20-and-q13) can stream right matches into a small table of left keys. Above that limit, [verified consecutive integer keys](../tools/benchmarks/oversized-counts-and-partial-pages.md#oversized-q13) can use up to four ranges. The first stays in memory and each later range spills only matching offsets with non-null payloads. A child `join` indicates the ordinary fallback. Inspect `spillRuns` and `spillBytesWritten` alongside the plan, since the range path can also write spill files.
+
+Look for `filtered-group-keys` in `joinOrders` when a small dimension filters a [completed grouped build](../tools/benchmarks/left-count-and-resident-joins.md#parallel-q20). Compare `buildRows` and `buildStateBytes` on the corresponding entry in `joinDecisions`.
+
+For a [bounded dimension join](join-planning.md#filtering-an-oversized-dimension), compare `joinFilterProbeRows`, `joinFilterRejectedRows` and `bufferedInnerJoinRows` with the build decision. A smaller build can eliminate spill runs while increasing the time to first output. For single-key decimal MIN or MAX, compare `partialAggregationInputRows` with `finalPartialRows` and check `partialOrderFallbacks` for late disorder. See the [bounded comparison](../tools/benchmarks/bounded-dimensions-and-decimal-scans.md#bounded-q2-and-q10).
 
 Call `profile()` on a representative frame in a disposable environment. It executes the query again. Rank operators by exclusive time to find the work each operator performed itself.
 
@@ -87,15 +97,27 @@ Use `frame.profile()` to inspect work done by the native Parquet data readers. I
 
 | Profile field | Interpretation |
 | --- | --- |
-| `parquetDecoderCalls` | Completed Arrow record batch pulls, including end-of-stream responses. Early close can leave a reader short of its final pull. |
+| `parquetDecoderCalls` | Completed decoder pulls, including end-of-stream responses. A pair reader counts one pull per assembled batch and one completion check per exhausted group. Early close can leave a reader short of its final pull. |
 | `parquetDecoderBatches` | Non-null batches returned by those pulls, before slicing for the consumer. |
 | `parquetDecoderRows`, `maxParquetDecoderBatchRows` | Total physical rows and the largest physical batch. Repeated scans and read-ahead can include rows the consumer never sees. |
-| `parquetDecoderMilliseconds` | Sum of elapsed time inside the pulls, including I/O. Concurrent readers can overlap. |
+| `parquetDecimalRows` | Physical rows decoded by the [fixed-width decimal reader](../src/RePark/Storage/Parquet/ParquetFixedWidthRead.cs) before predicates. A batch with multiple decimal columns contributes its row count once. |
+| `parquetPairRows` | Physical rows before predicates from the [parallel integer pair reader](../tools/benchmarks/parallel-parquet-pairs.md) or the [serial key and two dates reader](../tools/benchmarks/oversized-counts-and-partial-pages.md#serial-scans). Each row counts once per scan. A sparse membership key alone is excluded. |
+| `parquetDecoderMilliseconds` | Sum of elapsed time inside the pulls, including I/O. Pair pulls include physical reads, null expansion and Arrow buffer construction. Concurrent readers can overlap. |
 | `parquetReaderWaitMilliseconds` | Time the driver spent waiting on incomplete parallel reader channels. Serial reads have no channel wait. |
 
 These counters exclude footer setup, replay of already decoded pages, low-level selective payload gathers and separate Iceberg delete-file reads. A late-materialized scan counts the Arrow predicate batches. The driver collects parallel job totals after joining the readers, including work completed before cancellation. A row group can require many pulls and a single pull can span several groups. Compare batch counts and rows with `parquetColumnChunksRead` and `maxParquetReadersPerScan`. Adding reader wait to pull time would double-count overlapping work.
 
 An exhaustive pinned scan can pull several logical batches together. The [sizing rule](../src/RePark/Storage/Parquet/ParquetParallelScan.cs) requires parallel readers, no predicate or prefix verification, one to three fixed-width integer, date or Decimal128 fields and a logical size between 4,096 and 16,384 rows. It caps one pull at eight logical batches, 65,536 rows and an estimated 2 MiB. Estimated payload for the reader slots and driver together must fit one thirty-second of available state memory. Consumers still receive logical slices. The estimate excludes native decoder workspace and retained downstream views. Compare worker and process-tree RSS alongside tracked state when changing reader counts.
+
+On little-endian hosts, a local parallel scan can decode flat projections of two to six Int32, Int64, Date32 or Decimal128 columns into pooled Arrow buffers. This path requires at least one decimal and all decimals must use physical Int64 storage. The reader expands optional values from the end, clears null slots and sign-extends unscaled amounts in place. It preserves precision and scale. AVX2 hosts expand four unscaled amounts per step and handle the remaining values individually. Other supported hosts use the scalar loop. The Arrow arrays own their buffers, so a returned slice survives the next rental. Coalesced reads, enlarged batches, Iceberg scans, sparse probes, verified prefixes and incompatible schemas keep their existing readers.
+
+The [mixed reader](../tools/benchmarks/bounded-dimensions-and-decimal-scans.md#serial-cpu-and-variability) accepts up to seven columns, with one or two strings, at least two Int64-backed decimals and at least one integer or date. It keeps strings in native Arrow batches and advances the numeric readers by the actual length of each text batch. Both serial and parallel scans count these rows once in `parquetDecimalRows`. Serial scans can also decode two integer keys and one decimal directly. Check `parquetLateDecodedValues` separately for sparse probes.
+
+This path supports 1,024 to 8,192 rows per batch. All reader scratch together must fit one sixteenth of available query memory. At the maximum batch size each reader reserves 146 KiB. Four idle builders can retain up to 512 KiB of payload per worker after the readers finish. The ordinary Arrow pool and scan queues are separate. See the [first-batch and GC results](../tools/benchmarks/decimal-readers-and-first-actions.md#parquet-reads).
+
+When replaying a filter mask on two Int64 columns, the [selection code](../src/RePark/Arrow/SelectionOutput.cs) can reserve one builder per enumeration. At 1,024–8,192 rows the builder needs at most 64 KiB and must fit one sixty-fourth of available state memory. Contiguous selections keep their shared slices. For other selections, each null-free column gets its own reference-counted Arrow buffer. A column with nulls uses the usual gather. See the [Q21 worker measurements](../tools/benchmarks/bounded-counts-and-replay.md#q21-long-sessions).
+
+For short wide local filters with at least two row groups per requested reader, the engine can [reduce the reader count](../tools/benchmarks/spill-replay-and-reader-width.md#q6-reader-scheduling) to fit an extra batch per reader within one thirty-second of available state memory. Each extra slot is capped at 1 MiB. If fewer than two readers fit, the scan stays serial. Check `maxParquetReadersPerScan`, `peakParquetQueuedBytes` and worker CPU when raising the configured maximum.
 
 For enlarged local parallel pulls, try `Session(buffer_parquet_input=True)` in Python or `EngineOptions.BufferParquetInput` in C#. The wire option is `options.bufferParquetInput`. It enables a 64 KiB native input buffer to read compressed data incrementally. The default is off. Serial scans, ordinary pulls, captured worker images and remote streams keep their existing behavior.
 
@@ -152,4 +174,15 @@ Replicated coordinator failover, multi-tenant services and stateful event-time p
 
 For a single safe filter on an eligible local Parquet scan, RePark .NET can read predicate columns first and skip spans of unwanted payload values. The cost check currently requires at most 1/64 estimated matches in a row group. Estimates only select the reader. Every retained row still passes the full predicate. Unsupported types, insufficient scratch memory and less selective groups use ordinary Arrow decoding. Iceberg delete application keeps its existing reader.
 
-Inspect `parquetLatePredicateRows`, `parquetLateMaterializedValues` and `parquetLateSkippedValues` in a profile. The last two count values across payload columns. Native readers may decompress a page while skipping values, so these counters do not measure bytes read. Set `Session(late_parquet_materialization=False)` for a control run. Independent footer pruning can also use a supported necessary conjunct when the entire predicate is safe to evaluate.
+An eligible [parallel inner join](join-planning.md#selecting-parquet-payloads-with-an-inner-join) can also read a fact key first and select payloads with a completed bitset. The join still checks every returned row. Use `Session(late_parquet_materialization=False)` for a control run. Independent footer pruning can also use a supported necessary conjunct when the entire predicate is safe to evaluate.
+
+| Profile counter | Meaning |
+| --- | --- |
+| `parquetLatePredicateRows` | Input rows processed by a selective predicate or join key reader. Groups that switch back to the ordinary projection contribute zero. |
+| `parquetLateMaterializedValues` | Selected payload positions across columns, including nulls. |
+| `parquetLateDecodedValues` | Positions returned by native payload reads, including nulls and gaps between nearby matches. |
+| `parquetLateSkippedValues` | Payload positions skipped explicitly or left in an unread suffix. |
+| `parquetLateReadCalls` | Successful native payload `ReadBatch` calls. |
+| `parquetLateSkipCalls` | Successful native payload `Skip` calls. Unread suffixes require no call. |
+
+The ordinary Arrow decoder timer includes key batches and any dense retries. It excludes the separate native payload calls. Compare end-to-end time and process CPU when switching paths. Native readers may decompress pages while skipping values, so these counters cannot tell you how many bytes came from storage.

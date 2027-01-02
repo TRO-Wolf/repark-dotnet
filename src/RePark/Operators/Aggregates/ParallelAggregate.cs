@@ -1,3 +1,5 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -60,10 +62,38 @@ internal static partial class RelationalOps
             return true;
         }
 
+        // Once every shard is full the key set is immutable, even across
+        // nullable batches. Collisions can only cause extra dictionary probes.
+        internal static int[]? BuildResidentFilter(AggregateShard[] shards, int capacity,
+            ResourceAccount memory, CancellationToken token)
+        {
+            foreach (var shard in shards)
+                if (shard.Groups.Count != capacity) return null;
+            // Up to one word per group and 16 KiB in total. Preserve the
+            // reducer's headroom when the query is close to its memory limit.
+            int words = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Min(4096, capacity * shards.Length));
+            long bytes = 32L + words * sizeof(int);
+            if (bytes > memory.AvailableBytes / 256 || !memory.TryReserve(bytes)) return null;
+            var bits = new int[words];
+            int visited = 0;
+            foreach (var shard in shards)
+                foreach (var key in shard.Groups.Keys)
+                {
+                    if ((visited++ & 1023) == 0) token.ThrowIfCancellationRequested();
+                    if (key.Value is not long value) continue;
+                    int hash = value.GetHashCode();
+                    bits[(hash >>> 5) & (words - 1)] |= 1 << (hash & 31);
+                }
+            return bits;
+        }
+
         // SUM(x) and COUNT(x) have the same validity. Bind the buffers once for
         // non-null windows and leave misses in input order for the spill reducer.
-        internal int AddSumCount<T>(PrimitiveArray<T> keys, Decimal128Array values, int start, int length,
-            int sum, int[] overflow, CancellationToken token) where T : struct, System.Numerics.IBinaryInteger<T>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal static int AddSumCount<T>(AggregateShard[] shards, PrimitiveArray<T> keys,
+            Decimal128Array values, int start, int length, int sum, int[] overflow, int[]? filter,
+            CancellationToken token)
+            where T : struct, IBinaryInteger<T>
         {
             var input = keys.Values;
             var coefficients = values.Data.Buffers[1].Span.Slice(values.Offset * 16, values.Length * 16);
@@ -71,11 +101,23 @@ internal static partial class RelationalOps
             for (int row = start; row < start + length; row++)
             {
                 if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                var state = Find(new IntegerGroup(long.CreateChecked(input[row])), 2);
+                long value = long.CreateChecked(input[row]);
+                if (filter is not null)
+                {
+                    int hash = value.GetHashCode();
+                    if ((filter[(hash >>> 5) & (filter.Length - 1)] & (1 << (hash & 31))) == 0)
+                    {
+                        overflow[count++] = row;
+                        continue;
+                    }
+                }
+                var key = new IntegerGroup(value);
+                var shard = shards[shards.Length == 1 ? 0 : key.Shard(shards.Length)];
+                var state = shard.Find(key, 2);
                 if (state is null) overflow[count++] = row;
                 else
                 {
-                    state[sum].AddPresent(coefficients, row, memory);
+                    state[sum].AddPresent(coefficients, row, shard.memory);
                     state[1 - sum].AddPresentCount();
                 }
             }
@@ -89,7 +131,7 @@ internal static partial class RelationalOps
     private const int MinParallelWindow = 512;
 
     private static IEnumerable<RecordBatch> ParallelAggregate(Relation input, int key, Metric[] metrics,
-        Schema output, EngineOptions options, int capacity, int window, long wideBytes,
+        Schema output, EngineOptions options, int capacity, int window, long wideBytes, bool expanded,
         Func<Relation, EngineOptions, CancellationToken, IEnumerable<RecordBatch>> ordered, CancellationToken ct)
     {
         var resources = QueryResources.Current;
@@ -116,7 +158,12 @@ internal static partial class RelationalOps
             {
                 var parallel = new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = token };
                 int sum = metrics[0].Kind == AggregateKind.Sum ? 0 : 1;
-                bool sumCount = workers == 1 && options.BatchDecimalExpressions && options.FuseMultiAggregate &&
+                // The same shards can be updated in input order. Skip building
+                // parallel routing lists after a window of mostly misses.
+                bool overflowHeavy = false;
+                using var filterMemory = resources.MemoryAccount("Aggregate resident filter");
+                int[]? filter = null;
+                bool sumCount = options.BatchDecimalExpressions && options.FuseMultiAggregate &&
                     metrics.Length == 2 && metrics[sum] is { Kind: AggregateKind.Sum, DecimalInput: not null } &&
                     metrics[1 - sum].Kind == AggregateKind.Count && metrics[0].Input == metrics[1].Input;
                 long resident = 0, overflow = 0;
@@ -129,12 +176,15 @@ internal static partial class RelationalOps
                         token.ThrowIfCancellationRequested();
                         int length = Math.Min(window, batch.Length - start);
                         int count = 0;
-                        if (sumCount && column.NullCount == 0 &&
+                        if (sumCount && (expanded || overflowHeavy) && column.NullCount == 0 &&
                             batch.Column(metrics[sum].Input) is Decimal128Array { NullCount: 0 } values)
                         {
+                            if (overflowHeavy && filter is null && length >= MinParallelWindow)
+                                filter = AggregateShard.BuildResidentFilter(shards, capacity, filterMemory, token);
                             count = column is Int64Array wide
-                                ? shards[0].AddSumCount(wide, values, start, length, sum, next, token)
-                                : shards[0].AddSumCount((Int32Array)column, values, start, length, sum, next, token);
+                                ? AggregateShard.AddSumCount(shards, wide, values, start, length, sum, next, filter, token)
+                                : AggregateShard.AddSumCount(shards, (Int32Array)column, values, start, length,
+                                    sum, next, filter, token);
                         }
                         else if (workers == 1 || length < MinParallelWindow)
                         {
@@ -149,6 +199,7 @@ internal static partial class RelationalOps
                             }
                         }
                         else count = ReduceShards(batch, column, start, length);
+                        overflowHeavy = count * 4 >= length * 3;
                         resident += length - count;
                         overflow += count;
                         if (count > 0)

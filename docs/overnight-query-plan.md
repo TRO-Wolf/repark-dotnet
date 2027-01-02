@@ -1,0 +1,32 @@
+# Overnight query plan
+
+Budget eight hours from the first preflight check. This is a handoff for a local run. No timer or hosted benchmark is enabled. Use the [latest comparison](../tools/benchmarks/bounded-dimensions-and-decimal-scans.md) to choose the first experiment. Re-rank after the control run. Keep a failed experiment as a short finding and spend the remaining window on the next measured cost.
+
+## Operating limits
+
+* Use a clean branch in the public RePark .NET checkout. Record the starting SHA, pinned SDK, Python version and hashes of the installed Release wheels. Give the baseline two separate environments for the same-build control. Never refresh the baseline halfway through a comparison.
+* Use the [RAM-backed setup](../tools/benchmarks/ram-backed-analytical-checks.md) and [reproduction settings](../tools/benchmarks/bounded-dimensions-and-decimal-scans.md#reproduce). Confirm tmpfs with `findmnt`. Use a private directory with mode 0700 for archive copies, builds, bundles, virtual environments, generated Parquet, spill, profiles and logs. Use cached locked packages offline. Keep ordinary source edits and Git metadata in the checkout.
+* Run all data work under `scripts/iceberg/offline.sh` on loopback. Use deterministic DuckDB generation with one reference thread and disposable local catalogs. No production identifiers, credentials or table access. Do not publish packages, merge branches or dispatch CI benchmarks.
+* On the reference host, supervise builds, tests and benchmarks with `scripts/ci/watch_resources.py` at 250 ms intervals. Require 60 GiB effective available RAM and 32 GiB free on **each** of scratch and the checkout volume. Log `pswpout` from `/proc/vmstat` at every boundary. If it climbs, stop admitting jobs, drain the current pair and recheck. On a guard trip, stop the workload, check for leftover children and remove only scratch owned by this run. Defer scale work if headroom is insufficient. Do not redirect to disk.
+* Use one performance pair at a time on the same physical cores. Keep builds and correctness tests off those cores and their SMT siblings. If a run is interrupted or the host becomes busy, discard the entire affected pair and repeat it. Keep timings separate from profiles.
+
+## Work windows
+
+| Elapsed time | Work and decision |
+| --- | --- |
+| 00:00–00:40 | Verify resources, isolation and wheel identity. Run A/A across all 22 queries at SF 0.1 in serial, parallel and bounded modes. Record the top three warm and cold gaps to DuckDB per mode. Reproduce the slowest individual regression before editing. |
+| 00:40–02:00 | Measure bounded Q10 and Q2 at SF 0.1 and 0.25. For Q10 separate customer build, string grouping, ordered overflow and top-k. Compare the row cap just below and above the observed group count. Try reducing repeated string key materialization before adding state. For Q2 profile partsupp replay, verify the number of decimal runs and include a late out-of-order key. Reject any change that loses duplicate join rows or trades fewer runs for more live state beyond the cap. |
+| 02:00–03:15 | Split Q21 and Q8 first actions into worker launch, schema, schema-to-first-pull and conversion. Compare fresh and prestarted workers separately. For Q21 count the rows admitted to each join and the bytes replayed when the prefix is too large. Try reducing work before the first pull. For Q8 protect the sparse reader at both sizes and repeat at 32 MiB. Compare the same selection with late materialization disabled. |
+| 03:15–04:15 | Alternate Q19 and Q20 in both directions with 36 warm calls. Run serial and four-lane comparisons separately. Track per-session median, median absolute deviation, p95 and maximum. Align outliers with Gen 2 collections, pause time, decoder wait and worker RSS. Require a repeat on an otherwise idle CPU set before changing scheduling. |
+| 04:15–05:20 | Recheck serial Q1, Q2, Q15, Q17, Q22 and the new repeat losses. Compare against both the opening wheel and `58ca048`. Separate scan CPU from grouping and page replay. Only change a path if both orders reproduce a cost above control movement. Test forced fallbacks and a query that never enters the changed path. |
+| 05:20–06:15 | Spend the reserve on the largest remaining reproducible loss. Check parallel Q17 CPU and serial Q22 in isolation. If no repeatable loss survives, run 60 actions each for Q21 and Q8 on reused workers. Compare calls 1–8, 9–24 and 25–60 for RSS growth, CPU and spill. Freeze the candidate by 06:15. |
+| 06:15–07:15 | Build and hash the final installed wheel from the frozen source. Run the Release solution, installed Python tests and local Iceberg write/replay, merge reservation and interrupted merge recovery checks. Run Ruff and mypy via `scripts/check_python.sh` if Python changes. Resolve correctness failures before resuming timing. |
+| 07:15–08:00 | Run the three all-query comparisons with both orders and repeat each two-order warm loss with nine calls. Compare against the opening baseline. Publish the decision, wheel hashes, settings, controls, regressions, resource minima and remaining hypotheses. Verify the branch head after an authorized push. Leave a clean checkout and remove this run's scratch. |
+
+## Acceptance and handoff
+
+Use the [performance decision rules](roadmap.md#performance-decisions). Within each mode keep the same data hashes, row counts, schemas, SQL, batch sizes and memory limits. Use A B B A followed by B A A B with the explicit query list reversed. Measure at least 10 warm calls and three separate profiles per focused SF 0.1 session, five and three at SF 0.25. Run the same schedule for A/A on a proposed win. Use the [cold action command](../tools/benchmarks/bounded-dimensions-and-decimal-scans.md#reproduce) for startup.
+
+Preserve exact results, nulls, overflow behavior, multiplicity and specified order. Test empty input, skew, cancellation, late admission failure and quota exhaustion. Check current memory and spill counters at completion and confirm the spill directory is empty. Treat worker allocation, tracked state and process RSS as distinct measurements.
+
+A latency win must exceed same-build movement in both orders on the target workload. A resource win needs an explicit latency cost. Roll back any unverified experiment before building the final wheel. If the budget expires, record which checks remain and withhold the performance claim. Hand off a ranked list of unresolved queries with one next experiment per query, including unsuccessful attempts so the next shift can skip them.

@@ -62,6 +62,64 @@ public sealed class JoinKernelPerfTests : IDisposable
     }
 
     [Theory]
+    [InlineData("left_semi", 10)]
+    [InlineData("left_anti", 20)]
+    public void ExistenceProjectionKeepsEscapedCompositeKeysAndNestedInput(string how, int expected)
+    {
+        string[] keys = ["café \"id\"", "a\\b"];
+        Field Key(string name) => new(name, Int32Type.Default, true);
+        Write("probe", [Key(keys[0]), Key(keys[1]), Key("id")],
+            [Keys(false, [1, 1]), Keys(false, [2, 3]), Keys(false, [10, 20])]);
+        Write("build", [Key(keys[1]), Key("extra"), Key(keys[0])],
+            [Keys(false, [2, 3]), Keys(false, [9, 8]), Keys(false, [1, 1])]);
+        var join = JsonSerializer.SerializeToElement(new
+        {
+            op = "join", how, keys,
+            left = new { op = "scan", name = "p" },
+            right = new { op = "limit", count = 1, input = new { op = "scan", name = "b" } }
+        });
+        var relation = QueryEngine.Bind(join, new Dictionary<string, string>
+        {
+            ["p"] = Path.Combine(root.FullName, "probe"),
+            ["b"] = Path.Combine(root.FullName, "build")
+        }, new EngineOptions());
+        using var result = Assert.Single(relation.Read(default));
+        Assert.Equal(3, result.ColumnCount);
+        Assert.Equal(1, result.Length);
+        Assert.Equal(expected, ((Int32Array)result.Column(2)).GetValue(0));
+    }
+
+    [Theory]
+    [InlineData("left_semi", 1)]
+    [InlineData("left_anti", 0)]
+    public void DeepExistenceJoinRightSubtreesBeyondDepth64Succeed(string how, int expectedRows)
+    {
+        WriteLeft(false, [1]);
+        Write("right.arrows", [new Field("k", Int32Type.Default, false), new Field("extra", Int32Type.Default, false)],
+            [Keys(false, [1]), Keys(false, [9])]);
+        var right = new System.Text.Json.Nodes.JsonObject { ["op"] = "scan", ["name"] = "rhs" };
+        for (int i = 0; i < 70; i++)
+            right = new System.Text.Json.Nodes.JsonObject { ["op"] = "limit", ["count"] = 10, ["input"] = right };
+        var joinNode = new System.Text.Json.Nodes.JsonObject
+        {
+            ["op"] = "join",
+            ["how"] = how,
+            ["keys"] = new System.Text.Json.Nodes.JsonArray("k"),
+            ["left"] = new System.Text.Json.Nodes.JsonObject { ["op"] = "scan", ["name"] = "lhs" },
+            ["right"] = right
+        };
+        var plan = JsonSerializer.SerializeToElement(joinNode, new JsonSerializerOptions { MaxDepth = 256 });
+        var relation = QueryEngine.Bind(plan, new Dictionary<string, string>
+        {
+            ["lhs"] = Path.Combine(root.FullName, "left.arrows"),
+            ["rhs"] = Path.Combine(root.FullName, "right.arrows")
+        }, new EngineOptions());
+        int count = 0;
+        foreach (var batch in relation.Read(default)) using (batch) count += batch.Length;
+        Assert.Equal(expectedRows, count);
+    }
+
+    [Theory]
     [InlineData(false, "left_semi")]
     [InlineData(false, "left_anti")]
     [InlineData(true, "left_semi")]

@@ -70,6 +70,11 @@ internal static partial class ParquetScan
             expectedFullSchema: selection is null ? null : fullSchema, iceberg: iceberg, selection: selection,
             parallelism: parallelism, coalesce: coalesce, grouped: grouped ? GroupRead.Sliced : GroupRead.None))
         {
+            ReadPayload = predicate is null && iceberg is null && selection is null && !grouped &&
+                !coalesce && parallelism > 1 && schema.FieldsList.Count >= 3 &&
+                fullSchema.FieldsList.All(field => !ArrowValues.IsNested(field.DataType))
+                ? (probe, token) => ReadFile(path, schema, required, null, batchSize, token,
+                    parallelism: parallelism, payload: probe) : null,
             ReadGrouped = grouped && iceberg is null && parallelism > 1
                 ? token => ReadFile(path, schema, required, predicate, batchSize, token, parallelism: parallelism,
                     coalesce: coalesce, grouped: GroupRead.Native)
@@ -137,7 +142,7 @@ internal static partial class ParquetScan
     private static IEnumerable<RecordBatch> ReadFile(string path, Schema schema, HashSet<string>? required,
         JsonElement? predicate, int batchSize, CancellationToken token, Schema? expectedFullSchema = null,
         IcebergParquetFile? iceberg = null, int parallelism = 1, bool coalesce = false, GroupRead grouped = GroupRead.None,
-        IcebergFieldSelection? selection = null)
+        IcebergFieldSelection? selection = null, PayloadProbe? payload = null)
     {
         token.ThrowIfCancellationRequested();
         using var options = ArrowReaderProperties.GetDefault();
@@ -161,7 +166,7 @@ internal static partial class ParquetScan
             throw new InvalidDataException($"Parquet schema changed after binding '{path}'.");
 
         foreach (var batch in ReadOpened(reader, handle, schema, predicate, batchSize, token, iceberg,
-            parallelism, coalesce, grouped: grouped, snapshot: snapshot)) yield return batch;
+            parallelism, coalesce, grouped: grouped, snapshot: snapshot, payload: payload)) yield return batch;
     }
 
     private static IEnumerable<RecordBatch> ReadStreamedFile(Func<Stream> streamFactory, string displayPath, Schema schema,
@@ -185,11 +190,58 @@ internal static partial class ParquetScan
             parallelism, coalesce: false, streamFactory: streamFactory)) yield return batch;
     }
 
+    // A short filtered scan can use the already-open reader without
+    // handing large batches between workers. This estimate only controls
+    // scheduling. The serial path still checks every row group for pruning.
+    internal static bool PreferSingleReader(Schema schema, int batchSize, long rows)
+    {
+        if (rows <= 0 || batchSize is < 4096 or > 16384) return false;
+        long width = FixedWidth(schema);
+        return width * batchSize >= (256 << 10) && rows <= (64L << 20) / width;
+    }
+
+    // On a wide scan one extra batch per reader can overlap the next decode
+    // with consumption of the current batch. Share the same 1/32 allowance
+    // as filtered scans. Actual buffers are checked before reading ahead.
+    internal static (int Readers, int SlotBytes) WideReaders(Schema schema, int batchSize, int requested,
+        int groups, long available)
+    {
+        if (requested < 2 || groups < 2L * requested || batchSize is < 4096 or > 16384) return (1, 0);
+        long bytes = FixedWidth(schema) * batchSize;
+        if (bytes is < (256 << 10) or > (1 << 20)) return (1, 0);
+
+        // Reader parallelism is an upper bound. A shortfall for one
+        // lane need not force every other lane back onto the driver.
+        long budget = available / 32;
+        int readers = (int)Math.Min(requested, budget / bytes);
+        return readers < 2 ? (1, 0) : (readers, (int)Math.Min(1 << 20, budget / readers));
+    }
+
+    private static long FixedWidth(Schema schema)
+    {
+        long width = 0;
+        foreach (var field in schema.FieldsList)
+        {
+            // Include a byte per value for validity and padding.
+            int bytes = field.DataType switch
+            {
+                Int32Type or Date32Type => 5,
+                Int64Type => 9,
+                Decimal128Type => 17,
+                _ => 0
+            };
+            if (bytes == 0) return 0;
+            width += bytes;
+        }
+        return width;
+    }
+
     private static IEnumerable<RecordBatch> ReadOpened(FileReader reader, SafeFileHandle? handle, Schema schema,
         JsonElement? predicate, int batchSize, CancellationToken token, IcebergParquetFile? iceberg = null,
         int parallelism = 1, bool coalesce = false, int firstGroup = 0, int? groupCount = null,
         ParquetParallelScan? sharedReaders = null, GroupRead grouped = GroupRead.None, WorkerParquetPages.Scan? snapshot = null,
-        Func<Stream>? streamFactory = null, bool verifyRows = false, int? physicalBatchSize = null)
+        Func<Stream>? streamFactory = null, bool verifyRows = false, int? physicalBatchSize = null,
+        PayloadProbe? payload = null)
     {
         int endGroup = checked(firstGroup + (groupCount ?? reader.NumRowGroups));
         var current = reader.Schema;
@@ -221,6 +273,20 @@ internal static partial class ParquetScan
                     throw new InvalidDataException("An omitted Iceberg row group may match the filter.");
             }
         }
+        int wideSlot = 0;
+        if (parallelism > 1 && handle is not null && predicate is not null && iceberg is null &&
+            !coalesce && grouped == GroupRead.None && sharedReaders is null && groupCount is null &&
+            physicalBatchSize is null && endGroup > 1)
+        {
+            using var footer = parquet.FileMetaData;
+            if (PreferSingleReader(schema, batchSize, footer.NumRows))
+            {
+                (parallelism, wideSlot) = snapshot is null
+                    ? WideReaders(schema, batchSize, parallelism, endGroup - firstGroup, resources.AvailableMemoryBytes)
+                    : (1, 0);
+            }
+        }
+
         // Position and equality deletes need serial physical row positions.
         // Delete-free Iceberg files can share the pinned handle and bounded
         // ordered workers used by ordinary Parquet scans.
@@ -247,16 +313,48 @@ internal static partial class ParquetScan
                             parallelism, decodeSize, snapshot, resources.BufferParquetInput))
                     : null;
                 var readers = sharedReaders ?? localReaders!;
-                int slotBytes = predicate is not null && iceberg is null && grouped == GroupRead.None &&
-                    sharedReaders is null && !coalesce
-                    ? ParquetParallelScan.FilterSlotBytes(schema, batchSize, parallelism, resources.AvailableMemoryBytes)
-                    : 0;
-                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, slotBytes);
+                ParquetParallelScan.ReadAhead ahead = default;
+                if (wideSlot > 0) ahead = new(1, wideSlot);
+                else if (predicate is not null && iceberg is null && grouped == GroupRead.None &&
+                         sharedReaders is null && !coalesce)
+                    ahead = ParquetParallelScan.ReadAhead.Filtered(
+                        ParquetParallelScan.FilterSlotBytes(schema, batchSize, parallelism, resources.AvailableMemoryBytes));
+                using var sparse = payload is { } probe
+                    ? ParquetPayloadRead.TryCreate(reader, schema, columns, probe, batchSize, parallelism, resources)
+                    : null;
+                using var fixedWidth = decodeSize == batchSize && !coalesce && !verifyRows &&
+                    handle is not null && iceberg is null && payload is null
+                    ? ParquetFixedWidthRead.TryCreate(reader, schema, columns, batchSize, parallelism, resources,
+                        allowPairs: physicalBatchSize == batchSize)
+                    : null;
+                var batches = readers.Read(groups, columns, endGroup - firstGroup, coalesce, resources, token, ahead, sparse, fixedWidth);
                 if (selected is not null) batches = snapshot!.Capture(schema, columns, selected, batches, token);
                 foreach (var batch in batches)
                     yield return iceberg is not null && !QueryEngine.SchemaMatches(schema, batch.Schema)
                         ? NormalizeIcebergBatch(batch, schema, token) : batch;
                 yield break;
+            }
+            // Decimal and date projections with integer keys can use one
+            // fixed-width lane on the driver. Keep the usual group pruning
+            // and batch boundaries without starting a queue or another reader.
+            if (parallelism == 1 && handle is null && iceberg is null && streamFactory is null &&
+                columns.Length is >= 3 and <= 7 &&
+                !coalesce && !verifyRows && grouped == GroupRead.None && physicalBatchSize is null)
+            {
+                using var serial = ParquetFixedWidthRead.TryCreate(reader, schema, columns, batchSize, 1, resources,
+                    allowPairs: true);
+                if (serial is not null)
+                {
+                    var lane = new ParquetFixedWidthRead.Lane(serial);
+                    foreach (var selected in SelectedGroups())
+                    {
+                        resources.RecordParquetRead(columns.Length);
+                        resources.RecordParquetReaders(1);
+                        foreach (var batch in lane.Read(reader, selected, columns, resources.ParquetDecoder, token))
+                            yield return batch;
+                    }
+                    yield break;
+                }
             }
             if (coalesce && iceberg is null)
             {

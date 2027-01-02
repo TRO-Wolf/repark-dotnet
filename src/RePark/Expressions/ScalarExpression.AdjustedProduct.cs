@@ -55,12 +55,34 @@ internal sealed partial record ScalarExpression
         private readonly Int128 productLimit = DecimalMath.PowerOfTen(result.Precision);
         private readonly Int128 basis = constant * DecimalMath.PowerOfTen(rateType.Scale);
 
+        private readonly long? narrowBasis = NarrowBasis(constant, rateType.Scale, factorType.Precision, result.Precision);
+
+        // Two signed Int32 coefficients add or subtract to a magnitude of at
+        // most 2^32. Multiplication by a signed Int64 stays within 2^95.
+        private static long? NarrowBasis(long value, int scale, int factorPrecision, int precision)
+        {
+            if (factorPrecision < 10 || precision < 29) return null;
+            Int128 scaled = value * DecimalMath.PowerOfTen(scale);
+            return scaled >= int.MinValue && scaled <= int.MaxValue ? (long)scaled : null;
+        }
+
         internal int Source => source;
         internal int Prior => prior;
         internal int Rate => rate;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Int128 Compute(Int128 amount, Int128 rateValue)
+        {
+            if (narrowBasis is long start && unchecked((int)rateValue) == rateValue &&
+                unchecked((long)amount) == amount)
+            {
+                long adjustment = (int)rateValue;
+                return Math.BigMul((long)amount, subtract ? start - adjustment : start + adjustment);
+            }
+            return ComputeWide(amount, rateValue);
+        }
+
+        private Int128 ComputeWide(Int128 amount, Int128 rateValue)
         {
             Int128 factor = Factor(rateValue);
             long x = unchecked((long)amount), y = unchecked((long)factor);
@@ -120,12 +142,8 @@ internal sealed partial record ScalarExpression
                     validity[row >> 3] |= (byte)(1 << (row & 7));
                 }
                 Int128 amount = BinaryPrimitives.ReadInt128LittleEndian(a.Slice((amounts.Offset + row) * 16, 16));
-                Int128 factor = Factor(BinaryPrimitives.ReadInt128LittleEndian(b.Slice((rates.Offset + row) * 16, 16)));
-                long x = unchecked((long)amount), y = unchecked((long)factor);
-                Int128 product = x == amount && y == factor ? Math.BigMul(x, y)
-                    : DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
-                if (product <= -productLimit || product >= productLimit)
-                    throw new OverflowException($"Value exceeds decimal({result.Precision},{result.Scale}).");
+                Int128 product = Compute(amount,
+                    BinaryPrimitives.ReadInt128LittleEndian(b.Slice((rates.Offset + row) * 16, 16)));
                 BinaryPrimitives.WriteInt128LittleEndian(data.AsSpan(row * 16, 16), product);
             }
             QueryResources.Current.RecordAdjustedProduct(count, prior >= 0);

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -40,16 +41,48 @@ internal static partial class RelationalOps
         // path never serializes unused payloads from the build side.
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         var input = node.GetProperty("right");
-        var right = existence ? bind(JsonSerializer.SerializeToElement(new
-        {
-            op = "project", input,
-            columns = keyNames.EnumerateArray().Select(RequiredText).Select(name => new { name, expr = new { col = name } })
-        })) : bind(input);
+        var right = bind(existence ? ProjectJoinKeys(input, keyNames) : input);
         var rightKeys = KeyColumns(right.Schema, keyNames);
         if (mode == JoinMode.Right) return RightOuterJoin(left, right, leftKeys, rightKeys, options);
         if (mode == JoinMode.Full) return FullOuterJoin(left, right, leftKeys, rightKeys, options);
         var result = BoundJoin(left, right, leftKeys, rightKeys, mode, options, probeOutput);
+        if (mode == JoinMode.Left && options.FuseMultiAggregate &&
+            (options.SpillDirectory is null || options.AdaptiveAggregation && options.ArrowJoinSpill &&
+                left.Schema.FieldsList.Count == 1 && left.Estimate is not null && right.Estimate is not null) &&
+            leftKeys.Length == 1 && right.Schema.FieldsList.Count == 2 &&
+            left.Schema[leftKeys[0]].DataType is Int32Type or Int64Type &&
+            right.Schema[1 - rightKeys[0]].DataType is Int32Type or Int64Type)
+            return result with { LeftCount = new(left, leftKeys[0], right, rightKeys[0]) };
         return existence ? result.WithSubsetEstimate(left, mode == JoinMode.Semi ? "left-semi" : "left-anti") : result;
+    }
+
+    // Both the input plan and the validated names are already JSON. Construct
+    // the projection directly to avoid serializer metadata on the first join.
+    private static JsonElement ProjectJoinKeys(JsonElement input, JsonElement names)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { MaxDepth = 256 }))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("op", "project");
+            writer.WritePropertyName("input");
+            input.WriteTo(writer);
+            writer.WriteStartArray("columns");
+            foreach (var name in names.EnumerateArray())
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName("name");
+                name.WriteTo(writer);
+                writer.WriteStartObject("expr");
+                writer.WritePropertyName("col");
+                name.WriteTo(writer);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return JsonElement.Parse(buffer.WrittenSpan, new JsonDocumentOptions { MaxDepth = 256 });
     }
 
     internal static Relation JoinPrepared(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
@@ -209,6 +242,46 @@ internal static partial class RelationalOps
         internal int Next = next;
     }
 
+    // A buffered hash join holds its build for the entire probe. Keep only
+    // the existing integer handles until the next output is materialized.
+    private sealed class ResidentJoinRows(List<RecordBatch> batches, PooledPages<BuildRowEntry> entries,
+        int[] columns, CancellationToken token)
+    {
+        private readonly long fixedBytes = FixedBytes(batches, columns, token);
+
+        // A later batch may introduce nulls, even for a fixed-width type.
+        private static long FixedBytes(List<RecordBatch> batches, int[] columns, CancellationToken token)
+        {
+            long size = 0;
+            foreach (var batch in batches)
+            {
+                token.ThrowIfCancellationRequested();
+                size = 0;
+                foreach (int column in columns)
+                {
+                    int bytes = RetainedSize.FixedValueBytes(batch.Column(column));
+                    if (bytes < 0) return -1;
+                    size += bytes;
+                }
+            }
+            return size;
+        }
+
+        internal long ValueBytes(int id)
+        {
+            if (fixedBytes >= 0) return fixedBytes;
+            ref readonly var entry = ref entries[id];
+            var batch = batches[entry.Batch];
+            long bytes = 0;
+            foreach (int column in columns)
+                bytes = checked(bytes + RetainedSize.Value(batch.Column(column), entry.Row, token));
+            return bytes;
+        }
+
+        internal IArrowArray Gather(IArrowType type, List<int> ids, int column, CancellationToken token) =>
+            GatherJoinBuildIds(type, batches, entries, CollectionsMarshal.AsSpan(ids), column, token);
+    }
+
     // One dispatch per batch, and no boxed keys for single integer joins.
     private readonly struct JoinKeyBatch<TKey> where TKey : struct, IEquatable<TKey>
     {
@@ -305,7 +378,7 @@ internal static partial class RelationalOps
             var batches = new List<RecordBatch>();
             using var buildEntries = new PooledPages<BuildRowEntry>();
             var lookup = new Dictionary<TKey, int>();
-            Dictionary<int, int>? duplicateTails = null;
+            bool hasDuplicates = false;
             var probeRows = new List<int>();
             var buildMatchIds = new List<int>();
             bool contiguous = true;
@@ -377,7 +450,8 @@ internal static partial class RelationalOps
                         if ((i & 1023) == 0)
                             ct.ThrowIfCancellationRequested();
                         if (!reader.TryRead(i, out var key)) continue;
-                        if (!lookup.TryGetValue(key, out int head))
+                        ref int tail = ref CollectionsMarshal.GetValueRefOrNullRef(lookup, key);
+                        if (Unsafe.IsNullRef(ref tail))
                         {
                             // Includes the hash entry, capacity slack and a
                             // possible overflow link. Unmanaged int handles keep
@@ -389,11 +463,14 @@ internal static partial class RelationalOps
                         else
                         {
                             memory.Reserve(JoinPlanner.RowBytes);
-                            int id = buildEntries.Append(new BuildRowEntry(batchIndex, i, -1));
-                            duplicateTails ??= [];
-                            int tail = duplicateTails.GetValueOrDefault(head, head);
+                            // A singleton (including an ordered prefix) has Next = -1.
+                            // For duplicates the index stores the tail and its link
+                            // points back to the first row in build order.
+                            int first = buildEntries[tail].Next;
+                            int id = buildEntries.Append(new BuildRowEntry(batchIndex, i, first < 0 ? tail : first));
                             buildEntries[tail].Next = id;
-                            duplicateTails[head] = id;
+                            tail = id;
+                            hasDuplicates = true;
                         }
                     }
                 }
@@ -419,9 +496,13 @@ internal static partial class RelationalOps
                     {
                         BuildRows = buildRows, DistinctKeys = distinctKeys, BuildStateBytes = memory.HeldBytes
                     });
-                if (distinctKeys == 0 && mode == JoinMode.Inner) yield break;
+                // A shared key index also filters an earlier grouped build.
+                // Even an empty index must let that build finish evaluating
+                // its totals, including any overflow on unmatched keys.
+                if (distinctKeys == 0 && mode == JoinMode.Inner && left.ChainFilter is not { FiltersBuild: true })
+                    yield break;
                 using var output = options.SpillDirectory is not null
-                    ? new JoinProbeOutput(schema, rightColumns, options, ct, arrowMatches: true) : null;
+                    ? new JoinProbeOutput(schema, rightColumns, options, ct, resident: new ResidentJoinRows(batches, buildEntries, rightColumns, ct)) : null;
                 using var fallbackProbe = directOrdered is not null ? null : (mode == JoinMode.Inner && typeof(TKey) == typeof(IntegerJoinPair)
                     ? CreatePairJoinBatchProbe((Dictionary<IntegerJoinPair, int>)(object)lookup, probeKeys, ct)
                     : mode == JoinMode.Inner && readKey is null && typeof(TKey) != typeof(IntegerDecimalJoinPair)
@@ -431,7 +512,7 @@ internal static partial class RelationalOps
                     ? TryCreateKeyBitsetFilter(lookup, options, ct) : null;
                 using var filter = mode == JoinMode.Inner && !buildLeft
                     ? ActivateChainFilter(left.ChainFilter, lookup, batchProbe, bitset) : null;
-                bool directFast = mode == JoinMode.Inner && output is null && duplicateTails is null;
+                bool directFast = mode == JoinMode.Inner && output is null && !hasDuplicates;
                 foreach (var batch in probe.Read(ct))
                 {
                     using (var owner = new BatchOwner(batch))
@@ -490,6 +571,7 @@ internal static partial class RelationalOps
 
                         var activeProbe = batchProbe?.CanRead(batch) == true ? batchProbe : null;
                         var reader = new JoinKeyBatch<TKey>(batch, probeKeys, readKey);
+                        var bitsetKeys = bitset is null ? null : (PrimitiveArray<TKey>)batch.Column(probeKeys[0]);
                         for (int i = 0; i < batch.Length; i++)
                         {
                             if ((i & 1023) == 0)
@@ -499,18 +581,23 @@ internal static partial class RelationalOps
                                 activeProbe.Read(batch, probeKeys[0], i);
                                 if (activeProbe.AllMisses) { i = activeProbe.End - 1; continue; }
                             }
+                            if (bitset is not null)
+                            {
+                                i = bitset.NextCandidate(bitsetKeys!, i, ct);
+                                if (i == batch.Length) break;
+                            }
                             int matchId = -1;
                             bool found = activeProbe is not null
                                 ? activeProbe.TryGetNextValue(ref i, out matchId)
-                                : reader.TryRead(i, out var key) &&
-                                    (bitset is null || bitset.Contains(key)) &&
-                                    lookup.TryGetValue(key, out matchId);
+                                : reader.TryRead(i, out var key) && lookup.TryGetValue(key, out matchId);
                             if (found)
                             {
-                                for (int cur = matchId; cur >= 0; cur = buildEntries[cur].Next)
+                                int first = hasDuplicates ? buildEntries[matchId].Next : -1;
+                                for (int cur = first < 0 ? matchId : first; ; cur = buildEntries[cur].Next)
                                 {
                                     if (AddMatchId(owner, i, cur) is { } ready)
                                         yield return ready;
+                                    if (cur == matchId) break;
                                 }
                             }
                             else if (mode == JoinMode.Left && AddMatchId(owner, i, -1) is { } miss)
@@ -523,13 +610,7 @@ internal static partial class RelationalOps
 
                 RecordBatch? AddMatchId(BatchOwner owner, int index, int matchId)
                 {
-                    if (output is not null)
-                    {
-                        RowRef? r = matchId >= 0
-                            ? new RowRef(batches[buildEntries[matchId].Batch], buildEntries[matchId].Row)
-                            : null;
-                        return output.AppendReference(owner, index, r);
-                    }
+                    if (output is not null) return output.AppendIndexed(owner, index, matchId);
                     if (probeRows.Count == probeRows.Capacity)
                         GrowJoinMatchIds(probeRows, buildMatchIds, options.BatchSize, memory);
                     if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != index) contiguous = false;
@@ -586,8 +667,14 @@ internal static partial class RelationalOps
     }
 
     private static IArrowArray GatherJoinBuildIds(IArrowType type, List<RecordBatch> batches,
-        PooledPages<BuildRowEntry> entries, ReadOnlySpan<int> matchIds, int column, CancellationToken ct) =>
-        type switch
+        PooledPages<BuildRowEntry> entries, ReadOnlySpan<int> matchIds, int column, CancellationToken ct)
+    {
+        // IDs follow input order, including duplicates. In a single batch
+        // they are row positions if every build row entered the index.
+        if (batches.Count == 1 && entries.Count == batches[0].Length && !matchIds.Contains(-1))
+            return ArrowValues.Gather(batches[0].Column(column), matchIds, ct);
+
+        return type switch
         {
             Int32Type => GatherJoinFixedIds<int>(batches, entries, matchIds, column, ct, static (values, validity, count, nulls) =>
                 new Int32Array(values, validity, count, nulls, 0)),
@@ -607,8 +694,8 @@ internal static partial class RelationalOps
             StringType => GatherJoinStringsIds(batches, entries, matchIds, column, ct),
             _ => ArrowValues.Build(type, JoinValuesIds(batches, entries, matchIds.ToArray(), column, ct))
         };
+    }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static StringArray GatherJoinStringsIds(List<RecordBatch> batches, PooledPages<BuildRowEntry> entries,
         ReadOnlySpan<int> matchIds, int column, CancellationToken ct)
     {

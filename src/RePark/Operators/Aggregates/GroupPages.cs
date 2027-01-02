@@ -32,9 +32,8 @@ internal static partial class RelationalOps
         }
     }
 
-    // Pooled variant for unmanaged operator state tables (zero per-query heap
-    // churn once ArrayPool warms, and zero GC scanning for blittable structs).
-    private sealed class PooledPages<T> : IDisposable where T : struct
+    // A page must return to its originating pool, including on early disposal.
+    private sealed class PooledPages<T>(ArrayPool<T>? pool = null) : IDisposable where T : struct
     {
         internal static readonly int Shift = Unsafe.SizeOf<T>() <= 40 ? 11 : Unsafe.SizeOf<T>() <= 80 ? 10 : 9;
         internal static readonly int PageSize = 1 << Shift;
@@ -53,7 +52,7 @@ internal static partial class RelationalOps
             T[] page;
             if (offset == 0)
             {
-                page = ArrayPool<T>.Shared.Rent(PageSize);
+                page = (pool ?? ArrayPool<T>.Shared).Rent(PageSize);
                 pages.Add(page);
             }
             else
@@ -69,7 +68,7 @@ internal static partial class RelationalOps
         {
             bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
             for (int i = 0; i < pages.Count; i++)
-                ArrayPool<T>.Shared.Return(pages[i], clearArray: clear);
+                (pool ?? ArrayPool<T>.Shared).Return(pages[i], clearArray: clear);
             pages.Clear();
             Count = 0;
         }

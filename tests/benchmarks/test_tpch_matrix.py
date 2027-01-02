@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tools.benchmarks.run_tpch_matrix import MODES, Interval, Mode, Workload, check_plan, overlap
@@ -33,6 +35,15 @@ def test_reader_sweep_keeps_execution_lanes_and_cpu_groups_fixed(readers: int) -
         assert arguments[arguments.index(flag) + 1] == "4"
 
 
+def test_single_thread_reference_keeps_four_lanes_and_independent_readers() -> None:
+    mode = Mode(threads=4, clients=2, readers=3, duckdb_threads=1)
+    assert mode.placements(list(range(8))) == [list(range(4)), list(range(4, 8))]
+    arguments = mode.arguments()
+    assert arguments[arguments.index("--duckdb-threads") + 1] == "1"
+    assert arguments[arguments.index("--execution-parallelism") + 1] == "4"
+    assert arguments[arguments.index("--parquet-parallelism") + 1] == "3"
+
+
 @pytest.mark.parametrize("name", list(MODES))
 def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str) -> None:
     mode = MODES[name]
@@ -62,9 +73,21 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
         "repark_dotnet_limits": limits,
     }
     check_plan(report, mode, 3)
+    reference = 1 if expected_threads == 4 else 2
+    override = Mode(threads=mode.threads, clients=mode.clients, spill=mode.spill, duckdb_threads=reference)
+    check_plan({**report, "duckdb_threads": reference}, override, 3)
+    with pytest.raises(ValueError, match="duckdb_threads"):
+        check_plan(report, override, 3)
     focused = Workload(1.0, (17, 9))
     subset = {**report, "scale_factor": 1.0, "queries": {"17": {}, "9": {}}}
     check_plan(subset, mode, 3, workload=focused)
+    timed = Workload(1.0, (17, 9), schema_timings=True)
+    assert timed.arguments() == [*focused.arguments(), "--schema-timings"]
+    check_plan({**subset, "schema_timings": True}, mode, 3, workload=timed)
+    with pytest.raises(ValueError, match="schema_timings"):
+        check_plan(subset, mode, 3, workload=timed)
+    with pytest.raises(ValueError, match="schema_timings"):
+        check_plan({**subset, "schema_timings": True}, mode, 3, workload=focused)
     large = Workload(1.0, (17, 9), 32768)
     check_plan({**subset, "batch_size": 32768}, mode, 3, workload=large)
     with pytest.raises(ValueError, match="batch_size"):
@@ -109,9 +132,43 @@ def test_query_selection_and_scale_reach_the_driver() -> None:
     for size in (True, 0, -1, 2**31):
         with pytest.raises(ValueError, match="batch-size"):
             Workload(batch_size=size)
-    for scale in (float("nan"), 0.0, 0.0009, 1.1):
+    for scale in (True, float("nan"), 0.0, 0.0009, 1.1):
         with pytest.raises(ValueError, match="scale-factor"):
             Workload(scale)
+    with pytest.raises(ValueError, match="schema-timings"):
+        Workload(schema_timings=1)  # type: ignore[arg-type]
     for selection in ((), (9, 9), (17, 0), (23,)):
         with pytest.raises(ValueError, match="query numbers"):
             Workload(queries=selection)
+
+
+def test_empty_expect_added_capability_fails_fast_and_checks_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools.benchmarks.run_tpch_matrix import check_input_buffer, main
+
+    with pytest.raises(ValueError, match="Invalid matrix leg label"):
+        check_input_buffer({}, None, "")
+    out_dir = tmp_path / "matrix-out"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_tpch_matrix",
+            "--baseline",
+            str(tmp_path / "a"),
+            "--candidate",
+            str(tmp_path / "b"),
+            "--mode",
+            "serial",
+            "--cpus",
+            "0",
+            "--output-dir",
+            str(out_dir),
+            "--expect-added-capability",
+            "",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert not out_dir.exists()

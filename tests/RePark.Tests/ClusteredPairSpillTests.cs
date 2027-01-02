@@ -7,6 +7,46 @@ public sealed partial class DirectPairReductionTests
 {
     private EngineOptions SpillOptions => Options with { MaxStateRows = 64, BatchSize = 13 };
 
+    [Fact]
+    public void RepeatedSortsReuseOnlyExactCapacitiesAndNeverReadStalePairs()
+    {
+        foreach (int limit in new[] { 8192, 4096, 4097, 8192, 4096 })
+        {
+            foreach (int length in new[] { limit + 777, limit / 2 + 1 })
+            {
+                var rows = Enumerable.Range(0, length).Select(i =>
+                    new Row(i / 3, i % 19 == 0 ? null : (long)limit * length - i % 13)).ToArray();
+                var options = Options with { MaxStateRows = limit, BatchSize = 257 };
+                QueryMetrics? metrics = null;
+                var result = Read(Bind(rows, PairSchema(false, true), [0], options, m => metrics = m));
+                Assert.Equal(Expected(rows, [0]), result);
+                Assert.Equal(length > limit, metrics!.SpillRuns > 0);
+                Assert.Equal(length, metrics.IntegerPairSortRows);
+                AssertClean(metrics, options);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentSortsKeepTheirOwnPairValuesAndReservations()
+    {
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
+        {
+            var options = Options with { BatchSize = 512, MaxStateRows = 8192, SpillDirectory = null };
+            for (int pass = 0; pass < 3; pass++)
+            {
+                long offset = (worker * 10L + pass) << 32;
+                var rows = Enumerable.Range(0, 5000 + worker).Select(i =>
+                    new Row(offset + (i * 37) % 103, i % 41 == 0 ? null : offset + i % 7)).ToArray();
+                QueryMetrics? metrics = null;
+                var result = Read(Bind(rows, PairSchema(true, true), [0], options, m => metrics = m));
+                Assert.Equal(Expected(rows, [0]), result);
+                Assert.Equal(rows.Length, metrics!.DirectPairReductionRows);
+                AssertClean(metrics, options);
+            }
+        })));
+    }
+
     private static Row[] ClusteredRows(int keys, int first = 0)
     {
         // Neither the 17-row input batches nor the 64-row sort buffer
@@ -17,6 +57,115 @@ public sealed partial class DirectPairReductionTests
             long? key = i == 0 ? null : i - 15;
             return values.Select(value => first == 0 ? new Row(key, value) : new Row(value, key));
         }).ToArray();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void TinyGroupsKeepNullsFirstAndSignedExtremaAcrossLateMerge(int first)
+    {
+        long?[] values = [long.MaxValue, null, long.MinValue, -1, null, 0, long.MaxValue];
+        var rows = Enumerable.Range(0, 95).Append(0).SelectMany(k =>
+            values.Select(v => first == 0 ? new Row(k, v) : new Row(v, k))).ToArray();
+        var options = SpillOptions;
+        QueryMetrics? actual = null;
+        var result = Read(Bind(rows, PairSchema(true, true), [first], options, m => actual = m));
+        Assert.Equal(Expected(rows, [first]), result);
+        Assert.True(actual!.ClusteredPairSortRows > 0);
+        Assert.Equal(0, actual.ReplayedPairRows);
+        AssertClean(actual, options);
+    }
+
+    [Theory]
+    [InlineData(0, (long)int.MinValue - 1)]
+    [InlineData(1, (long)int.MaxValue + 1)]
+    [InlineData(0, long.MaxValue)]
+    [InlineData(1, long.MinValue)]
+    public void NarrowingChecksEveryBlockAndKeepsWideValuesDistinct(int first, long outside)
+    {
+        // The outlier appears after a full block of narrow values. Truncation
+        // would collapse two distinct values in the same first-key group.
+        var rows = Enumerable.Range(0, 2500).SelectMany(i =>
+        {
+            long value = i == 512 ? outside : i;
+            long other = i == 512 ? unchecked((int)outside) : -i;
+            return first == 0 ? new[] { new Row(i, value), new Row(i, other) }
+                : new[] { new Row(value, i), new Row(other, i) };
+        }).ToArray();
+        var options = Options with { MaxStateRows = 2048, BatchSize = 701 };
+        QueryMetrics? metrics = null;
+        var actual = Read(Bind(rows, PairSchema(true, true), [first], options, m => metrics = m));
+        Assert.Equal(Expected(rows, [first]), actual);
+        Assert.True(metrics!.NarrowedPairSpillRows > 0);
+        AssertClean(metrics, options);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public void Int32PagesHandleCompleteDataAndLateNullsAcrossBothKeyOrders(int first, bool lateNulls)
+    {
+        long[] values = [int.MaxValue, 0, int.MinValue, 0, -1];
+        var rows = Enumerable.Range(0, 2500).SelectMany(i => values.Select(v =>
+        {
+            long key = i == 0 ? int.MinValue : i == 2499 ? int.MaxValue : i - 1000;
+            long? value = lateNulls && i >= 1800 && v == 0 ? null : v;
+            return first == 0 ? new Row(key, value) : new Row(value, key);
+        })).ToArray();
+        var options = Options with { MaxStateRows = 2048, BatchSize = 701 };
+        QueryMetrics? metrics = null;
+        var schema = PairSchema(true, true);
+        var result = Read(Bind(rows, schema, [first], options, m => metrics = m));
+        Assert.Equal(Expected(rows, [first]), result);
+        Assert.Equal(rows.Length, metrics!.NarrowedPairSpillRows);
+        Assert.Equal(rows.Length, metrics.ReplayedPairRows);
+        AssertClean(metrics, options);
+        var wide = options with { NarrowPairSpill = false };
+        Assert.Equal(result, Read(Bind(rows, schema, [first], wide, m => metrics = m)));
+        AssertClean(metrics, wide);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public void ReusedSpillPagesPreserveNullsAndHandleLateDisorder(int first, bool lateDecrease)
+    {
+        // Each input slice has an offset. Neither the spill page nor the
+        // generation buffer ends on a seven-row group boundary.
+        var rows = ClusteredRows(1733, first);
+        if (lateDecrease) rows[^1] = rows[10];
+        var schema = PairSchema(true, true);
+        var options = Options with { MaxStateRows = 2048, BatchSize = 701 };
+        QueryMetrics? actual = null, reference = null;
+        var expected = Read(Bind(rows, schema, [first], options with { NarrowPairSpill = false },
+            m => reference = m));
+        Assert.Equal(Expected(rows, [first]), expected);
+        Assert.Equal(expected, Read(Bind(rows, schema, [first], options, m => actual = m)));
+        Assert.True(actual!.NarrowedPairSpillRows > options.MaxStateRows);
+        Assert.True(actual.SpillBytesWritten < reference!.SpillBytesWritten);
+        Assert.Equal(lateDecrease ? 0 : rows.Length, actual.ReplayedPairRows);
+        AssertClean(actual, options);
+        AssertClean(reference, options);
+    }
+
+    [Fact]
+    public void QuotaFailureDuringClusteredWriteDoesNotAffectNextReader()
+    {
+        var options = Options with { BatchSize = 1024, MaxStateRows = 2048 };
+        var rows = ClusteredRows(1000);
+        var schema = PairSchema(true, true);
+        QueryMetrics? metrics = null;
+        var tight = options with { MaxSpillBytes = 14 << 10 };
+        var error = Assert.Throws<StateLimitException>(() =>
+            Read(Bind(rows, schema, [0], tight, m => metrics = m)));
+        Assert.Contains("maxSpillBytes", error.Message);
+        AssertClean(metrics!, tight);
+        Assert.Equal(Expected(rows, [0]), Read(Bind(rows, schema, [0], options, m => metrics = m)));
+        AssertClean(metrics!, options);
     }
 
     [Theory]
@@ -181,6 +330,38 @@ public sealed partial class DirectPairReductionTests
         Assert.True(metrics.SpillRuns >= 2);
         Assert.Equal(input.Distinct().LongCount(), metrics.DistinctCountUniqueRows);
         AssertClean(metrics, SpillOptions);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReplayKeepsPartialPagesIsolatedWhileAnotherRunFinishes(bool narrow)
+    {
+        var rows = ClusteredRows(1717);
+        var schema = PairSchema(true, true);
+        var options = Options with { MaxStateRows = 2048, BatchSize = 127, NarrowPairSpill = narrow };
+        QueryMetrics? outer = null, inner = null;
+        using var reader = Bind(rows, schema, [0], options, m => outer = m).Read(default).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var first = reader.Current;
+
+        // The outer cursor is suspended mid-page. Reuse the same size
+        // classes with different values, offsets and a shorter last page.
+        var other = ClusteredRows(1589, 1);
+        Assert.Equal(Expected(other, [1]), Read(Bind(other, schema, [1], options, m => inner = m)));
+        var rest = new List<string>();
+        while (reader.MoveNext())
+        {
+            using var batch = reader.Current;
+            rest.AddRange(Values(batch));
+        }
+        reader.Dispose();
+        Assert.Equal(Expected(rows, [0]), Values(first).Concat(rest));
+        Assert.Equal(rows.Length, outer!.ReplayedPairRows);
+        Assert.Equal(other.Length, inner!.ReplayedPairRows);
+        Assert.Equal(narrow ? rows.Length : 0, outer.NarrowedPairSpillRows);
+        AssertClean(outer, options);
+        AssertClean(inner, options);
     }
 
     [Theory]

@@ -245,6 +245,120 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         writer.WriteEnd();
     }
 
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("miss")]
+    [InlineData("duplicate")]
+    [InlineData("null")]
+    [InlineData("text")]
+    public void IndexedBlocksOwnCompleteFramesAndFallBackOnLateChanges(string tail)
+    {
+        const int size = 8192;
+        var key = new Field("k", Int32Type.Default, false);
+        var build = Enumerable.Range(0, size).ToArray();
+        if (tail == "duplicate") build[^1] = 7;
+        var values = new Int64Array.Builder();
+        foreach (int i in Enumerable.Range(0, size))
+            if (tail == "null" && i == size - 1) values.AppendNull();
+            else values.Append(long.MinValue + i);
+        Write("right", new Schema([key, new Field("v", Int64Type.Default, true)], null),
+            new Int32Array.Builder().AppendRange(build).Build(), values.Build());
+
+        var probe = Enumerable.Range(0, 1536).ToArray();
+        probe[^1] = tail == "miss" ? size + 7 : size - 1;
+        // Exercise an empty string, a null and exactly 32 UTF-8 bytes
+        // alongside a fixed-width column with distinct bit patterns.
+        string? Tag(int i) => i % 17 == 0 ? null : tail != "text" ? $"行{i}"
+            : i % 2 == 0 ? "" : "𝄞𝄞𝄞𝄞𝄞𝄞𝄞𝄞";
+        Write("left", new Schema([key, new Field("tag", StringType.Default, true),
+                new Field("bits", DoubleType.Default, false)], null),
+            new Int32Array.Builder().AppendRange(probe).Build(),
+            new StringArray.Builder().AppendRange(probe.Select(Tag)).Build(),
+            new DoubleArray.Builder().AppendRange(probe.Select(i => BitConverter.Int64BitsToDouble(long.MinValue + i))).Build());
+
+        // Eight partitions give each full input page 64 probes per block.
+        var options = ReplayOptions with { BatchSize = 512 };
+        QueryMetrics? indexed = null, scalar = null;
+        var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
+        var actual = Snapshot(Bind("inner", options, m => indexed = m));
+        Assert.Equal(expected, actual);
+        Assert.Equal(size, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(probe.Length, indexed.BatchJoinProbeRows);
+        AssertClean(indexed, options);
+        AssertClean(scalar, options);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(255)]
+    [InlineData(256)]
+    [InlineData(511)]
+    [InlineData(768)]
+    public void IndexedReplayAppendsConsecutiveBlocksAndPreservesGaps(int miss)
+    {
+        const int size = 8192, length = 831;
+        var key = new Field("k", Int32Type.Default, false);
+        Write("right", new Schema([key, new Field("v", Int64Type.Default, false)], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, size)).Build(),
+            new Int64Array.Builder().AppendRange(Enumerable.Range(0, size).Select(i => long.MaxValue - i)).Build());
+
+        // Keep every probe in one partition. Three full blocks and a tail
+        // share a frame, including the first complete block after a gap.
+        var rows = Enumerable.Range(0, length).ToArray();
+        Write("left", new Schema([key, new Field("position", Int32Type.Default, false)], null),
+            new Int32Array.Builder().AppendRange(rows.Select(i => i == miss ? size : 8 * i)).Build(),
+            new Int32Array.Builder().AppendRange(rows).Build());
+
+        QueryMetrics? metrics = null;
+        var actual = Snapshot(Bind("inner", ReplayOptions, m => metrics = m));
+        Assert.Equal(rows.Where(i => i != miss).Select(i => $"{8 * i}|{i}|{long.MaxValue - 8 * i}"), actual);
+        Assert.Equal(size / 8, metrics!.IndexedJoinBuildRows);
+        Assert.Equal(length, metrics.BatchJoinProbeRows);
+        AssertClean(metrics, ReplayOptions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IntegerStagingKeepsValidityWhenLaterBatchesContainNoNulls(bool wide)
+    {
+        const int length = 8192, block = 1024;
+        var key = new Field("k", wide ? Int64Type.Default : Int32Type.Default, false);
+        var schema = new Schema([key, new Field("v", Int64Type.Default, true)], null);
+        IArrowArray Keys(int start, int count) => wide
+            ? new Int64Array.Builder().AppendRange(Enumerable.Range(start, count).Select(i => (long)i)).Build()
+            : new Int32Array.Builder().AppendRange(Enumerable.Range(start, count)).Build();
+
+        // Each page adds 128 values per partition. A null starts a validity
+        // bitmap before the following null-free pages take the typed path.
+        using (var stream = File.Create(Path.Combine(root.FullName, "right.arrows")))
+        using (var writer = new ArrowStreamWriter(stream, schema))
+        {
+            writer.WriteStart();
+            for (int start = 0; start < length; start += block)
+            {
+                var payload = new Int64Array.Builder();
+                for (int i = start; i < start + block; i++)
+                    if (i == 5 * block + 7) payload.AppendNull();
+                    else payload.Append(long.MinValue + i);
+                using var batch = new RecordBatch(schema, [Keys(start, block), payload.Build()], block);
+                writer.WriteRecordBatch(batch);
+            }
+            writer.WriteEnd();
+        }
+        Write("left", new Schema([key], null), Keys(0, length));
+        QueryMetrics? actual = null, reference = null;
+        var expected = Snapshot(Bind("inner", ReplayOptions with { ArrowJoinSpill = false }, m => reference = m));
+        var result = Snapshot(Bind("inner", ReplayOptions, m => actual = m));
+        Assert.Equal(expected, result);
+        Assert.Equal(length, result.Count);
+        Assert.Single(result, row => row.EndsWith("|null", StringComparison.Ordinal));
+        Assert.Equal(length, actual!.IndexedJoinBuildRows);
+        Assert.Equal(actual.ArrowJoinPartitionRows, actual.IntegerJoinPartitionRows);
+        AssertClean(actual, ReplayOptions);
+        AssertClean(reference, ReplayOptions);
+    }
+
     private EngineOptions ReplayOptions => Options with
     {
         BatchSize = 1024, MaxStateRows = 4096, MaxMemoryBytes = 32 << 20, RuntimeJoinFilters = false
@@ -272,6 +386,39 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         Assert.Equal(0, scalar.IndexedJoinBuildRows);
         AssertClean(indexed, options);
         AssertClean(scalar, options);
+    }
+
+    [Fact]
+    public void IndexedReplayRebuildsLinksAfterUniquePartitionsAndLateDuplicates()
+    {
+        // Each low three-bit partition has 1,024 rows. Alternate a late
+        // duplicate chain with entirely unique keys on the same buffers.
+        const int rows = 8192;
+        var key = new Field("k", Int32Type.Default, false);
+        var build = new Int32Array.Builder();
+        var values = new Int64Array.Builder();
+        for (int i = 0; i < rows; i++)
+        {
+            int part = i % 8;
+            bool duplicate = part % 2 == 0 && i / 8 >= 1022;
+            build.Append(duplicate ? part : i);
+            if (duplicate && i / 8 == 1022) values.AppendNull();
+            else values.Append(i);
+        }
+        Write("right", new Schema([key, new Field("value", Int64Type.Default, true)], null),
+            build.Build(), values.Build());
+        Write("left", new Schema([key], null), new Int32Array.Builder().AppendRange(Enumerable.Range(0, rows)).Build());
+        var options = ReplayOptions with { BatchSize = 256, ExecutionParallelism = 1, ParquetParallelism = 1 };
+        QueryMetrics? reference = null, indexed = null;
+        var expected = Snapshot(Bind("inner", options with { BatchJoinProbe = false }, m => reference = m));
+        var actual = Snapshot(Bind("inner", options, m => indexed = m));
+        Assert.Equal(rows, actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.Equal(rows, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(rows / 2, indexed.StridedJoinBuildRows);
+        Assert.Equal(7 * 1024, indexed.ReusedJoinIndexRows);
+        AssertClean(indexed, options);
+        AssertClean(reference, options);
     }
 
     [Fact]
@@ -542,12 +689,14 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
             $"Arrow spill allocated {arrowBytes} bytes; scalar spill allocated {scalarBytes} bytes.");
     }
 
-    [Fact]
-    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns()
+    [Theory]
+    [InlineData(1, 900)]
+    [InlineData(4, 900)]
+    [InlineData(4, 24_000)]
+    public void FixedPartitionBuffersAndLazyValiditySurviveAlternatingNullPatterns(int lanes, int rowsPerPart)
     {
-        // Exercise multiple flushes per partition in FixedPartitionBuffers and reused
-        // PayloadReplayBuffers across non-null, mixed-null, all-null and non-null patterns.
-        const int rowsPerPart = 900;
+        // Cover reused and fresh storage across non-null, mixed-null,
+        // all-null and non-null payloads, including larger parallel builds.
         var buildKeys = new Int32Array.Builder();
         var buildVals = new Int64Array.Builder();
         for (int pass = 0; pass < 3; pass++)
@@ -579,15 +728,15 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
 
         var options = ReplayOptions with
         {
-            BatchSize = 256, MaxStateRows = 2048, MaxMemoryBytes = 32 << 20,
-            ExecutionParallelism = 1, ParquetParallelism = 1
+            BatchSize = 256, MaxStateRows = Math.Max(2048, rowsPerPart), MaxMemoryBytes = 64 << 20,
+            ExecutionParallelism = lanes, ParquetParallelism = lanes
         };
         QueryMetrics? scalar = null, arrow = null;
         var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
         var actual = Snapshot(Bind("inner", options, m => arrow = m));
         Assert.Equal(expected, actual);
         Assert.Equal(8 * rowsPerPart, arrow!.IndexedJoinBuildRows);
-        Assert.True(arrow.ReusedJoinIndexRows > 0);
+        Assert.Equal(lanes == 1 ? 7 * rowsPerPart : 0, arrow.ReusedJoinIndexRows);
         AssertClean(arrow, options);
         AssertClean(scalar, options);
     }

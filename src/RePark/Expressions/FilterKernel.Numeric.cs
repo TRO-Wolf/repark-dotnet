@@ -12,7 +12,7 @@ namespace RePark;
 
 internal static partial class FilterKernel
 {
-    private static EvaluateMask? NumericMask(JsonElement node, Schema schema)
+    private static EvaluateMask? NumericMask(JsonElement node, Schema schema, EvaluateMask? andLeft = null)
     {
         if (!node.TryGetProperty("op", out var operation)) return null;
         string? op = operation.GetString();
@@ -27,6 +27,8 @@ internal static partial class FilterKernel
         }
         int index = schema.GetFieldIndex(column.GetString(), StringComparer.Ordinal);
         if (index < 0) return null;
+        if (andLeft is not null && (schema[index].DataType is not Decimal128Type || right.TryGetProperty("col", out _)))
+            return null;
         var comparison = op switch
         {
             "eq" => Comparison.Eq, "ne" => Comparison.Ne, "lt" => Comparison.Lt,
@@ -69,16 +71,22 @@ internal static partial class FilterKernel
             if (!remainder.IsZero)
             {
                 if (comparison is Comparison.Eq or Comparison.Ne)
-                    return ConstantNumericMask(index, comparison == Comparison.Ne);
+                    return Constant(comparison == Comparison.Ne);
                 if (remainder.Sign < 0) boundary--;
                 comparison = comparison is Comparison.Lt or Comparison.Le ? Comparison.Le : Comparison.Gt;
             }
         }
         if (boundary < (BigInteger)Int128.MinValue)
-            return ConstantNumericMask(index, comparison is Comparison.Ne or Comparison.Gt or Comparison.Ge);
+            return Constant(comparison is Comparison.Ne or Comparison.Gt or Comparison.Ge);
         if (boundary > (BigInteger)Int128.MaxValue)
-            return ConstantNumericMask(index, comparison is Comparison.Ne or Comparison.Lt or Comparison.Le);
-        return DecimalMask(index, (Int128)boundary, comparison);
+            return Constant(comparison is Comparison.Ne or Comparison.Lt or Comparison.Le);
+        return DecimalMask(index, (Int128)boundary, comparison, andLeft);
+
+        EvaluateMask Constant(bool value)
+        {
+            var mask = ConstantNumericMask(index, value);
+            return andLeft is null ? mask : Combine("and", andLeft, mask);
+        }
     }
 
     private static EvaluateMask IntegralColumns<T>(int left, int right, Comparison comparison)
@@ -155,7 +163,7 @@ internal static partial class FilterKernel
         return matches ? new(valid, 0) : new(0, valid);
     };
 
-    private static EvaluateMask DecimalMask(int index, Int128 literal, Comparison comparison)
+    private static EvaluateMask DecimalMask(int index, Int128 literal, Comparison comparison, EvaluateMask? andLeft)
     {
         Span<long> words = stackalloc long[Vector<long>.Count];
         Span<long> biases = stackalloc long[Vector<long>.Count];
@@ -168,20 +176,30 @@ internal static partial class FilterKernel
         }
         var broadcast = new Vector<long>(words);
         var lowBias = new Vector<long>(biases);
-        return (batch, start, length) => CompareDecimal((Decimal128Array)batch.Column(index), start, length,
-            literal, broadcast, lowBias, comparison);
+        if (andLeft is null)
+            return (batch, start, length) => CompareDecimal((Decimal128Array)batch.Column(index), start, length,
+                literal, broadcast, lowBias, comparison, ulong.MaxValue);
+        return (batch, start, length) =>
+        {
+            var left = andLeft(batch, start, length);
+            if (left.False == LowBits(length)) return left;
+            // Only false can skip the right side. Unknown AND false is false.
+            var right = CompareDecimal((Decimal128Array)batch.Column(index), start, length,
+                literal, broadcast, lowBias, comparison, ~left.False);
+            return new(left.True & right.True, left.False | right.False);
+        };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static Truth CompareDecimal(Decimal128Array array, int start, int length, Int128 literal,
-        Vector<long> broadcast, Vector<long> lowBias, Comparison comparison)
+        Vector<long> broadcast, Vector<long> lowBias, Comparison comparison, ulong candidates)
     {
-        ulong valid = Validity(array, start, length);
+        ulong valid = Validity(array, start, length) & candidates;
         if (valid == 0) return default;
         var bytes = array.Data.Buffers[1].Span.Slice((array.Offset + start) * 16, length * 16);
         ulong matches = 0;
         int i = 0;
-        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian)
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian && BitOperations.PopCount(valid) * 4 > length)
         {
             var words = MemoryMarshal.Cast<byte, long>(bytes);
             ref long first = ref MemoryMarshal.GetReference(words);
@@ -211,8 +229,12 @@ internal static partial class FilterKernel
                 matches |= (selected & LowBits(width)) << i;
             }
         }
-        for (; i < length; i++)
+        // Walk only the surviving positions, including any vector tail.
+        ulong remaining = i == length ? 0 : valid & (ulong.MaxValue << i);
+        while (remaining != 0)
         {
+            i = BitOperations.TrailingZeroCount(remaining);
+            remaining &= remaining - 1;
             Int128 value = BinaryPrimitives.ReadInt128LittleEndian(bytes.Slice(i * 16, 16));
             bool match = comparison switch
             {

@@ -40,6 +40,40 @@ public sealed partial class PairDecimalGroupTests : IDisposable
         Assert.Equal(0, optimized.CurrentMemoryBytes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PairIndexGrowthKeepsChainsNullMasksAndFirstOccurrenceOrder(bool nullable)
+    {
+        const int count = 4097;
+        var rows = new List<(long? A, long? B, Int128? Value)>();
+        for (int pass = 0; pass < 3; pass++)
+            for (int i = 0; i < count; i++)
+            {
+                int key = (i * 37 + pass) % count;
+                long? a = nullable && key % 11 == 0 ? null : key;
+                long? b = nullable && key % 17 == 0 ? null : -key;
+                rows.Add((a, b, nullable && key % 19 == 0 ? null : pass + 1));
+            }
+        Write(true, false, rows.ToArray());
+        int distinct = rows.Select(row => (row.A, row.B)).Distinct().Count();
+        var options = new EngineOptions(BatchSize: 257, MaxStateRows: distinct);
+        QueryMetrics? baseline = null, candidate = null;
+        var ordinary = Bind(options with { BatchDecimalExpressions = false }, x => baseline = x);
+        var typed = Bind(options, x => candidate = x);
+        Assert.True(QueryEngine.SchemaMatches(ordinary.Schema, typed.Schema));
+        var actual = Read(typed);
+        Assert.Equal(distinct, actual.Count);
+        Assert.Equal(Read(ordinary), actual);
+        Assert.Equal(rows.Count, candidate!.PairDecimalGroupRows);
+        Assert.Equal(baseline!.PeakMemoryBytes, candidate.PeakMemoryBytes);
+        Assert.Equal(0, candidate.CurrentMemoryBytes);
+
+        var tight = options with { MaxStateRows = distinct - 1 };
+        Assert.Throws<StateLimitException>(() => Read(Bind(tight, x => candidate = x)));
+        Assert.Equal(0, candidate.CurrentMemoryBytes);
+    }
+
     [Fact]
     public void LimitsOverflowAndCancellationReleaseReservations()
     {

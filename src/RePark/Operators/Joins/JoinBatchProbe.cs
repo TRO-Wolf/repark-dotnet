@@ -76,7 +76,7 @@ internal static partial class RelationalOps
         int[]? dense = null;
         try
         {
-            dense = ArrayPool<int>.Shared.Rent(denseLen);
+            dense = OrderedSlots.Rent(denseLen);
             dense.AsSpan(0, denseLen).Clear();
             int indexed = 0;
             for (int b = 0; b < batches.Count && indexed < orderedRows; b++)
@@ -101,7 +101,7 @@ internal static partial class RelationalOps
         }
         catch
         {
-            if (dense is not null) ArrayPool<int>.Shared.Return(dense, clearArray: false);
+            if (dense is not null) OrderedSlots.Return(dense);
             memory.Dispose();
             throw;
         }
@@ -167,11 +167,30 @@ internal static partial class RelationalOps
         where TKey : struct, IEquatable<TKey>
     {
         if (filter is null) return null;
+        // The bitset is immutable and lives until probe enumeration
+        // (including cancellation of all Parquet jobs) has finished.
+        if (filter.PayloadLimit is long maximum && bitset is not null && lookup is { Count: > 0 } &&
+            lookup.Count <= maximum)
+            filter.ActivatePayload<TKey>(bitset.SelectMatches);
+        if (filter.PayloadOnly) return filter;
+        // Scan survivors still need the exact join. Only borrow cheap
+        // membership from a complete, substantially reduced build.
+        if (filter.SelectionKeyLimit is long limit)
+        {
+            if (lookup is null || lookup.Count > limit) return null;
+            if (bitset is not null) return filter.ActivateSelection(bitset.SelectRows);
+            return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasSparseIndex: true } indexed
+                ? filter.ActivateSelection(indexed.SelectSparseRows) : null;
+        }
         if (probe is DirectIntJoinProbe<TKey> directInt)
             return filter.ActivateDirect<TKey>(directInt.SelectMatches,
                 directInt.HasContiguousRange ? directInt.ContainsAll : null);
         if (probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct)
+        {
+            if (filter.CanNarrowBuild && direct.HasSparseIndex)
+                filter.ActivateSelection(direct.NarrowSparseRows);
             return filter.ActivateDirect<TKey>(direct.SelectMatches, direct.HasContiguousRange ? direct.ContainsAll : null);
+        }
         if (bitset is not null)
             return filter.ActivateDirect<TKey>(bitset.SelectMatches);
         return filter.Activate<TKey>(lookup!.ContainsKey);
@@ -273,6 +292,21 @@ internal static partial class RelationalOps
             return total;
         }
 
+        // Skip misses in a tight typed loop. Only matching positions need
+        // to resume the join iterator for lookup, duplicate expansion and output.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int NextCandidate(PrimitiveArray<TKey> keys, int start, CancellationToken ct)
+        {
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            for (int i = start; i < values.Length; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if ((!nullable || keys.IsValid(i)) && Contains(values[i])) return i;
+            }
+            return values.Length;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool Contains(TKey key)
         {
@@ -280,6 +314,23 @@ internal static partial class RelationalOps
                 ? Unsafe.As<TKey, int>(ref key) : Unsafe.As<TKey, long>(ref key);
             ulong slot = unchecked((ulong)val - (ulong)minimum);
             return slot < length && (buffer![(int)(slot >> 6)] & (1UL << (int)slot)) != 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int SelectRows(IArrowArray array, int[] rows, int count, CancellationToken ct)
+        {
+            var keys = (PrimitiveArray<TKey>)array;
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                int row = rows[i];
+                if ((!nullable || keys.IsValid(row)) && Contains(values[row])) rows[kept++] = row;
+            }
+            QueryResources.Current.RecordChainFilter(count, count - kept);
+            return kept;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -607,7 +658,7 @@ internal static partial class RelationalOps
             if (dense is { } arr)
             {
                 dense = null;
-                ArrayPool<int>.Shared.Return(arr, clearArray: false);
+                OrderedSlots.Return(arr);
             }
             memory.Dispose();
         }
@@ -638,6 +689,7 @@ internal static partial class RelationalOps
         internal override int End => end;
         internal override bool AllMisses => allMisses;
         internal bool HasDirectIndex => dense is not null || sparse is not null;
+        internal bool HasSparseIndex => sparse is not null;
         internal bool HasContiguousRange => vectorEnabled && dense is not null && denseLength == lookup.Count;
 
         internal PrimitiveJoinBatchProbe(Dictionary<TKey, TMatch> lookup, ResourceAccount memory,
@@ -791,6 +843,39 @@ internal static partial class RelationalOps
                 }
             }
             return selected;
+        }
+
+        internal int SelectSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct) =>
+            SelectSparseRows(array, rows, count, ct, recheck: false);
+
+        internal int NarrowSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct)
+        {
+            // A contiguous predicate already produces a zero-copy slice.
+            if (count == 0 || rows[count - 1] - rows[0] + 1 == count) return count;
+            return SelectSparseRows(array, rows, count, ct, recheck: true);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private int SelectSparseRows(IArrowArray array, int[] rows, int count, CancellationToken ct, bool recheck)
+        {
+            var keys = (PrimitiveArray<TKey>)array;
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            var slots = sparse!;
+            long min = minimum;
+            ulong length = (ulong)sparseLength;
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                int row = rows[i];
+                if (nullable && !keys.IsValid(row)) continue;
+                ulong slot = unchecked((ulong)Integer(values[row]) - (ulong)min);
+                if (slot < length && slots[(int)slot] != 0) rows[kept++] = row;
+            }
+            // The mandatory build filter counts survivors during its check.
+            QueryResources.Current.RecordChainFilter(recheck ? count - kept : count, count - kept);
+            return kept;
         }
 
         // When every slot is occupied, signed bounds prove membership without

@@ -1,9 +1,35 @@
+using System.Numerics;
+
 namespace RePark;
 
 internal static partial class RelationalOps
 {
     private sealed partial class IntegerPairSort
     {
+        // Share at most one idle array at each large, common capacity (61,440
+        // pairs total). Exact sizing preserves both quota and spill boundaries.
+        // Pair contains only values. Readers never inspect the unfilled suffix.
+        private static readonly Pair[]?[] IdlePairs = new Pair[4][];
+
+        private static int BufferSlot(int size) =>
+            size is >= 4096 and <= 32768 && BitOperations.IsPow2(size)
+                ? BitOperations.Log2((uint)(size / 4096)) : -1;
+
+        private static Pair[] AcquireBuffer(int size)
+        {
+            int slot = BufferSlot(size);
+            var idle = slot >= 0 ? Interlocked.Exchange(ref IdlePairs[slot], null) : null;
+            return idle ?? new Pair[size];
+        }
+
+        private static void Recycle(ref Pair[] buffer)
+        {
+            var values = buffer;
+            buffer = [];
+            int slot = BufferSlot(values.Length);
+            if (slot >= 0) Interlocked.CompareExchange(ref IdlePairs[slot], values, null);
+        }
+
         private static bool BufferFits(ResourceAccount memory, int capacity, EngineOptions options)
         {
             long available = memory.AvailableBytes + memory.HeldBytes;
@@ -48,13 +74,13 @@ internal static partial class RelationalOps
 
             internal void Clear()
             {
+                Recycle(ref buffer);
                 memory.Release(memory.HeldBytes);
-                buffer = [];
             }
 
             public void Dispose()
             {
-                buffer = [];
+                Recycle(ref buffer);
                 memory.Dispose();
             }
         }

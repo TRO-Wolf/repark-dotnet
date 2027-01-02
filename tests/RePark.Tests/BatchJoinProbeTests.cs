@@ -87,6 +87,116 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
     }
 
+    [Theory]
+    [InlineData("inner", true)]
+    [InlineData("left", false)]
+    public void InterleavedDuplicatesKeepBuildOrderAcrossPagesAndOutputBoundaries(string mode, bool accelerated)
+    {
+        // Break a proven distinct prefix, then revisit both its first and
+        // last keys across several build pages. Include a singleton and misses.
+        long?[] build = [.. Enumerable.Range(0, 512).Select(i => (long?)i),
+            .. Enumerable.Range(0, 5000).Select(i => i % 3 == 0 ? (long?)null : i % 2 == 0 ? 511 : 0)];
+        long?[] probe = [511, 12, null, 0, 512, 511];
+        Write("right", true, build);
+        Write("left", true, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: build.Length, MaxMemoryBytes: 4 << 20)
+            { JoinStrategy = JoinStrategy.BuildRight, BatchJoinProbe = accelerated };
+        QueryMetrics? metrics = null;
+        var actual = Snapshot(Bind(options, m => metrics = m, mode))
+            .Select(row => row.Split('|')).Select(parts => $"{parts[1]}:{parts[3]}").ToArray();
+        var expected = probe.SelectMany((key, index) =>
+        {
+            var matches = Enumerable.Range(0, build.Length)
+                .Where(i => key.HasValue && key == build[i]).Select(i => $"{index}:{i}");
+            return mode == "left" ? matches.DefaultIfEmpty($"{index}:null") : matches;
+        });
+        Assert.Equal(expected, actual);
+        AssertClean(metrics, options);
+    }
+
+    [Theory]
+    [InlineData("inner", false)]
+    [InlineData("inner", true)]
+    [InlineData("left", false)]
+    [InlineData("left", true)]
+    public void SingleBatchIdsFollowBuildRowsOnlyWithoutSkippedKeys(string mode, bool gap)
+    {
+        // A null key creates a hole before a duplicate. A missing probe in
+        // the left join must still produce nulls for both payload columns.
+        long?[] build = [2, gap ? null : 3, 4, 2, 6, 2];
+        long?[] probe = [2, 3, 6, null, 4, 99, 2];
+        Write("right", true, build);
+        Write("left", true, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: 64, MaxMemoryBytes: 8 << 20,
+            SpillDirectory: mode == "inner" ? Spill : null) { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? metrics = null;
+        var actual = Snapshot(Bind(options, m => metrics = m, mode));
+        var expected = probe.SelectMany((key, index) =>
+        {
+            var prefix = $"{key?.ToString() ?? "null"}|{index}|{Text("left", index)}|";
+            var matches = Enumerable.Range(0, build.Length).Where(i => key.HasValue && key == build[i])
+                .Select(i => $"{prefix}{i}|{Text("right", i)}");
+            return mode == "left" ? matches.DefaultIfEmpty(prefix + "null|null") : matches;
+        });
+        Assert.Equal(expected, actual);
+        AssertClean(metrics, options);
+
+        static string Text(string side, int i) => i % 5 == 0 ? "null" : $"界𝄞{side}{i}";
+    }
+
+    [Fact]
+    public void BufferedHandlesGatherNullableStringsAfterBuildAndProbeDisposal()
+    {
+        long?[] build = Enumerable.Range(0, 1536).Select(i => (long?)(i % 7)).ToArray();
+        long?[] probe = [6, null, 0, 99, 5, 0, 2, 6];
+        Write("right", true, build);
+        Write("left", true, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: build.Length,
+            MaxMemoryBytes: 8 << 20, SpillDirectory: Spill) { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? metrics = null;
+        // Snapshot holds every output until both inputs have been released.
+        var actual = Snapshot(Bind(options, m => metrics = m));
+        var expected = probe.SelectMany((key, index) => Enumerable.Range(0, build.Length)
+            .Where(i => key == build[i])
+            .Select(i => $"{key}|{index}|{Text("left", index)}|{i}|{Text("right", i)}"));
+        Assert.Equal(expected, actual);
+        Assert.Equal(build.Length, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertClean(metrics, options);
+
+        static string Text(string side, int i) => i % 5 == 0 ? "null" : $"界𝄞{side}{i}";
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void SparseBitsetSkipsMissesWithoutDroppingDuplicateOutputs(bool wide, bool buffered)
+    {
+        // Too sparse for the direct map, small enough for the exact bitset.
+        long min = wide ? long.MinValue : int.MinValue;
+        long max = wide ? long.MaxValue : int.MaxValue;
+        long?[] build = [.. Enumerable.Range(0, 1024).Select(i => (long?)(min + 257L * i)),
+            .. Enumerable.Repeat<long?>(min, 513)];
+        long?[] probe = [.. Enumerable.Repeat<long?>(min + 1, 2050), null, max, min, min,
+            min + 257, null, build[1023], min + 257L * 1024, .. Enumerable.Repeat<long?>(max, 1100)];
+        Write("right", wide, build);
+        Write("left", wide, probe);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: build.Length,
+            MaxMemoryBytes: 8 << 20, SpillDirectory: buffered ? Spill : null)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? control = null, metrics = null;
+        var expected = Snapshot(Bind(options with { BatchJoinProbe = false }, m => control = m));
+        var actual = Snapshot(Bind(options, m => metrics = m));
+        Assert.Equal(2 * 514 + 2, actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.Equal(buffered ? build.Length : 0, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertClean(control, options);
+        AssertClean(metrics, options);
+    }
+
     public static IEnumerable<object[]> ProbeCases =>
         from wide in new[] { false, true }
         from path in new[] { "hash", "resident", "disk", "replay" }
